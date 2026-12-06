@@ -18,6 +18,7 @@ from core_server.security.auth_rbac import (
     get_current_principal,
     require_roles,
 )
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.biometric_vault_service import BiometricVaultService
 from core_server.services.identity_service import (
     IdentityConflictError,
@@ -43,6 +44,10 @@ def get_approver_manager(request: Request) -> ApproverTicketManager:
 
 def _get_biometric_vault_service(request: Request) -> BiometricVaultService:
     return cast(BiometricVaultService, request.app.state.biometric_vault_service)
+
+
+def _get_adms_orchestrator(request: Request) -> AdmsSyncOrchestrator:
+    return cast(AdmsSyncOrchestrator, request.app.state.adms_sync_orchestrator)
 
 
 async def consume_pass_approver_ticket(
@@ -95,12 +100,13 @@ async def upsert_biometric_credential(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(get_approver_manager)],
     vault_service: Annotated[BiometricVaultService, Depends(_get_biometric_vault_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> BiometricCredentialSummary:
     """Encrypt and store a face/fingerprint/reference photo bound to IdentityProfile."""
     approver_stamp = await consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
-        return await vault_service.upsert_credential(
+        result = await vault_service.upsert_credential(
             session,
             identity_id=identity_id,
             payload=payload,
@@ -109,6 +115,9 @@ async def upsert_biometric_credential(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_biometric_error(exc) from exc
+    await adms_orchestrator.sync_identity_to_authorized_devices(session, identity_id)
+    await session.commit()
+    return result
 
 
 @router.get(

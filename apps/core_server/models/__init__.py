@@ -1,5 +1,6 @@
 """SQLAlchemy ORM models for afs-sulur."""
 
+from core_server.models.adms_queue import DeviceCommandQueue
 from core_server.models.audit_ledger import GENESIS_PREV_HASH, ForensicAuditLedger
 from core_server.models.base import Base, PortableJSON
 from core_server.models.biometric import BiometricCredential
@@ -29,6 +30,7 @@ __all__ = [
     "Base",
     "BiometricCredential",
     "BreathalyzerCheck",
+    "DeviceCommandQueue",
     "DevicePinAllocator",
     "DeviceRecord",
     "ForensicAuditLedger",

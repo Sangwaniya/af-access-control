@@ -667,15 +667,16 @@ class IdentityService:
         ):
             return
 
+        approved_utc = approver_stamp.approved_at.astimezone(UTC)
         identity.presence_state = PresenceState.INSIDE
-        identity.last_accepted_punch_at = approver_stamp.approved_at
+        identity.last_accepted_punch_at = approved_utc
         identity.last_gate_id = device.gate_id
         identity.last_device_serial = device.serial_number
 
         detail_snapshot = await self._build_detail_response(session, identity)
         await self._tx_logger.record_gate_transaction(
             session,
-            event_time=approver_stamp.approved_at,
+            event_time=approved_utc,
             device_serial=device.serial_number,
             device_display_name=device.display_name,
             gate_id=device.gate_id,

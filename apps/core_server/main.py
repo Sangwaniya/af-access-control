@@ -6,11 +6,13 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, Response
 
 from core_server.api.access_windows import router as access_windows_router
+from core_server.api.adms_admin import router as adms_admin_router
 from core_server.api.audit import router as audit_router
 from core_server.api.auth import router as auth_router
 from core_server.api.biometrics import router as biometrics_router
 from core_server.api.devices import router as devices_router
 from core_server.api.health import router as health_router
+from core_server.api.iclock import router as iclock_router
 from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
 from core_server.api.vehicles import router as vehicles_router
@@ -22,6 +24,8 @@ from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import TokenService
 from core_server.security.crypto_vault import CryptoVault
 from core_server.security.qr_slip_signer import QrSlipSigner
+from core_server.services.adms_ingestion_service import AdmsIngestionService
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
 from core_server.services.dual_id_allocator import DualIdAllocator
@@ -78,6 +82,19 @@ def create_app(
         audit_service=audit_service,
         tx_logger=tx_logger,
     )
+    adms_sync_orchestrator = AdmsSyncOrchestrator(
+        vault=vault,
+        audit_service=audit_service,
+        biometric_vault_service=biometric_vault_service,
+    )
+    adms_ingestion_service = AdmsIngestionService(
+        vault=vault,
+        audit_service=audit_service,
+        tx_logger=tx_logger,
+        approver_manager=approver_manager,
+        biometric_vault_service=biometric_vault_service,
+        sync_orchestrator=adms_sync_orchestrator,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -95,6 +112,8 @@ def create_app(
         application.state.vehicle_service = vehicle_service
         application.state.biometric_vault_service = biometric_vault_service
         application.state.visitor_service = visitor_service
+        application.state.adms_sync_orchestrator = adms_sync_orchestrator
+        application.state.adms_ingestion_service = adms_ingestion_service
         try:
             yield
         finally:
@@ -120,6 +139,8 @@ def create_app(
     application.state.vehicle_service = vehicle_service
     application.state.biometric_vault_service = biometric_vault_service
     application.state.visitor_service = visitor_service
+    application.state.adms_sync_orchestrator = adms_sync_orchestrator
+    application.state.adms_ingestion_service = adms_ingestion_service
 
     @application.middleware("http")
     async def enforce_offline_security_headers(
@@ -142,6 +163,8 @@ def create_app(
     application.include_router(biometrics_router)
     application.include_router(visitors_router)
     application.include_router(audit_router)
+    application.include_router(iclock_router)
+    application.include_router(adms_admin_router)
     return application
 
 

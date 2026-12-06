@@ -1992,3 +1992,94 @@ class AnprGateDecisionResponse(_ImmutableContract):
     sentry_halt_required: bool
     compliance_report: VehicleComplianceReport
     led_banner: GateLedVehicleBannerPayload
+
+
+class TriggerRemoteEnrollRequest(_ImmutableContract):
+    """Queue USERINFO + ENROLL_BIO remote camera/sensor capture on a Pass Gate or Desk FRT."""
+
+    identity_id: UUID
+    bio_type: Literal[1, 9] = 9
+    slot_no: int = Field(default=0, ge=0, le=9)
+    overwrite: bool = True
+
+
+class TriggerRemoteEnrollResponse(_ImmutableContract):
+    """Confirmation of queued USERINFO + ENROLL_BIO remote capture commands."""
+
+    serial_number: str
+    identity_id: UUID
+    device_pin: int
+    bio_type: Literal[1, 9]
+    slot_no: int
+    queued_commands: int
+    cmd_ids: list[int]
+
+
+class DeviceQueueStatusResponse(_ResponseContract):
+    """Live per-device ADMS command queue watermark depths and connectivity telemetry."""
+
+    serial_number: str
+    display_name: str
+    gate_id: str
+    operational_mode: DeviceOperationalMode
+    dock_state: DeviceDockState
+    last_seen_at: datetime | None
+    pending_count: int
+    sent_inflight_count: int
+    acked_ok_count: int
+    failed_count: int
+
+
+class DeskLatestApproverTicketResponse(_ImmutableContract):
+    """Fresh (<60s) ApproverBiometricTicket minted by a Pass Gate or Desk live scan."""
+
+    serial_number: str
+    available: bool
+    ticket: str | None = None
+    approver_stamp: ApproverStampRecord | None = None
+    expires_in_sec: int = 0
+
+
+class DeviceResyncResponse(_ImmutableContract):
+    """Result of full-device user and biometric queue repopulation (hot-swap spare FRT)."""
+
+    serial_number: str
+    gate_id: str
+    queued_commands: int
+
+
+class SentryCooldownOverrideRequest(_ImmutableContract):
+    """Emergency auditable 60-second cooldown bypass backed by biometric Approver Ticket."""
+
+    identity_id: UUID
+    device_serial: str
+    forced_direction: Literal[PresenceState.INSIDE, PresenceState.OUTSIDE]
+    reason_note: str = Field(min_length=5, max_length=240)
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_device_serial(cls, value: str) -> str:
+        return _normalize_serial(value)
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_reason_note(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason_note")
+        if len(normalized) < 5:
+            raise ValueError("reason_note must be at least 5 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason_note")
+
+
+class SentryCooldownOverrideResponse(_ImmutableContract):
+    """Auditable outcome of a sentry cooldown override with transaction and lineage."""
+
+    identity_id: UUID
+    display_pass_code: str
+    device_serial: str
+    gate_id: str
+    previous_presence: PresenceState
+    resulting_presence: PresenceState
+    decision: PunchDecision
+    verify_method: VerificationMethod
+    transaction_id: UUID
+    approver_stamp: ApproverStampRecord

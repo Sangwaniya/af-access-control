@@ -264,6 +264,30 @@ class ComplianceAlertTier(StrEnum):
     RED = "RED"
 
 
+class DeviceCommandStatus(StrEnum):
+    """Lifecycle states of an encrypted ADMS command queued for an eSSL terminal."""
+
+    PENDING = "PENDING"
+    SENT = "SENT"
+    ACKED_OK = "ACKED_OK"
+    FAILED_TERMINAL = "FAILED_TERMINAL"
+    SUPERSEDED = "SUPERSEDED"
+
+
+class AdmsCommandVerb(StrEnum):
+    """Normalized command verb classification stored in device_command_queue."""
+
+    USERINFO_UPSERT = "USERINFO_UPSERT"
+    USERINFO_DELETE = "USERINFO_DELETE"
+    BIODATA_UPSERT = "BIODATA_UPSERT"
+    BIOPHOTO_UPSERT = "BIOPHOTO_UPSERT"
+    FP_UPSERT = "FP_UPSERT"
+    USERPIC_UPSERT = "USERPIC_UPSERT"
+    ENROLL_BIO = "ENROLL_BIO"
+    DEVICE_INFO = "DEVICE_INFO"
+    RAW_ADMIN = "RAW_ADMIN"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

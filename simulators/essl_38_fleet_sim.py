@@ -21,7 +21,18 @@ from simulators.station_topology import build_afs_sulur_38_topology
 ADMS_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ADMS_CMD_ID = 2_147_483_647
 ALLOWED_ADMS_TABLES = frozenset(
-    {"user", "USERINFO", "timezone", "userauthorize", "biodata", "biophoto"}
+    {
+        "user",
+        "USERINFO",
+        "timezone",
+        "userauthorize",
+        "biodata",
+        "biophoto",
+        "BIODATA",
+        "BIOPHOTO",
+        "FP",
+        "USERPIC",
+    }
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -386,17 +397,25 @@ class SimulatedEarthFaceTerminal:
             self.authorizations.setdefault(pin, set()).add(tz_id)
             return 0
 
-        # biodata / biophoto
+        # biodata / biophoto / fp / userpic
         pin = _parse_strict_int(fields.get("Pin") or fields.get("PIN") or "")
         if pin is None or pin <= 0:
             return -1
-        bio_type = _parse_strict_int(fields.get("Type") or fields.get("TYPE") or "9")
+        bio_type: int | None
+        if table == "FP":
+            bio_type = 1
+        elif table == "USERPIC":
+            bio_type = 0
+        else:
+            bio_type = _parse_strict_int(fields.get("Type") or fields.get("TYPE") or "9")
         if bio_type is None or bio_type < 0:
             return -1
         if op == "DELETE":
             self.bio_templates.pop((pin, bio_type), None)
             return 0
-        raw_blob = (fields.get("Tmp") or fields.get("Content") or "").encode("utf-8")
+        raw_blob = (fields.get("Tmp") or fields.get("TMP") or fields.get("Content") or "").encode(
+            "utf-8"
+        )
         self.bio_templates[(pin, bio_type)] = raw_blob
         return 0
 

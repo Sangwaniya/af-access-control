@@ -18,6 +18,7 @@ from core_server.security.auth_rbac import (
     get_current_principal,
     require_roles,
 )
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.identity_service import (
     IdentityConflictError,
     IdentityNotFoundError,
@@ -54,6 +55,10 @@ def _get_approver_manager(request: Request) -> ApproverTicketManager:
 
 def _get_identity_service(request: Request) -> IdentityService:
     return cast(IdentityService, request.app.state.identity_service)
+
+
+def _get_adms_orchestrator(request: Request) -> AdmsSyncOrchestrator:
+    return cast(AdmsSyncOrchestrator, request.app.state.adms_sync_orchestrator)
 
 
 async def _consume_pass_approver_ticket(
@@ -102,12 +107,13 @@ async def enroll_identity(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Enroll an identity across any of the 5 consolidated modules under biometric approval."""
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
-        return await identity_service.enroll_identity(
+        result = await identity_service.enroll_identity(
             session,
             payload=payload,
             principal=principal,
@@ -115,6 +121,10 @@ async def enroll_identity(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_identity_error(exc) from exc
+    if result.device_pin is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
+        await session.commit()
+    return result
 
 
 @router.post(
@@ -137,12 +147,13 @@ async def enroll_school_batch(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> SchoolEnrollResponse:
     """Enroll a dormant school student together with 1+ biometric guardian passes."""
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
-        return await identity_service.enroll_school_batch(
+        result = await identity_service.enroll_school_batch(
             session,
             payload=payload,
             principal=principal,
@@ -150,6 +161,12 @@ async def enroll_school_batch(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_identity_error(exc) from exc
+    if result.student.device_pin is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(session, result.student.id)
+    for guardian in result.guardians:
+        await adms_orchestrator.sync_identity_to_authorized_devices(session, guardian.id)
+    await session.commit()
+    return result
 
 
 @router.post(
@@ -171,6 +188,7 @@ async def activate_student_biometrics(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     payload: ActivateStudentBiometricsRequest | None = None,
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
@@ -178,7 +196,7 @@ async def activate_student_biometrics(
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     resolved_payload = payload or ActivateStudentBiometricsRequest()
     try:
-        return await identity_service.activate_student_biometrics(
+        result = await identity_service.activate_student_biometrics(
             session,
             student_id=student_id,
             payload=resolved_payload,
@@ -187,6 +205,9 @@ async def activate_student_biometrics(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_identity_error(exc) from exc
+    await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
+    await session.commit()
+    return result
 
 
 @router.get("", response_model=list[IdentityDetailResponse])
@@ -254,12 +275,13 @@ async def renew_identity(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Extend pass validity under fresh biometric approval while keeping created lineage."""
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
-        return await identity_service.renew_identity(
+        result = await identity_service.renew_identity(
             session,
             identity_id=identity_id,
             payload=payload,
@@ -268,6 +290,10 @@ async def renew_identity(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_identity_error(exc) from exc
+    if result.device_pin is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
+        await session.commit()
+    return result
 
 
 @router.put("/{identity_id}/gate-permissions", response_model=GatePermissionsSyncPlanResponse)
@@ -281,12 +307,13 @@ async def update_gate_permissions(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> GatePermissionsSyncPlanResponse:
     """Update per-identity Gate x Time-Window rules and return ADMS USERINFO sync plan."""
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
-        return await identity_service.update_gate_permissions(
+        result = await identity_service.update_gate_permissions(
             session,
             identity_id=identity_id,
             payload=payload,
@@ -295,6 +322,14 @@ async def update_gate_permissions(
         )
     except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
         raise _translate_identity_error(exc) from exc
+    if result.device_pin is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(
+            session,
+            identity_id,
+            removed_gate_ids=result.gates_to_delete_userinfo,
+        )
+        await session.commit()
+    return result
 
 
 @router.post("/{servant_id}/sponsors", response_model=IdentityDetailResponse)

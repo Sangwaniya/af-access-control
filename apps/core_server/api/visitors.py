@@ -14,6 +14,7 @@ from core_server.security.auth_rbac import (
     get_current_principal,
     require_roles,
 )
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.visitor_service import (
     VisitorConflictError,
@@ -46,6 +47,10 @@ router = APIRouter(prefix="/api/v1/visitors", tags=["visitors"])
 
 def _get_visitor_service(request: Request) -> VisitorService:
     return cast(VisitorService, request.app.state.visitor_service)
+
+
+def _get_adms_orchestrator(request: Request) -> AdmsSyncOrchestrator:
+    return cast(AdmsSyncOrchestrator, request.app.state.adms_sync_orchestrator)
 
 
 def _translate_visitor_error(exc: Exception) -> HTTPException:
@@ -248,13 +253,21 @@ async def record_breathalyzer_check(
     ],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
 ) -> BreathalyzerCheckResponse:
     """Record a Sentry Breathalyzer test and auto-suspend access on positive/refused BAC."""
     try:
-        return await visitor_service.record_breathalyzer_check(
+        result = await visitor_service.record_breathalyzer_check(
             session,
             payload=payload,
             principal=principal,
         )
     except (VisitorNotFoundError, VisitorConflictError, VisitorValidationError) as exc:
         raise _translate_visitor_error(exc) from exc
+    if result.auto_suspended_access and result.subject_identity_id is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(
+            session,
+            result.subject_identity_id,
+        )
+        await session.commit()
+    return result

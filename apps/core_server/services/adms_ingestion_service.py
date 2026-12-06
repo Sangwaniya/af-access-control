@@ -1,0 +1,1244 @@
+"""Native Linux eSSL ADMS push/pull ingestion, 60s gate physics, and live desk approval."""
+
+from __future__ import annotations
+
+import asyncio
+import ipaddress
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import structlog
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core_server.logging_guard import scrub_value
+from core_server.models.device import DeviceRecord, GateAccessWindow, HardwareSpoofAlertError
+from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.operator import SystemOperator
+from core_server.models.transaction import GateTransaction
+from core_server.security.approver_stamp import ApproverTicketManager
+from core_server.security.auth_rbac import OperatorPrincipal
+from core_server.security.crypto_vault import CryptoVault
+from core_server.services.adms_sync_orchestrator import (
+    AdmsDeviceNotFoundError,
+    AdmsSyncOrchestrator,
+)
+from core_server.services.audit_service import AuditService
+from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.identity_service import IdentityConflictError, IdentityValidationError
+from core_server.services.transaction_logger import TransactionLogger
+from shared_contracts.enums import (
+    AdmsCommandVerb,
+    BiometricCredentialKind,
+    DeviceDockState,
+    DeviceOperationalMode,
+    IdentityStatus,
+    PresenceState,
+    PunchDecision,
+    SystemRole,
+    VerificationMethod,
+    parse_adms_verify_mode,
+)
+from shared_contracts.schemas import (
+    APPROVER_ACTION_PASS,
+    ApprovalLineageSummary,
+    ApproverStampRecord,
+    BiometricCredentialUpsertRequest,
+    DeskLatestApproverTicketResponse,
+    evaluate_bidirectional_direction,
+)
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+_logger = structlog.get_logger(__name__)
+_MAC_RE = re.compile(
+    r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]"
+    r"([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$"
+)
+_TRANS_FLAG_VALUE = (
+    "TransData\tAttLog\tOpLog\tAttPhoto\tEnrollUser\tChgUser\t"
+    "EnrollFP\tChgFP\tFPImag\tFACE\tUserPic\tBioPhoto"
+)
+
+
+class AdmsDeviceRejectedError(PermissionError):
+    """Raised when an unknown, disabled, or MAC-spoofing terminal contacts /iclock/*."""
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedDeskTicket:
+    ticket: str
+    approver_stamp: ApproverStampRecord
+    expires_at_utc: datetime
+
+
+def _ensure_aware_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _ensure_aware_utc_opt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return _ensure_aware_utc(dt)
+
+
+def _parse_int_strict(raw: str) -> int | None:
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    digits = stripped[1:] if stripped.startswith(("+", "-")) else stripped
+    if not digits.isdigit():
+        return None
+    return int(stripped)
+
+
+def _normalize_mac_opt(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    match = _MAC_RE.fullmatch(raw.strip())
+    if match is None:
+        return None
+    return ":".join(part.upper() for part in match.groups())
+
+
+def _normalize_ip_opt(raw: str | None) -> str | None:
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    try:
+        return str(ipaddress.ip_address(stripped))
+    except ValueError:
+        return None
+
+
+def extract_client_ip(headers: Mapping[str, str], client_host: str | None) -> str | None:
+    """Resolve terminal source IP from proxy headers or socket peer address."""
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    forwarded = lower_headers.get("x-forwarded-for")
+    if forwarded:
+        first_hop = forwarded.split(",", 1)[0].strip()
+        resolved = _normalize_ip_opt(first_hop)
+        if resolved is not None:
+            return resolved
+    for key in ("x-real-ip", "x-terminal-ip"):
+        resolved = _normalize_ip_opt(lower_headers.get(key))
+        if resolved is not None:
+            return resolved
+    return _normalize_ip_opt(client_host)
+
+
+def extract_reported_mac(
+    headers: Mapping[str, str],
+    query_params: Mapping[str, str],
+    raw_body: str | None = None,
+) -> str | None:
+    """Extract normalized MAC address from X-Terminal-MAC, ~MAC, INFO, or options payload."""
+    lower_headers = {k.lower(): v for k, v in headers.items()}
+    header_mac = _normalize_mac_opt(lower_headers.get("x-terminal-mac"))
+    if header_mac is not None:
+        return header_mac
+
+    for key in ("~MAC", "MAC", "mac"):
+        qp_mac = _normalize_mac_opt(query_params.get(key))
+        if qp_mac is not None:
+            return qp_mac
+
+    info_raw = query_params.get("INFO") or query_params.get("info") or ""
+    for token in info_raw.split(","):
+        cleaned = token.strip()
+        if cleaned.upper().startswith(("~MAC=", "MAC=")):
+            cleaned = cleaned.split("=", 1)[1]
+        info_mac = _normalize_mac_opt(cleaned)
+        if info_mac is not None:
+            return info_mac
+
+    if raw_body:
+        for line in raw_body.splitlines():
+            for seg in line.split("\t"):
+                key, sep, val = seg.partition("=")
+                if sep and key.strip().upper() in {"~MAC", "MAC"}:
+                    body_mac = _normalize_mac_opt(val)
+                    if body_mac is not None:
+                        return body_mac
+    return None
+
+
+def _parse_ist_punch_timestamp(raw_ts: str) -> datetime | None:
+    cleaned = raw_ts.strip()
+    if not cleaned:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y/%m/%d %H:%M:%S"):
+        try:
+            naive = datetime.strptime(cleaned, fmt)
+            return naive.replace(tzinfo=_IST_TZ).astimezone(UTC)
+        except ValueError:
+            continue
+    try:
+        parsed = datetime.fromisoformat(cleaned)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return parsed.replace(tzinfo=_IST_TZ).astimezone(UTC)
+    return parsed.astimezone(UTC)
+
+
+def _parse_kv_segments(line: str, prefix: str | None = None) -> dict[str, str]:
+    text = line.strip()
+    if prefix is not None and text.upper().startswith(f"{prefix.upper()} "):
+        text = text[len(prefix) + 1 :].lstrip()
+    fields: dict[str, str] = {}
+    for seg in text.split("\t"):
+        key, sep, val = seg.partition("=")
+        if sep and key.strip():
+            fields[key.strip()] = val.strip()
+    return fields
+
+
+def _window_permits_punch(window: GateAccessWindow | None, punch_ist: datetime) -> bool:
+    if window is None:
+        return True
+    if not window.is_active:
+        return False
+    if punch_ist.weekday() not in set(window.allowed_weekdays):
+        return False
+    punch_tod = punch_ist.time()
+    start_t = window.start_time_ist
+    end_t = window.end_time_ist
+    if start_t <= end_t:
+        return start_t <= punch_tod <= end_t
+    return punch_tod >= start_t or punch_tod <= end_t
+
+
+class AdmsIngestionService:
+    """Processes ADMS wire handshakes, ATTLOG punches, BIODATA/OPERLOG, and ACKs."""
+
+    def __init__(
+        self,
+        *,
+        vault: CryptoVault,
+        audit_service: AuditService,
+        tx_logger: TransactionLogger,
+        approver_manager: ApproverTicketManager,
+        biometric_vault_service: BiometricVaultService,
+        sync_orchestrator: AdmsSyncOrchestrator,
+    ) -> None:
+        self._vault = vault
+        self._audit_service = audit_service
+        self._tx_logger = tx_logger
+        self._approver_manager = approver_manager
+        self._biometric_vault_service = biometric_vault_service
+        self._sync_orchestrator = sync_orchestrator
+        self._desk_tickets: dict[str, _CachedDeskTicket] = {}
+        self._desk_lock = asyncio.Lock()
+
+    async def get_latest_desk_approver_ticket(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+    ) -> DeskLatestApproverTicketResponse:
+        """Return the active (<60s) Pass Gate / Desk approver ticket if present."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+
+        now_utc = datetime.now(UTC)
+        async with self._desk_lock:
+            cached = self._desk_tickets.get(norm_serial)
+            if cached is None:
+                return DeskLatestApproverTicketResponse(serial_number=norm_serial, available=False)
+            if cached.expires_at_utc <= now_utc:
+                del self._desk_tickets[norm_serial]
+                return DeskLatestApproverTicketResponse(serial_number=norm_serial, available=False)
+            remaining_sec = max(1, int((cached.expires_at_utc - now_utc).total_seconds()))
+            return DeskLatestApproverTicketResponse(
+                serial_number=norm_serial,
+                available=True,
+                ticket=cached.ticket,
+                approver_stamp=cached.approver_stamp,
+                expires_in_sec=remaining_sec,
+            )
+
+    async def _verify_and_update_device(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+        now_utc: datetime,
+    ) -> DeviceRecord:
+        if not raw_sn or not raw_sn.strip():
+            _logger.warning(
+                "adms_unregistered_device",
+                **scrub_value({"serial_number": raw_sn or "", "client_ip": client_ip}),
+            )
+            raise AdmsDeviceRejectedError("ERROR: UNREGISTERED DEVICE")
+
+        norm_sn = raw_sn.strip().upper()
+
+        if reported_mac is not None:
+            mac_owner = (
+                await session.execute(
+                    select(DeviceRecord)
+                    .where(
+                        DeviceRecord.mac_address == reported_mac,
+                        DeviceRecord.serial_number != norm_sn,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if mac_owner is not None:
+                spoof_msg = (
+                    f"MAC address {reported_mac} is already bound to {mac_owner.serial_number}; "
+                    f"foreign SN {norm_sn} rejected"
+                )
+                _logger.warning(
+                    "adms_mac_spoof_rejected",
+                    **scrub_value(
+                        {
+                            "serial_number": norm_sn,
+                            "claimed_mac": reported_mac,
+                            "bound_serial": mac_owner.serial_number,
+                            "client_ip": client_ip,
+                        }
+                    ),
+                )
+                await self._audit_service.record_event(
+                    session,
+                    actor_id=None,
+                    actor_service_no="ADMS_WIRE_GUARD",
+                    actor_role="SYSTEM",
+                    action_type="HARDWARE_MAC_SPOOF_DETECTED",
+                    target_type="devices",
+                    target_id=norm_sn,
+                    after_state={
+                        "claimed_mac": reported_mac,
+                        "bound_serial": mac_owner.serial_number,
+                        "client_ip": client_ip,
+                        "detail": str(HardwareSpoofAlertError(spoof_msg)),
+                    },
+                )
+                await session.commit()
+                raise AdmsDeviceRejectedError("ERROR: HARDWARE MAC SPOOF DETECTED")
+
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_sn).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None or not device.is_enabled:
+            _logger.warning(
+                "adms_unregistered_or_disabled_device",
+                **scrub_value({"serial_number": norm_sn, "client_ip": client_ip}),
+            )
+            raise AdmsDeviceRejectedError("ERROR: UNREGISTERED DEVICE")
+
+        if (
+            device.mac_address is not None
+            and reported_mac is not None
+            and reported_mac != device.mac_address
+        ):
+            _logger.warning(
+                "adms_device_mac_mismatch",
+                **scrub_value(
+                    {
+                        "serial_number": norm_sn,
+                        "bound_mac": device.mac_address,
+                        "claimed_mac": reported_mac,
+                        "client_ip": client_ip,
+                    }
+                ),
+            )
+            await self._audit_service.record_event(
+                session,
+                actor_id=None,
+                actor_service_no="ADMS_WIRE_GUARD",
+                actor_role="SYSTEM",
+                action_type="HARDWARE_MAC_SPOOF_DETECTED",
+                target_type="devices",
+                target_id=norm_sn,
+                before_state={"bound_mac": device.mac_address},
+                after_state={"claimed_mac": reported_mac, "client_ip": client_ip},
+            )
+            await session.commit()
+            raise AdmsDeviceRejectedError("ERROR: HARDWARE MAC SPOOF DETECTED")
+
+        if device.mac_address is None and reported_mac is not None:
+            device.mac_address = reported_mac
+
+        if client_ip is not None and client_ip != device.last_known_ip:
+            previous_ip = device.last_known_ip
+            device.last_known_ip = client_ip
+            if (
+                previous_ip is not None
+                and device.dock_state is not DeviceDockState.GUMTI_DOCKED_SYNC
+            ):
+                device.dock_state = DeviceDockState.GUMTI_DOCKED_SYNC
+            _logger.info(
+                "adms_gumti_ip_transition",
+                **scrub_value(
+                    {
+                        "serial_number": norm_sn,
+                        "previous_ip": previous_ip,
+                        "new_ip": client_ip,
+                        "dock_state": device.dock_state.value,
+                    }
+                ),
+            )
+
+        device.last_seen_at = now_utc
+        device.updated_at = now_utc
+        await session.flush()
+        return device
+
+    async def touch_device_if_registered(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+    ) -> None:
+        """Update last_seen_at for known enabled devices on lightweight ping/fdata calls."""
+        if not raw_sn or not raw_sn.strip():
+            return
+        now_utc = datetime.now(UTC)
+        try:
+            await self._verify_and_update_device(
+                session,
+                raw_sn=raw_sn,
+                client_ip=client_ip,
+                reported_mac=reported_mac,
+                now_utc=now_utc,
+            )
+            await session.commit()
+        except AdmsDeviceRejectedError:
+            await session.rollback()
+
+    async def handle_handshake(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+    ) -> str:
+        """Validate terminal and emit Push v3.x options locked to IST (TimeZone=330)."""
+        now_utc = datetime.now(UTC)
+        device = await self._verify_and_update_device(
+            session,
+            raw_sn=raw_sn,
+            client_ip=client_ip,
+            reported_mac=reported_mac,
+            now_utc=now_utc,
+        )
+        await session.commit()
+        lines = (
+            f"GET OPTION FROM: {device.serial_number}",
+            f"ATTLOGStamp={device.attlog_stamp}",
+            f"OPERLOGStamp={device.operlog_stamp}",
+            "ATTPHOTOStamp=0",
+            "BIODATAStamp=0",
+            "BIOPHOTOStamp=0",
+            "ErrorDelay=15",
+            "Delay=3",
+            "TransTimes=00:00;14:05",
+            "TransInterval=1",
+            f"TransFlag={_TRANS_FLAG_VALUE}",
+            "TimeZone=330",
+            "Realtime=1",
+            "Encrypt=0",
+            "ServerVer=3.1.2",
+            "DuplicatePunchInterval=1",
+        )
+        return "\n".join(lines) + "\n"
+
+    async def handle_getrequest(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+    ) -> str:
+        """Validate terminal, recover stale SENT commands, and serve <1.8MB command batch."""
+        now_utc = datetime.now(UTC)
+        device = await self._verify_and_update_device(
+            session,
+            raw_sn=raw_sn,
+            client_ip=client_ip,
+            reported_mac=reported_mac,
+            now_utc=now_utc,
+        )
+        response_text = await self._sync_orchestrator.checkout_next_command_batch(
+            session,
+            device.serial_number,
+            now_utc,
+        )
+        await session.commit()
+        return response_text
+
+    async def handle_devicecmd(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+        raw_body: str,
+    ) -> str:
+        """Validate terminal and apply /iclock/devicecmd execution ACK transitions."""
+        now_utc = datetime.now(UTC)
+        device = await self._verify_and_update_device(
+            session,
+            raw_sn=raw_sn,
+            client_ip=client_ip,
+            reported_mac=reported_mac,
+            now_utc=now_utc,
+        )
+        await self._sync_orchestrator.process_device_cmd_ack(
+            session,
+            device.serial_number,
+            raw_body,
+            now_utc,
+        )
+        await session.commit()
+        return "OK"
+
+    async def _queue_terminal_delete_pin(
+        self,
+        session: AsyncSession,
+        *,
+        device_serial: str,
+        identity_id: UUID | None,
+        pin: int,
+    ) -> None:
+        if pin < 1:
+            return
+        await self._sync_orchestrator.enqueue_command(
+            session,
+            device_serial=device_serial,
+            identity_id=identity_id,
+            command_verb=AdmsCommandVerb.USERINFO_DELETE,
+            raw_body=f"DATA DELETE USERINFO\tPIN={pin}",
+        )
+
+    async def _build_identity_lineage_snapshot(
+        self,
+        identity: IdentityProfile,
+    ) -> ApprovalLineageSummary:
+        created_stamp = ApproverStampRecord.model_validate(identity.created_approver_stamp)
+        renewal_stamp = (
+            ApproverStampRecord.model_validate(identity.last_renewal_approver_stamp)
+            if identity.last_renewal_approver_stamp is not None
+            else None
+        )
+        return ApprovalLineageSummary(
+            created_approval=created_stamp,
+            last_renewal_approval=renewal_stamp,
+        )
+
+    async def _handle_operator_desk_scan(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        operator: SystemOperator,
+        pin: int,
+        verify_method: VerificationMethod,
+        punch_time_utc: datetime,
+        raw_line: str,
+    ) -> None:
+        if verify_method not in {VerificationMethod.FACE, VerificationMethod.FINGERPRINT}:
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                resulting_presence=None,
+                identity_id=None,
+                service_no_snapshot=operator.service_no,
+                full_name_snapshot=operator.full_name,
+                category_snapshot=operator.role.value,
+                raw_payload=raw_line,
+            )
+            return
+
+        ticket, stamp, expires_at_ist = await self._approver_manager.mint_ticket(
+            approver_id=operator.id,
+            approver_service_no=operator.service_no,
+            approver_rank=operator.rank,
+            approver_full_name=operator.full_name,
+            role=operator.role,
+            can_approve_passes=operator.can_approve_passes,
+            verify_method=verify_method,
+            device_serial=device.serial_number,
+            device_display_name=device.display_name,
+            device_mode=device.operational_mode,
+            action=APPROVER_ACTION_PASS,
+        )
+        async with self._desk_lock:
+            self._desk_tickets[device.serial_number] = _CachedDeskTicket(
+                ticket=ticket,
+                approver_stamp=stamp,
+                expires_at_utc=expires_at_ist.astimezone(UTC),
+            )
+
+        await self._tx_logger.record_gate_transaction(
+            session,
+            event_time=punch_time_utc,
+            device_serial=device.serial_number,
+            device_display_name=device.display_name,
+            gate_id=device.gate_id,
+            device_pin=pin,
+            verify_method=verify_method,
+            decision=PunchDecision.APPROVER_BIOMETRIC_STAMP,
+            resulting_presence=None,
+            identity_id=None,
+            service_no_snapshot=operator.service_no,
+            full_name_snapshot=operator.full_name,
+            category_snapshot=operator.role.value,
+            approver_lineage=stamp,
+            raw_payload=raw_line,
+        )
+        await self._audit_service.record_event(
+            session,
+            actor_id=operator.id,
+            actor_service_no=operator.service_no,
+            actor_role=operator.role.value,
+            action_type="APPROVER_TICKET_MINTED_WIRE",
+            target_type="devices",
+            target_id=device.serial_number,
+            after_state={
+                "action": APPROVER_ACTION_PASS,
+                "verify_method": verify_method.value,
+                "device_pin": pin,
+            },
+            approver_stamp=stamp,
+        )
+
+    async def _evaluate_out_of_order_historical_punch(
+        self,
+        session: AsyncSession,
+        *,
+        identity: IdentityProfile,
+        punch_time_utc: datetime,
+        last_punch_utc: datetime,
+        cooldown_sec: int,
+    ) -> tuple[PunchDecision, PresenceState]:
+        if (last_punch_utc - punch_time_utc).total_seconds() < cooldown_sec:
+            return (PunchDecision.DUPLICATE_IGNORED, identity.presence_state)
+
+        prior_tx = (
+            await session.execute(
+                select(GateTransaction)
+                .where(
+                    GateTransaction.identity_id == identity.id,
+                    GateTransaction.event_time < punch_time_utc,
+                    GateTransaction.decision.in_(
+                        [PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT]
+                    ),
+                )
+                .order_by(GateTransaction.event_time.desc())
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        if prior_tx is None:
+            return (PunchDecision.ACCEPTED_IN, PresenceState.INSIDE)
+
+        prior_time_utc = _ensure_aware_utc(prior_tx.event_time)
+        prior_presence = prior_tx.resulting_presence or PresenceState.OUTSIDE
+        return evaluate_bidirectional_direction(
+            prior_presence,
+            prior_time_utc,
+            punch_time_utc,
+            cooldown_sec,
+        )
+
+    async def _check_gate_and_window_access(
+        self,
+        session: AsyncSession,
+        *,
+        identity: IdentityProfile,
+        device: DeviceRecord,
+        punch_ist: datetime,
+    ) -> PunchDecision | None:
+        perms = (
+            (
+                await session.execute(
+                    select(IdentityGatePermission).where(
+                        IdentityGatePermission.identity_id == identity.id,
+                        IdentityGatePermission.is_allowed.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        window_codes = {perm.window_code for perm in perms if perm.window_code is not None}
+        windows_by_code: dict[str, GateAccessWindow] = {}
+        if window_codes:
+            win_rows = (
+                (
+                    await session.execute(
+                        select(GateAccessWindow).where(
+                            GateAccessWindow.window_code.in_(window_codes)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            windows_by_code = {win.window_code: win for win in win_rows}
+
+        if device.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING:
+            if not perms:
+                await self._queue_terminal_delete_pin(
+                    session,
+                    device_serial=device.serial_number,
+                    identity_id=identity.id,
+                    pin=identity.device_pin or 0,
+                )
+                return PunchDecision.DENIED_GATE_UNAUTHORIZED
+            for perm in perms:
+                window = windows_by_code.get(perm.window_code) if perm.window_code else None
+                if perm.window_code is not None and window is None:
+                    continue
+                if _window_permits_punch(window, punch_ist):
+                    return None
+            return PunchDecision.DENIED_TIME_WINDOW
+
+        gate_perm = next((perm for perm in perms if perm.gate_id == device.gate_id), None)
+        if gate_perm is None:
+            await self._queue_terminal_delete_pin(
+                session,
+                device_serial=device.serial_number,
+                identity_id=identity.id,
+                pin=identity.device_pin or 0,
+            )
+            return PunchDecision.DENIED_GATE_UNAUTHORIZED
+
+        if gate_perm.window_code is not None:
+            window = windows_by_code.get(gate_perm.window_code)
+            if window is None or device.gate_id not in set(window.allowed_gate_ids):
+                return PunchDecision.DENIED_TIME_WINDOW
+            if not _window_permits_punch(window, punch_ist):
+                return PunchDecision.DENIED_TIME_WINDOW
+        return None
+
+    async def _process_attlog_line(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        raw_line: str,
+        now_utc: datetime,
+    ) -> bool:
+        parts = raw_line.split("\t")
+        if len(parts) < 4:
+            return False
+        pin = _parse_int_strict(parts[0])
+        punch_time_utc = _parse_ist_punch_timestamp(parts[1])
+        verify_code = _parse_int_strict(parts[3])
+        if pin is None or punch_time_utc is None or verify_code is None:
+            return False
+        try:
+            verify_method = parse_adms_verify_mode(verify_code)
+        except ValueError:
+            return False
+
+        punch_ist = punch_time_utc.astimezone(_IST_TZ)
+        punch_date = punch_ist.date()
+
+        # Rule A — Pass Gate / Desk Live Operator Biometric Scan
+        if device.operational_mode in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            operator = (
+                await session.execute(
+                    select(SystemOperator)
+                    .where(
+                        SystemOperator.device_pin == pin,
+                        SystemOperator.is_active.is_(True),
+                        SystemOperator.can_approve_passes.is_(True),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if operator is not None:
+                await self._handle_operator_desk_scan(
+                    session,
+                    device=device,
+                    operator=operator,
+                    pin=pin,
+                    verify_method=verify_method,
+                    punch_time_utc=punch_time_utc,
+                    raw_line=raw_line,
+                )
+                return True
+
+        # Rule B — ENROLLMENT_DESK Isolation
+        if device.operational_mode is DeviceOperationalMode.ENROLLMENT_DESK:
+            return True
+
+        identity = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.device_pin == pin).limit(1)
+            )
+        ).scalar_one_or_none()
+
+        # Rule C — DORMANT_STANDBY Gate (G7_TARANG when dormant)
+        if device.operational_mode is DeviceOperationalMode.DORMANT_STANDBY:
+            lineage = (
+                await self._build_identity_lineage_snapshot(identity)
+                if identity is not None
+                else None
+            )
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                resulting_presence=identity.presence_state if identity is not None else None,
+                identity_id=identity.id if identity is not None else None,
+                service_no_snapshot=identity.display_pass_code if identity is not None else None,
+                full_name_snapshot=identity.full_name if identity is not None else None,
+                category_snapshot=identity.category.value if identity is not None else None,
+                approver_lineage=lineage,
+                raw_payload=raw_line,
+            )
+            return True
+
+        # Rule D — Live Gate & Roaming Handheld Validation
+        if identity is None:
+            await self._queue_terminal_delete_pin(
+                session,
+                device_serial=device.serial_number,
+                identity_id=None,
+                pin=pin,
+            )
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                resulting_presence=None,
+                identity_id=None,
+                raw_payload=raw_line,
+            )
+            return True
+
+        lineage = await self._build_identity_lineage_snapshot(identity)
+
+        denied_decision: PunchDecision | None = None
+        if (
+            identity.status is IdentityStatus.EXPIRED
+            or punch_date > identity.valid_until
+            or punch_date < identity.valid_from
+        ):
+            denied_decision = PunchDecision.DENIED_EXPIRED
+            await self._queue_terminal_delete_pin(
+                session,
+                device_serial=device.serial_number,
+                identity_id=identity.id,
+                pin=pin,
+            )
+        elif identity.status is not IdentityStatus.ACTIVE:
+            denied_decision = PunchDecision.DENIED_SUSPENDED
+            await self._queue_terminal_delete_pin(
+                session,
+                device_serial=device.serial_number,
+                identity_id=identity.id,
+                pin=pin,
+            )
+        else:
+            denied_decision = await self._check_gate_and_window_access(
+                session,
+                identity=identity,
+                device=device,
+                punch_ist=punch_ist,
+            )
+
+        if denied_decision is not None:
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=denied_decision,
+                resulting_presence=identity.presence_state,
+                identity_id=identity.id,
+                service_no_snapshot=identity.display_pass_code,
+                full_name_snapshot=identity.full_name,
+                category_snapshot=identity.category.value,
+                approver_lineage=lineage,
+                raw_payload=raw_line,
+            )
+            return True
+
+        last_punch_utc = _ensure_aware_utc_opt(identity.last_accepted_punch_at)
+        if last_punch_utc is not None and punch_time_utc < last_punch_utc:
+            hist_decision, hist_presence = await self._evaluate_out_of_order_historical_punch(
+                session,
+                identity=identity,
+                punch_time_utc=punch_time_utc,
+                last_punch_utc=last_punch_utc,
+                cooldown_sec=device.duplicate_cooldown_sec,
+            )
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=hist_decision,
+                resulting_presence=hist_presence,
+                identity_id=identity.id,
+                service_no_snapshot=identity.display_pass_code,
+                full_name_snapshot=identity.full_name,
+                category_snapshot=identity.category.value,
+                approver_lineage=lineage,
+                raw_payload=raw_line,
+            )
+            return True
+
+        decision, next_presence = evaluate_bidirectional_direction(
+            identity.presence_state,
+            last_punch_utc,
+            punch_time_utc,
+            device.duplicate_cooldown_sec,
+        )
+        if decision in {PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT}:
+            identity.presence_state = next_presence
+            identity.last_accepted_punch_at = punch_time_utc
+            identity.last_gate_id = device.gate_id
+            identity.last_device_serial = device.serial_number
+            identity.updated_at = now_utc
+            await session.flush()
+
+        await self._tx_logger.record_gate_transaction(
+            session,
+            event_time=punch_time_utc,
+            device_serial=device.serial_number,
+            device_display_name=device.display_name,
+            gate_id=device.gate_id,
+            device_pin=pin,
+            verify_method=verify_method,
+            decision=decision,
+            resulting_presence=next_presence,
+            identity_id=identity.id,
+            service_no_snapshot=identity.display_pass_code,
+            full_name_snapshot=identity.full_name,
+            category_snapshot=identity.category.value,
+            approver_lineage=lineage,
+            raw_payload=raw_line,
+        )
+        return True
+
+    async def _store_captured_credential(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        pin: int,
+        credential_kind: BiometricCredentialKind,
+        slot_no: int,
+        bio_type_code: int,
+        major_ver: int,
+        minor_ver: int,
+        is_duress: bool,
+        template_b64: str,
+        now_utc: datetime,
+    ) -> UUID | None:
+        if device.operational_mode not in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            return None
+
+        identity = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.device_pin == pin).limit(1)
+            )
+        ).scalar_one_or_none()
+        if identity is None:
+            return None
+
+        approver_stamp = ApproverStampRecord.model_validate(
+            identity.last_renewal_approver_stamp or identity.created_approver_stamp
+        )
+        principal = OperatorPrincipal(
+            id=approver_stamp.approver_identity_id,
+            service_no=approver_stamp.approver_service_no,
+            rank=approver_stamp.approver_rank,
+            full_name=approver_stamp.approver_full_name,
+            role=SystemRole.PASS_AUTHORIZER,
+            can_approve_passes=True,
+            jti=f"adms-capture-{device.serial_number}",
+            issued_at=now_utc,
+            expires_at=now_utc + timedelta(minutes=5),
+        )
+        try:
+            payload = BiometricCredentialUpsertRequest(
+                credential_kind=credential_kind,
+                slot_no=slot_no,
+                bio_type_code=bio_type_code,
+                major_ver=major_ver,
+                minor_ver=minor_ver,
+                is_duress=is_duress,
+                template_b64=template_b64,
+                captured_by_device_serial=device.serial_number,
+                captured_at=now_utc,
+            )
+            await self._biometric_vault_service.upsert_credential(
+                session,
+                identity_id=identity.id,
+                payload=payload,
+                principal=principal,
+                approver_stamp=approver_stamp,
+            )
+        except (IdentityConflictError, IdentityValidationError, ValueError) as exc:
+            _logger.warning(
+                "adms_biometric_capture_skipped",
+                **scrub_value(
+                    {
+                        "serial_number": device.serial_number,
+                        "device_pin": pin,
+                        "credential_kind": credential_kind.value,
+                        "reason": str(exc),
+                    }
+                ),
+            )
+            return None
+        return identity.id
+
+    async def _process_biodata_lines(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        lines: Sequence[str],
+        now_utc: datetime,
+    ) -> list[UUID]:
+        captured_ids: list[UUID] = []
+        for line in lines:
+            fields = _parse_kv_segments(line, prefix="BIODATA")
+            pin = _parse_int_strict(fields.get("Pin") or fields.get("PIN") or "")
+            tmp_b64 = fields.get("Tmp") or fields.get("TMP") or ""
+            if pin is None or not tmp_b64:
+                continue
+            bio_type = _parse_int_strict(fields.get("Type") or "9")
+            if bio_type is None:
+                continue
+            no_val = _parse_int_strict(fields.get("No") or "0") or 0
+            duress_val = bool(_parse_int_strict(fields.get("Duress") or "0") or 0)
+            major_ver = max(1, _parse_int_strict(fields.get("MajorVer") or "37") or 37)
+            minor_ver = max(0, _parse_int_strict(fields.get("MinorVer") or "1") or 1)
+
+            if bio_type == 9:
+                kind = BiometricCredentialKind.VISIBLE_FACE_BIODATA
+                slot_no = 0
+                is_duress = False
+            elif bio_type == 1:
+                kind = BiometricCredentialKind.FINGERPRINT_TMP
+                slot_no = no_val
+                is_duress = duress_val
+            else:
+                continue
+
+            stored_id = await self._store_captured_credential(
+                session,
+                device=device,
+                pin=pin,
+                credential_kind=kind,
+                slot_no=slot_no,
+                bio_type_code=bio_type,
+                major_ver=major_ver,
+                minor_ver=minor_ver,
+                is_duress=is_duress,
+                template_b64=tmp_b64,
+                now_utc=now_utc,
+            )
+            if stored_id is not None and stored_id not in captured_ids:
+                captured_ids.append(stored_id)
+        return captured_ids
+
+    async def _process_operlog_lines(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        table_key: str,
+        lines: Sequence[str],
+        now_utc: datetime,
+    ) -> list[UUID]:
+        captured_ids: list[UUID] = []
+        for line in lines:
+            upper_line = line.upper()
+            if upper_line.startswith("BIOPHOTO ") or table_key == "BIOPHOTO":
+                fields = _parse_kv_segments(line, prefix="BIOPHOTO")
+                pin = _parse_int_strict(fields.get("PIN") or fields.get("Pin") or "")
+                content_b64 = fields.get("Content") or ""
+                if pin is None or not content_b64:
+                    continue
+                bio_type = _parse_int_strict(fields.get("Type") or "9") or 9
+                stored_id = await self._store_captured_credential(
+                    session,
+                    device=device,
+                    pin=pin,
+                    credential_kind=BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                    slot_no=0,
+                    bio_type_code=bio_type,
+                    major_ver=37,
+                    minor_ver=1,
+                    is_duress=False,
+                    template_b64=content_b64,
+                    now_utc=now_utc,
+                )
+            elif upper_line.startswith("FP ") or table_key == "FP":
+                fields = _parse_kv_segments(line, prefix="FP")
+                pin = _parse_int_strict(fields.get("PIN") or fields.get("Pin") or "")
+                tmp_b64 = fields.get("TMP") or fields.get("Tmp") or ""
+                if pin is None or not tmp_b64:
+                    continue
+                fid = _parse_int_strict(fields.get("FID") or fields.get("No") or "0") or 0
+                stored_id = await self._store_captured_credential(
+                    session,
+                    device=device,
+                    pin=pin,
+                    credential_kind=BiometricCredentialKind.FINGERPRINT_TMP,
+                    slot_no=fid,
+                    bio_type_code=1,
+                    major_ver=10,
+                    minor_ver=1,
+                    is_duress=False,
+                    template_b64=tmp_b64,
+                    now_utc=now_utc,
+                )
+            elif upper_line.startswith("USERPIC ") or table_key == "USERPIC":
+                fields = _parse_kv_segments(line, prefix="USERPIC")
+                pin = _parse_int_strict(fields.get("PIN") or fields.get("Pin") or "")
+                content_b64 = fields.get("Content") or ""
+                if pin is None or not content_b64:
+                    continue
+                stored_id = await self._store_captured_credential(
+                    session,
+                    device=device,
+                    pin=pin,
+                    credential_kind=BiometricCredentialKind.USER_REFERENCE_PIC,
+                    slot_no=0,
+                    bio_type_code=0,
+                    major_ver=37,
+                    minor_ver=1,
+                    is_duress=False,
+                    template_b64=content_b64,
+                    now_utc=now_utc,
+                )
+            else:
+                # Gracefully ignore OPLOG, USER, and other informational OPERLOG records.
+                continue
+
+            if stored_id is not None and stored_id not in captured_ids:
+                captured_ids.append(stored_id)
+        return captured_ids
+
+    async def handle_cdata_post(
+        self,
+        session: AsyncSession,
+        *,
+        raw_sn: str | None,
+        table: str | None,
+        stamp: str | None,
+        client_ip: str | None,
+        reported_mac: str | None,
+        raw_body: str,
+    ) -> str:
+        """Process ATTLOG, BIODATA, OPERLOG, BIOPHOTO, FP, USERPIC, and options pushes."""
+        now_utc = datetime.now(UTC)
+        device = await self._verify_and_update_device(
+            session,
+            raw_sn=raw_sn,
+            client_ip=client_ip,
+            reported_mac=reported_mac,
+            now_utc=now_utc,
+        )
+        table_key = (table or "").strip().upper()
+        lines = [line for line in raw_body.splitlines() if line.strip()]
+
+        if table_key == "OPTIONS":
+            await session.commit()
+            return "OK"
+
+        if table_key == "ATTLOG":
+            if stamp and stamp.strip():
+                device.attlog_stamp = stamp.strip()[:64]
+            processed = 0
+            for line in lines:
+                if await self._process_attlog_line(
+                    session,
+                    device=device,
+                    raw_line=line,
+                    now_utc=now_utc,
+                ):
+                    processed += 1
+            await session.commit()
+            return f"OK: {processed}"
+
+        captured_ids: list[UUID] = []
+        if table_key == "BIODATA":
+            captured_ids = await self._process_biodata_lines(
+                session,
+                device=device,
+                lines=lines,
+                now_utc=now_utc,
+            )
+        elif table_key in {"OPERLOG", "BIOPHOTO", "FP", "USERPIC"}:
+            if table_key == "OPERLOG" and stamp and stamp.strip():
+                device.operlog_stamp = stamp.strip()[:64]
+            captured_ids = await self._process_operlog_lines(
+                session,
+                device=device,
+                table_key=table_key,
+                lines=lines,
+                now_utc=now_utc,
+            )
+
+        for captured_id in captured_ids:
+            await self._sync_orchestrator.sync_identity_to_authorized_devices(
+                session,
+                captured_id,
+            )
+
+        await session.commit()
+        return f"OK: {len(lines)}"
