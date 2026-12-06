@@ -400,6 +400,50 @@ class OperatorLoginResponse(_ImmutableContract):
     operator: OperatorPublicView
 
 
+class OperatorMeResponse(_ImmutableContract):
+    """Authenticated operator profile hydrated with live PolicyGovernance capabilities."""
+
+    operator_id: UUID
+    service_no: str
+    rank: str
+    full_name: str
+    role: SystemRole
+    can_approve_passes: bool
+    effective_capabilities: list[RoleCapabilityKey]
+
+
+class KioskDisplayTokenRequest(_ImmutableContract):
+    """Issue a gate-locked read-only WALL_KIOSK display credential for a 55-inch TV."""
+
+    gate_id: str
+    ttl_days: int = Field(default=30, ge=1, le=365)
+    workstation_label: str = Field(min_length=2, max_length=120)
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        return _assert_dpdp_safe_str(normalized, "gate_id")
+
+    @field_validator("workstation_label")
+    @classmethod
+    def _validate_workstation_label(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "workstation_label")
+        if len(normalized) < 2:
+            raise ValueError("workstation_label must be at least 2 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "workstation_label")
+
+
+class KioskDisplayTokenResponse(_ImmutableContract):
+    """Scoped long-lived read-only WALL_KIOSK credential locked to a single gate."""
+
+    kiosk_token: str
+    token_kind: Literal["WALL_KIOSK"] = "WALL_KIOSK"  # noqa: S105
+    gate_id: str
+    workstation_label: str
+    expires_at: datetime
+
+
 class ApproverTicketRequest(_ImmutableContract):
     """Request to mint a 60-second single-use biometric approver stamp ticket."""
 

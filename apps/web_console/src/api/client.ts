@@ -1,0 +1,215 @@
+export class ApiError extends Error {
+  readonly status: number;
+  readonly detail: string;
+
+  constructor(status: number, detail: string) {
+    super(detail);
+    this.name = "ApiError";
+    this.status = status;
+    this.detail = detail;
+  }
+}
+
+const TOKEN_STORAGE_KEY = "afs_sulur_operator_token";
+const KIOSK_TOKEN_PREFIX = "afs_sulur_kiosk_token:";
+
+export function getStoredOperatorToken(): string | null {
+  try {
+    return window.sessionStorage.getItem(TOKEN_STORAGE_KEY);
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredOperatorToken(token: string | null): void {
+  try {
+    if (token === null) {
+      window.sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    } else {
+      window.sessionStorage.setItem(TOKEN_STORAGE_KEY, token);
+    }
+  } catch {
+    // Ignore storage unavailability in constrained browser contexts
+  }
+}
+
+export function getStoredKioskToken(gateId: string): string | null {
+  try {
+    return window.sessionStorage.getItem(
+      `${KIOSK_TOKEN_PREFIX}${gateId.trim().toUpperCase()}`
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function setStoredKioskToken(gateId: string, token: string | null): void {
+  const key = `${KIOSK_TOKEN_PREFIX}${gateId.trim().toUpperCase()}`;
+  try {
+    if (token === null) {
+      window.sessionStorage.removeItem(key);
+    } else {
+      window.sessionStorage.setItem(key, token);
+    }
+  } catch {
+    // Ignore storage unavailability
+  }
+}
+
+export interface ApiRequestOptions {
+  method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+  body?: unknown;
+  token?: string | null;
+  approverTicket?: string | null;
+  params?: Record<string, string | number | boolean | null | undefined>;
+}
+
+function buildUrl(
+  path: string,
+  params?: Record<string, string | number | boolean | null | undefined>
+): string {
+  if (!params) {
+    return path;
+  }
+  const search = new URLSearchParams();
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined && value !== null && String(value) !== "") {
+      search.set(key, String(value));
+    }
+  }
+  const qs = search.toString();
+  return qs ? `${path}?${qs}` : path;
+}
+
+function formatErrorDetail(payload: unknown, fallbackStatus: number): string {
+  if (typeof payload === "string" && payload.trim()) {
+    return payload;
+  }
+  if (payload && typeof payload === "object" && "detail" in payload) {
+    const detail = (payload as { detail: unknown }).detail;
+    if (typeof detail === "string") {
+      return detail;
+    }
+    if (Array.isArray(detail)) {
+      return detail
+        .map((item) => {
+          if (item && typeof item === "object" && "msg" in item) {
+            const loc = Array.isArray((item as { loc?: unknown }).loc)
+              ? ((item as { loc: unknown[] }).loc.join(".") + ": ")
+              : "";
+            return `${loc}${String((item as { msg: unknown }).msg)}`;
+          }
+          return JSON.stringify(item);
+        })
+        .join("; ");
+    }
+  }
+  return `Request failed with status ${fallbackStatus}`;
+}
+
+async function performRequest(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<Response> {
+  const {
+    method = "GET",
+    body,
+    token = getStoredOperatorToken(),
+    approverTicket,
+    params,
+  } = options;
+  const headers: Record<string, string> = {};
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  if (approverTicket) {
+    headers["X-Approver-Biometric-Ticket"] = approverTicket;
+  }
+  let serializedBody: string | undefined;
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    serializedBody = JSON.stringify(body);
+  }
+
+  let response: Response;
+  try {
+    response = await fetch(buildUrl(path, params), {
+      method,
+      headers,
+      body: serializedBody,
+    });
+  } catch {
+    throw new ApiError(
+      0,
+      "Core Server unreachable (offline LAN or connection interrupted)"
+    );
+  }
+
+  if (!response.ok) {
+    let parsed: unknown = null;
+    try {
+      parsed = await response.json();
+    } catch {
+      try {
+        parsed = await response.text();
+      } catch {
+        parsed = null;
+      }
+    }
+    throw new ApiError(
+      response.status,
+      formatErrorDetail(parsed, response.status)
+    );
+  }
+  return response;
+}
+
+export async function apiRequest<T>(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const response = await performRequest(path, options);
+  return (await response.json()) as T;
+}
+
+export async function apiRequestText(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<string> {
+  const response = await performRequest(path, options);
+  return await response.text();
+}
+
+export function buildGateWallWsUrl(gateId: string, token: string | null): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const normalizedGate = encodeURIComponent(gateId.trim().toUpperCase());
+  const base = `${protocol}//${window.location.host}/ws/gates/${normalizedGate}/wall`;
+  if (!token) {
+    return base;
+  }
+  return `${base}?token=${encodeURIComponent(token)}`;
+}
+
+export function formatIstTimestamp(isoStr: string | null | undefined): string {
+  if (!isoStr) {
+    return "—";
+  }
+  const date = new Date(isoStr);
+  if (Number.isNaN(date.getTime())) {
+    return isoStr;
+  }
+  try {
+    return new Intl.DateTimeFormat("en-IN", {
+      timeZone: "Asia/Kolkata",
+      year: "numeric",
+      month: "short",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(date) + " IST";
+  } catch {
+    return date.toISOString();
+  }
+}

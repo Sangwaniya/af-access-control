@@ -10,7 +10,13 @@ from uuid import uuid4
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from core_server.security.auth_rbac import AuthenticationError, OperatorPrincipal, TokenService
+from core_server.security.auth_rbac import (
+    AuthenticationError,
+    KioskDisplayPrincipal,
+    KioskGateMismatchError,
+    OperatorPrincipal,
+    TokenService,
+)
 from core_server.services.live_event_bus import LiveEventBus
 from shared_contracts.enums import WallEventKind
 from shared_contracts.schemas import GateWallLiveEvent
@@ -39,6 +45,23 @@ def _authenticate_websocket(websocket: WebSocket) -> OperatorPrincipal | None:
         return token_service.verify_operator_token(token)
     except AuthenticationError:
         return None
+
+
+def _authenticate_gate_wall_websocket(
+    websocket: WebSocket,
+    gate_id: str,
+) -> tuple[OperatorPrincipal | KioskDisplayPrincipal | None, str]:
+    token = _extract_ws_bearer_token(websocket)
+    if token is None:
+        return (None, "Missing or invalid bearer token")
+    token_service = cast(TokenService, websocket.app.state.token_service)
+    try:
+        principal = token_service.verify_wall_viewer_token(token, gate_id=gate_id)
+        return (principal, "")
+    except KioskGateMismatchError:
+        return (None, "Kiosk token gate_id mismatch")
+    except AuthenticationError:
+        return (None, "Missing or invalid bearer token")
 
 
 async def _wait_for_client_disconnect(websocket: WebSocket) -> None:
@@ -81,9 +104,9 @@ async def _pump_websocket_queue(
 @router.websocket("/gates/{gate_id}/wall")
 async def gate_wall_websocket(websocket: WebSocket, gate_id: str) -> None:
     """Stream real-time personnel, ANPR vehicle, and alert events for one gate's 55-inch TV."""
-    principal = _authenticate_websocket(websocket)
+    principal, error_reason = _authenticate_gate_wall_websocket(websocket, gate_id)
     if principal is None:
-        await websocket.close(code=1008, reason="Missing or invalid bearer token")
+        await websocket.close(code=1008, reason=error_reason)
         return
 
     await websocket.accept()

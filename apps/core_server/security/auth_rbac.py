@@ -7,7 +7,7 @@ import hmac
 import json
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
-from typing import Annotated, Any, ClassVar, cast
+from typing import Annotated, Any, ClassVar, Literal, cast
 from uuid import UUID, uuid4
 
 from argon2 import PasswordHasher
@@ -20,12 +20,17 @@ from core_server.config import Settings
 from shared_contracts.enums import SystemRole
 
 _SIGNING_SCHEME = "afs1"
+_KIOSK_SIGNING_SCHEME = "afsk1"
 _PASSWORD_HASHER = PasswordHasher()
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 
 
 class AuthenticationError(ValueError):
     """Raised when an operator bearer credential is malformed, tampered, or expired."""
+
+
+class KioskGateMismatchError(PermissionError):
+    """Raised when a gate-locked WALL_KIOSK credential attempts to read another gate."""
 
 
 class OperatorPrincipal(BaseModel):
@@ -39,6 +44,21 @@ class OperatorPrincipal(BaseModel):
     full_name: str
     role: SystemRole
     can_approve_passes: bool
+    jti: str
+    issued_at: datetime
+    expires_at: datetime
+
+
+class KioskDisplayPrincipal(BaseModel):
+    """Least-privilege gate-locked principal extracted from a WALL_KIOSK display token."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    token_kind: Literal["WALL_KIOSK"] = "WALL_KIOSK"  # noqa: S105
+    gate_id: str
+    workstation_label: str
+    issued_by_operator_id: UUID
+    issued_by_service_no: str
     jti: str
     issued_at: datetime
     expires_at: datetime
@@ -112,6 +132,7 @@ class TokenService:
         expires_at = issued_at + timedelta(minutes=ttl)
 
         claims: dict[str, Any] = {
+            "token_kind": "OPERATOR",
             "sub": str(operator_id),
             "service_no": service_no,
             "rank": rank,
@@ -150,6 +171,8 @@ class TokenService:
 
         if not isinstance(claims, dict):
             raise AuthenticationError("Invalid operator claims structure")
+        if claims.get("token_kind", "OPERATOR") != "OPERATOR":
+            raise AuthenticationError("Credential token_kind is not valid for operator endpoints")
 
         try:
             iat_ts = int(claims["iat"])
@@ -179,6 +202,111 @@ class TokenService:
             issued_at=datetime.fromtimestamp(iat_ts, tz=UTC),
             expires_at=datetime.fromtimestamp(exp_ts, tz=UTC),
         )
+
+    def issue_kiosk_display_token(
+        self,
+        *,
+        gate_id: str,
+        workstation_label: str,
+        issued_by_operator_id: UUID,
+        issued_by_service_no: str,
+        ttl_days: int = 30,
+        now: datetime | None = None,
+    ) -> tuple[str, datetime]:
+        """Mint a domain-separated HMAC-SHA256 WALL_KIOSK token locked to one gate_id."""
+        if ttl_days < 1 or ttl_days > 365:
+            raise ValueError("ttl_days must be between 1 and 365")
+        norm_gate = gate_id.strip().upper()
+        norm_label = workstation_label.strip()
+        if not norm_gate or not norm_label:
+            raise ValueError("gate_id and workstation_label must not be blank")
+
+        issued_at = (now or datetime.now(UTC)).astimezone(UTC)
+        expires_at = issued_at + timedelta(days=ttl_days)
+        claims: dict[str, Any] = {
+            "token_kind": "WALL_KIOSK",
+            "gate_id": norm_gate,
+            "workstation_label": norm_label,
+            "sub": str(issued_by_operator_id),
+            "issued_by_service_no": issued_by_service_no,
+            "iat": int(issued_at.timestamp()),
+            "exp": int(expires_at.timestamp()),
+            "jti": uuid4().hex,
+        }
+        canonical = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        payload_b64 = _b64u_encode(canonical)
+        signing_input = f"{_KIOSK_SIGNING_SCHEME}.{payload_b64}"
+        signature_b64 = self._sign_segment(signing_input)
+        return (f"{signing_input}.{signature_b64}", expires_at)
+
+    def verify_kiosk_display_token(
+        self,
+        token_str: str,
+        now: datetime | None = None,
+    ) -> KioskDisplayPrincipal:
+        """Verify HMAC-SHA256 signature, WALL_KIOSK domain claim, and expiry."""
+        parts = token_str.split(".")
+        if len(parts) != 3 or parts[0] != _KIOSK_SIGNING_SCHEME:
+            raise AuthenticationError("Malformed kiosk display credential")
+
+        scheme, payload_b64, signature_b64 = parts
+        expected_sig = self._sign_segment(f"{scheme}.{payload_b64}")
+        if not hmac.compare_digest(signature_b64, expected_sig):
+            raise AuthenticationError("Kiosk display credential signature verification failed")
+
+        try:
+            claims = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthenticationError("Corrupted kiosk display credential claims") from exc
+
+        if not isinstance(claims, dict) or claims.get("token_kind") != "WALL_KIOSK":
+            raise AuthenticationError("Invalid kiosk display token_kind claim")
+
+        try:
+            iat_ts = int(claims["iat"])
+            exp_ts = int(claims["exp"])
+            gate_id = str(claims["gate_id"]).strip().upper()
+            workstation_label = str(claims["workstation_label"]).strip()
+            issued_by_operator_id = UUID(str(claims["sub"]))
+            issued_by_service_no = str(claims["issued_by_service_no"]).strip()
+            jti = str(claims["jti"]).strip()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthenticationError("Incomplete or invalid kiosk display claims") from exc
+
+        if not gate_id or not workstation_label or not issued_by_service_no or not jti:
+            raise AuthenticationError("Blank required fields in kiosk display claims")
+
+        current_ts = int((now or datetime.now(UTC)).astimezone(UTC).timestamp())
+        if current_ts >= exp_ts:
+            raise AuthenticationError("Kiosk display credential expired")
+
+        return KioskDisplayPrincipal(
+            gate_id=gate_id,
+            workstation_label=workstation_label,
+            issued_by_operator_id=issued_by_operator_id,
+            issued_by_service_no=issued_by_service_no,
+            jti=jti,
+            issued_at=datetime.fromtimestamp(iat_ts, tz=UTC),
+            expires_at=datetime.fromtimestamp(exp_ts, tz=UTC),
+        )
+
+    def verify_wall_viewer_token(
+        self,
+        token_str: str,
+        *,
+        gate_id: str,
+        now: datetime | None = None,
+    ) -> OperatorPrincipal | KioskDisplayPrincipal:
+        """Verify either an OperatorPrincipal or a gate-matched KioskDisplayPrincipal."""
+        normalized_gate = gate_id.strip().upper()
+        if token_str.startswith(f"{_KIOSK_SIGNING_SCHEME}."):
+            kiosk = self.verify_kiosk_display_token(token_str, now=now)
+            if kiosk.gate_id != normalized_gate:
+                raise KioskGateMismatchError(
+                    f"Kiosk token for gate {kiosk.gate_id} is forbidden on gate {normalized_gate}"
+                )
+            return kiosk
+        return self.verify_operator_token(token_str, now=now)
 
 
 def get_token_service(request: Request) -> TokenService:
@@ -224,3 +352,33 @@ def require_roles(
         return principal
 
     return _role_guard
+
+
+def require_gate_wall_viewer(
+    gate_id: str,
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_SCHEME)],
+    token_service: Annotated[TokenService, Depends(get_token_service)],
+) -> OperatorPrincipal | KioskDisplayPrincipal:
+    """FastAPI dependency allowing Operators or a gate-matched WALL_KIOSK display token."""
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer credential for gate wall access",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        return token_service.verify_wall_viewer_token(
+            credentials.credentials,
+            gate_id=gate_id,
+        )
+    except KioskGateMismatchError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=str(exc),
+        ) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc

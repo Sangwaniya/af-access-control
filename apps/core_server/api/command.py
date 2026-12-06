@@ -16,8 +16,10 @@ from core_server.security.approver_stamp import (
     TicketValidationError,
 )
 from core_server.security.auth_rbac import (
+    KioskDisplayPrincipal,
     OperatorPrincipal,
     get_current_principal,
+    require_gate_wall_viewer,
     require_roles,
 )
 from core_server.services.command_watchdog_service import (
@@ -293,7 +295,10 @@ async def manual_workstation_checkout(
 @router.get("/gates/{gate_id}/wall-state", response_model=GateWallStateSnapshotResponse)
 async def get_gate_wall_state(
     gate_id: str,
-    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    principal: Annotated[
+        OperatorPrincipal | KioskDisplayPrincipal,
+        Depends(require_gate_wall_viewer),
+    ],
     live_event_bus: Annotated[LiveEventBus, Depends(_get_live_event_bus)],
 ) -> GateWallStateSnapshotResponse:
     """Return instant in-memory sticky 55-inch Smart TV gate state with zero disk I/O."""

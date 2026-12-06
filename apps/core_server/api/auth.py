@@ -1,8 +1,8 @@
-"""Authentication and single-use biometric approver ticket API endpoints."""
+"""Authentication, /me bootstrap, kiosk display token, and biometric approver ticket APIs."""
 
 from typing import Annotated, cast
 
-from fastapi import APIRouter, Depends, HTTPException, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -10,21 +10,35 @@ from core_server.config import Settings
 from core_server.db import get_db_session
 from core_server.models.device import DeviceRecord
 from core_server.models.operator import SystemOperator
-from core_server.security.approver_stamp import ApproverBiometricError, ApproverTicketManager
+from core_server.security.approver_stamp import (
+    ApproverBiometricError,
+    ApproverTicketManager,
+    TicketReplayError,
+    TicketValidationError,
+)
 from core_server.security.auth_rbac import (
     OperatorPrincipal,
     TokenService,
+    get_current_principal,
     get_token_service,
     require_roles,
     verify_password,
 )
 from core_server.services.audit_service import AuditService
-from shared_contracts.enums import SystemRole
+from core_server.services.policy_governance_service import PolicyGovernanceService
+from shared_contracts.enums import RoleCapabilityKey, SystemRole
 from shared_contracts.schemas import (
+    APPROVER_ACTION_DEVICE_MODE,
+    APPROVER_ACTION_PASS,
+    APPROVER_ACTION_POLICY_GOVERNANCE,
+    ApproverStampRecord,
     ApproverTicketRequest,
     ApproverTicketResponse,
+    KioskDisplayTokenRequest,
+    KioskDisplayTokenResponse,
     OperatorLoginRequest,
     OperatorLoginResponse,
+    OperatorMeResponse,
     OperatorPublicView,
 )
 
@@ -41,6 +55,44 @@ def _get_approver_manager(request: Request) -> ApproverTicketManager:
 
 def _get_audit_service(request: Request) -> AuditService:
     return cast(AuditService, request.app.state.audit_service)
+
+
+def _get_policy_service(request: Request) -> PolicyGovernanceService:
+    return cast(PolicyGovernanceService, request.app.state.policy_governance_service)
+
+
+async def _consume_kiosk_approver_ticket(
+    approver_manager: ApproverTicketManager,
+    ticket_header: str | None,
+) -> ApproverStampRecord:
+    if not ticket_header:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing X-Approver-Biometric-Ticket header for kiosk token issuance",
+        )
+    allowed_actions = (
+        APPROVER_ACTION_POLICY_GOVERNANCE,
+        APPROVER_ACTION_PASS,
+        APPROVER_ACTION_DEVICE_MODE,
+    )
+    last_exc: Exception | None = None
+    for idx, expected_action in enumerate(allowed_actions):
+        try:
+            return await approver_manager.consume_ticket(
+                ticket_header,
+                expected_action=expected_action,
+            )
+        except TicketReplayError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except (TicketValidationError, ApproverBiometricError) as exc:
+            last_exc = exc
+            if "action mismatch" in str(exc).lower() and idx + 1 < len(allowed_actions):
+                continue
+            raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail=str(last_exc or "Invalid X-Approver-Biometric-Ticket"),
+    )
 
 
 @router.post("/login", response_model=OperatorLoginResponse)
@@ -167,4 +219,77 @@ async def mint_approver_ticket(
         ttl_sec=settings.APPROVER_TICKET_TTL_SEC,
         action=payload.action,
         approver_stamp=stamp,
+    )
+
+
+@router.get("/me", response_model=OperatorMeResponse)
+async def get_authenticated_operator_me(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    policy_service: Annotated[PolicyGovernanceService, Depends(_get_policy_service)],
+) -> OperatorMeResponse:
+    """Return authenticated operator identity hydrated with live RoleCapabilityGrant keys."""
+    effective_capabilities: list[RoleCapabilityKey] = []
+    for cap_key in RoleCapabilityKey:
+        grant = await policy_service.get_role_capability(
+            session,
+            role=principal.role,
+            capability_key=cap_key,
+        )
+        if grant.is_allowed:
+            effective_capabilities.append(cap_key)
+
+    return OperatorMeResponse(
+        operator_id=principal.id,
+        service_no=principal.service_no,
+        rank=principal.rank,
+        full_name=principal.full_name,
+        role=principal.role,
+        can_approve_passes=principal.can_approve_passes,
+        effective_capabilities=effective_capabilities,
+    )
+
+
+@router.post("/kiosk-display-token", response_model=KioskDisplayTokenResponse)
+async def issue_kiosk_display_token(
+    payload: KioskDisplayTokenRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    token_service: Annotated[TokenService, Depends(get_token_service)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> KioskDisplayTokenResponse:
+    """Mint a gate-locked read-only WALL_KIOSK token for a 55-inch gate TV display."""
+    approver_stamp = await _consume_kiosk_approver_ticket(approver_manager, approver_ticket)
+    kiosk_token, expires_at = token_service.issue_kiosk_display_token(
+        gate_id=payload.gate_id,
+        workstation_label=payload.workstation_label,
+        issued_by_operator_id=principal.id,
+        issued_by_service_no=principal.service_no,
+        ttl_days=payload.ttl_days,
+    )
+    await audit_service.record_event(
+        session,
+        actor_id=principal.id,
+        actor_service_no=principal.service_no,
+        actor_role=principal.role.value,
+        action_type="KIOSK_DISPLAY_TOKEN_ISSUED",
+        target_type="gate_kiosk_displays",
+        target_id=payload.gate_id,
+        after_state={
+            "gate_id": payload.gate_id,
+            "workstation_label": payload.workstation_label,
+            "ttl_days": payload.ttl_days,
+            "expires_at": expires_at.isoformat(),
+        },
+        approver_stamp=approver_stamp,
+    )
+    await session.commit()
+
+    return KioskDisplayTokenResponse(
+        kiosk_token=kiosk_token,
+        gate_id=payload.gate_id,
+        workstation_label=payload.workstation_label,
+        expires_at=expires_at,
     )

@@ -2,8 +2,11 @@
 
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
+from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 
 from core_server.api.access_windows import router as access_windows_router
 from core_server.api.adms_admin import router as adms_admin_router
@@ -174,6 +177,12 @@ def create_app(
     application.state.adms_ingestion_service = adms_ingestion_service
     application.state.command_watchdog_service = command_watchdog_service
 
+    _ui_csp = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    )
+
     @application.middleware("http")
     async def enforce_offline_security_headers(
         request: Request,
@@ -182,7 +191,10 @@ def create_app(
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "default-src 'self'"
+        if request.url.path.startswith(("/api/", "/iclock/")):
+            response.headers["Content-Security-Policy"] = "default-src 'self'"
+        else:
+            response.headers["Content-Security-Policy"] = _ui_csp
         return response
 
     application.include_router(health_router)
@@ -200,6 +212,34 @@ def create_app(
     application.include_router(command_router)
     application.include_router(policies_router)
     application.include_router(ws_live_router)
+
+    ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
+    index_html = ui_dist_dir / "index.html"
+    if index_html.is_file():
+        assets_dir = ui_dist_dir / "assets"
+        if assets_dir.is_dir():
+            application.mount(
+                "/assets",
+                StaticFiles(directory=str(assets_dir)),
+                name="ui-assets",
+            )
+
+        @application.get("/", include_in_schema=False)
+        @application.get("/login", include_in_schema=False)
+        @application.get("/app", include_in_schema=False)
+        async def serve_spa_root() -> FileResponse:
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+        @application.get("/app/{full_path:path}", include_in_schema=False)
+        async def serve_spa_app(full_path: str) -> FileResponse:
+            del full_path
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+        @application.get("/wall/{gate_id}", include_in_schema=False)
+        async def serve_spa_wall(gate_id: str) -> FileResponse:
+            del gate_id
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
     return application
 
 

@@ -1,12 +1,26 @@
 ifeq ($(OS),Windows_NT)
 	VENV_PYTHON := .venv/Scripts/python.exe
 	PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),python)
+	NPM := npm.cmd
 else
 	VENV_PYTHON := .venv/bin/python
 	PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),python3)
+	NPM := npm
 endif
 
-.PHONY: lint typecheck secscan test verify infra-up infra-down
+.PHONY: ui-install ui-typecheck ui-test ui-build lint typecheck secscan test verify infra-up infra-down
+
+ui-install:
+	"$(NPM)" --prefix apps/web_console install --no-audit --no-fund
+
+ui-typecheck:
+	"$(NPM)" --prefix apps/web_console run typecheck
+
+ui-test:
+	"$(NPM)" --prefix apps/web_console run test
+
+ui-build:
+	"$(NPM)" --prefix apps/web_console run build
 
 lint:
 	"$(PYTHON)" -m ruff check apps packages simulators tests
@@ -21,7 +35,7 @@ secscan:
 test:
 	"$(PYTHON)" -m pytest
 
-verify: lint typecheck secscan test
+verify: ui-typecheck ui-test ui-build lint typecheck secscan test
 
 infra-up:
 	docker compose -f infra/ubuntu_ml110/docker-compose.yml up -d

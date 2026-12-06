@@ -34,3 +34,8 @@ htmlcov/
 Thumbs.db
 .vscode/
 .idea/
+
+# Frontend web console build and test artifacts
+apps/web_console/node_modules/
+apps/web_console/coverage/
+*.tsbuildinfo

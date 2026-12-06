@@ -8,10 +8,13 @@ from core_server.security.approver_stamp import (
 )
 from core_server.security.auth_rbac import (
     AuthenticationError,
+    KioskDisplayPrincipal,
+    KioskGateMismatchError,
     OperatorPrincipal,
     TokenService,
     get_current_principal,
     hash_password,
+    require_gate_wall_viewer,
     require_roles,
     verify_password,
 )
@@ -32,6 +35,8 @@ __all__ = [
     "AuthenticationError",
     "CryptoVault",
     "InvalidQrSlipError",
+    "KioskDisplayPrincipal",
+    "KioskGateMismatchError",
     "OperatorPrincipal",
     "QrSlipClaims",
     "QrSlipSigner",
@@ -42,6 +47,7 @@ __all__ = [
     "VaultIntegrityError",
     "get_current_principal",
     "hash_password",
+    "require_gate_wall_viewer",
     "require_roles",
     "verify_password",
 ]
