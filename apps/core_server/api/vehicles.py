@@ -15,6 +15,7 @@ from core_server.security.auth_rbac import (
     get_current_principal,
     require_roles,
 )
+from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.vehicle_service import (
     InvalidPlateFormatError,
     VehicleConflictError,
@@ -22,7 +23,12 @@ from core_server.services.vehicle_service import (
     VehicleService,
     VehicleValidationError,
 )
-from shared_contracts.enums import ComplianceAlertTier, SystemRole, VehicleStatus
+from shared_contracts.enums import (
+    ComplianceAlertTier,
+    RoleCapabilityKey,
+    SystemRole,
+    VehicleStatus,
+)
 from shared_contracts.schemas import (
     AnprGateDecisionResponse,
     AnprScanEventRequest,
@@ -39,7 +45,16 @@ def _get_vehicle_service(request: Request) -> VehicleService:
     return cast(VehicleService, request.app.state.vehicle_service)
 
 
+def _get_policy_service(request: Request) -> PolicyGovernanceService | None:
+    return cast(
+        PolicyGovernanceService | None,
+        getattr(request.app.state, "policy_governance_service", None),
+    )
+
+
 def _translate_vehicle_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if isinstance(exc, VehicleNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, VehicleConflictError):
@@ -65,9 +80,19 @@ async def enroll_vehicle(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(get_approver_manager)],
     vehicle_service: Annotated[VehicleService, Depends(_get_vehicle_service)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> VehicleDetailResponse:
     """Enroll a vehicle (.C1/.C2) under an ACTIVE owner with live biometric ApprovalLineage."""
+    if policy_service is not None:
+        try:
+            await policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
+            )
+        except PermissionError as exc:
+            raise _translate_vehicle_error(exc) from exc
     approver_stamp = await consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         return await vehicle_service.enroll_vehicle(
@@ -76,7 +101,12 @@ async def enroll_vehicle(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (VehicleNotFoundError, VehicleConflictError, VehicleValidationError) as exc:
+    except (
+        PermissionError,
+        VehicleNotFoundError,
+        VehicleConflictError,
+        VehicleValidationError,
+    ) as exc:
         raise _translate_vehicle_error(exc) from exc
 
 
@@ -146,9 +176,19 @@ async def update_vehicle_documents(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(get_approver_manager)],
     vehicle_service: Annotated[VehicleService, Depends(_get_vehicle_service)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> VehicleDetailResponse:
     """Renew RC/DL/Insurance/PUC/Permit dates while keeping created_approver_stamp immutable."""
+    if policy_service is not None:
+        try:
+            await policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
+            )
+        except PermissionError as exc:
+            raise _translate_vehicle_error(exc) from exc
     approver_stamp = await consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         return await vehicle_service.update_documents(
@@ -158,7 +198,12 @@ async def update_vehicle_documents(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (VehicleNotFoundError, VehicleConflictError, VehicleValidationError) as exc:
+    except (
+        PermissionError,
+        VehicleNotFoundError,
+        VehicleConflictError,
+        VehicleValidationError,
+    ) as exc:
         raise _translate_vehicle_error(exc) from exc
 
 

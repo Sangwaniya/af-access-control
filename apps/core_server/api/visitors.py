@@ -16,6 +16,7 @@ from core_server.security.auth_rbac import (
 )
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
+from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.visitor_service import (
     VisitorConflictError,
     VisitorNotFoundError,
@@ -25,6 +26,7 @@ from core_server.services.visitor_service import (
 from shared_contracts.enums import (
     RfidCardColorBatch,
     RfidCardStatus,
+    RoleCapabilityKey,
     SecurityZone,
     SystemRole,
     VisitorPassStatus,
@@ -53,7 +55,16 @@ def _get_adms_orchestrator(request: Request) -> AdmsSyncOrchestrator:
     return cast(AdmsSyncOrchestrator, request.app.state.adms_sync_orchestrator)
 
 
+def _get_policy_service(request: Request) -> PolicyGovernanceService | None:
+    return cast(
+        PolicyGovernanceService | None,
+        getattr(request.app.state, "policy_governance_service", None),
+    )
+
+
 def _translate_visitor_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if isinstance(exc, VisitorNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, VisitorConflictError):
@@ -152,9 +163,19 @@ async def issue_visitor_pass(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(get_approver_manager)],
     visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> VisitorPassResponse:
     """Issue a visitor pass with zone escort validation, RFID checkout, and ApprovalLineage."""
+    if policy_service is not None:
+        try:
+            await policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.ISSUE_VISITOR_PASS,
+            )
+        except PermissionError as exc:
+            raise _translate_visitor_error(exc) from exc
     approver_stamp = await consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         return await visitor_service.issue_visitor_pass(
@@ -163,7 +184,12 @@ async def issue_visitor_pass(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (VisitorNotFoundError, VisitorConflictError, VisitorValidationError) as exc:
+    except (
+        PermissionError,
+        VisitorNotFoundError,
+        VisitorConflictError,
+        VisitorValidationError,
+    ) as exc:
         raise _translate_visitor_error(exc) from exc
 
 

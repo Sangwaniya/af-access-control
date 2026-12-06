@@ -67,6 +67,8 @@ def _get_approver_manager(request: Request) -> ApproverTicketManager:
 
 
 def _translate_command_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if isinstance(exc, CommandNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, CommandConflictError):
@@ -145,11 +147,14 @@ async def run_watchdog_sweep(
 ) -> list[WatchdogAlertResponse]:
     """Run idempotent overstay watchdog sweep across workers, visitors, and vehicles."""
     resolved_payload = payload or WatchdogSweepRequest()
-    return await command_service.run_overstay_watchdog_sweep(
-        session,
-        resolved_payload,
-        actor=principal,
-    )
+    try:
+        return await command_service.run_overstay_watchdog_sweep(
+            session,
+            resolved_payload,
+            actor=principal,
+        )
+    except PermissionError as exc:
+        raise _translate_command_error(exc) from exc
 
 
 @router.get("/watchdog/alerts", response_model=list[WatchdogAlertResponse])
@@ -204,7 +209,12 @@ async def acknowledge_watchdog_alert(
             resolve=action.resolve,
             note=action.note,
         )
-    except (CommandNotFoundError, CommandConflictError, CommandValidationError) as exc:
+    except (
+        PermissionError,
+        CommandNotFoundError,
+        CommandConflictError,
+        CommandValidationError,
+    ) as exc:
         raise _translate_command_error(exc) from exc
 
 
@@ -235,7 +245,12 @@ async def resolve_watchdog_alert(
             resolve=True,
             note=action.note,
         )
-    except (CommandNotFoundError, CommandConflictError, CommandValidationError) as exc:
+    except (
+        PermissionError,
+        CommandNotFoundError,
+        CommandConflictError,
+        CommandValidationError,
+    ) as exc:
         raise _translate_command_error(exc) from exc
 
 
@@ -266,7 +281,12 @@ async def manual_workstation_checkout(
             actor=principal,
             approver_stamp=approver_stamp,
         )
-    except (CommandNotFoundError, CommandConflictError, CommandValidationError) as exc:
+    except (
+        PermissionError,
+        CommandNotFoundError,
+        CommandConflictError,
+        CommandValidationError,
+    ) as exc:
         raise _translate_command_error(exc) from exc
 
 
@@ -289,8 +309,14 @@ async def get_daily_summary_report(
     report_date: date | None = None,
 ) -> DailyInOutReportResponse:
     """Return daily IST IN/OUT/denied metrics and unit-wise breakdown."""
-    del principal
-    return await command_service.generate_daily_in_out_report(session, report_date=report_date)
+    try:
+        return await command_service.generate_daily_in_out_report(
+            session,
+            report_date=report_date,
+            actor=principal,
+        )
+    except PermissionError as exc:
+        raise _translate_command_error(exc) from exc
 
 
 @router.get("/reports/search", response_model=list[CommandLogSearchItem])
@@ -339,11 +365,14 @@ async def download_evacuation_roll_csv(
     exclude_quarter_residents: bool = False,
 ) -> Response:
     """Export RFC-4180 emergency evacuation muster CSV for all subjects on base."""
-    del principal
-    csv_body = await command_service.export_evacuation_roll_csv(
-        session,
-        exclude_quarter_residents=exclude_quarter_residents,
-    )
+    try:
+        csv_body = await command_service.export_evacuation_roll_csv(
+            session,
+            exclude_quarter_residents=exclude_quarter_residents,
+            actor=principal,
+        )
+    except PermissionError as exc:
+        raise _translate_command_error(exc) from exc
     stamp = datetime.now(UTC).astimezone(_IST_TZ).strftime("%Y%m%d_%H%M")
     return Response(
         content=csv_body,

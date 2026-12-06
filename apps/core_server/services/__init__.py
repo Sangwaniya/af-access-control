@@ -33,6 +33,14 @@ from core_server.services.identity_service import (
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
+from core_server.services.policy_governance_service import (
+    CapabilityDeniedError,
+    PolicyConflictError,
+    PolicyGovernanceService,
+    PolicyNotFoundError,
+    PolicyValidationError,
+    RuleEvaluationOutcome,
+)
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import (
     InvalidPlateFormatError,
@@ -61,6 +69,7 @@ __all__ = [
     "AuditChainVerification",
     "AuditService",
     "BiometricVaultService",
+    "CapabilityDeniedError",
     "CommandConflictError",
     "CommandNotFoundError",
     "CommandValidationError",
@@ -74,6 +83,11 @@ __all__ = [
     "LifecycleService",
     "LiveEventBus",
     "OfflineQrParseError",
+    "PolicyConflictError",
+    "PolicyGovernanceService",
+    "PolicyNotFoundError",
+    "PolicyValidationError",
+    "RuleEvaluationOutcome",
     "TransactionLogger",
     "VehicleConflictError",
     "VehicleNotFoundError",

@@ -28,6 +28,7 @@ from shared_contracts.enums import (
     DeviceDockState,
     EnrollmentModule,
     IdentityStatus,
+    LateExitActionMode,
     PresenceState,
     PunchDecision,
     ResidencyType,
@@ -35,7 +36,10 @@ from shared_contracts.enums import (
     SystemRole,
     VerificationMethod,
 )
-from shared_contracts.schemas import APPROVER_ACTION_ACCESS_WINDOW
+from shared_contracts.schemas import (
+    APPROVER_ACTION_ACCESS_WINDOW,
+    APPROVER_ACTION_POLICY_GOVERNANCE,
+)
 from simulators.essl_38_fleet_sim import SimulatedEarthFaceTerminal
 from simulators.station_topology import build_afs_sulur_38_topology
 
@@ -397,6 +401,30 @@ async def test_adms_live_38_fleet_wire_flow(
         await client.get(f"/api/v1/identities/{contractor_id}", headers=admin_hdrs)
     ).json()
     assert after_reentry["presence_state"] == PresenceState.INSIDE.value
+
+    # Enable HARD_DENY_EXIT before verifying off-shift exit denial physics
+    pol_ticket_resp = await client.post(
+        "/api/v1/auth/approver-tickets",
+        headers=admin_hdrs,
+        json={
+            "device_serial": "ESSL-SULUR-001",
+            "verify_method": VerificationMethod.FACE.value,
+            "action": APPROVER_ACTION_POLICY_GOVERNANCE,
+        },
+    )
+    assert pol_ticket_resp.status_code == 200
+    pol_resp = await client.put(
+        "/api/v1/policies/active",
+        headers={
+            **admin_hdrs,
+            "X-Approver-Biometric-Ticket": pol_ticket_resp.json()["ticket"],
+        },
+        json={
+            "change_summary": "Enforce HARD_DENY_EXIT for off-shift denial check",
+            "late_exit_action_mode": LateExitActionMode.HARD_DENY_EXIT.value,
+        },
+    )
+    assert pol_resp.status_code == 200, pol_resp.text
 
     # Off-shift scan at Monday 21:45 IST -> DENIED_TIME_WINDOW, stays INSIDE
     mon_2145 = datetime(

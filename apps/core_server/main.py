@@ -16,6 +16,7 @@ from core_server.api.health import router as health_router
 from core_server.api.iclock import router as iclock_router
 from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
+from core_server.api.policies import router as policies_router
 from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
 from core_server.api.ws_live import router as ws_live_router
@@ -35,6 +36,7 @@ from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
+from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import VehicleService
 from core_server.services.visitor_service import VisitorService
@@ -61,37 +63,46 @@ def create_app(
     audit_service = AuditService(vault)
     tx_logger = TransactionLogger(vault)
     dual_id_allocator = DualIdAllocator()
+    live_event_bus = LiveEventBus()
+    qr_signer = QrSlipSigner.from_settings(resolved_settings)
+    biometric_vault_service = BiometricVaultService(
+        vault=vault,
+        audit_service=audit_service,
+    )
+    adms_sync_orchestrator = AdmsSyncOrchestrator(
+        vault=vault,
+        audit_service=audit_service,
+        biometric_vault_service=biometric_vault_service,
+    )
+    policy_governance_service = PolicyGovernanceService(
+        audit_service=audit_service,
+        live_event_bus=live_event_bus,
+        adms_orchestrator=adms_sync_orchestrator,
+    )
     identity_service = IdentityService(
         allocator=dual_id_allocator,
         audit_service=audit_service,
         tx_logger=tx_logger,
+        policy_service=policy_governance_service,
     )
-    live_event_bus = LiveEventBus()
-    qr_signer = QrSlipSigner.from_settings(resolved_settings)
     vehicle_service = VehicleService(
         allocator=dual_id_allocator,
         audit_service=audit_service,
         live_event_bus=live_event_bus,
+        policy_service=policy_governance_service,
     )
     lifecycle_service = LifecycleService(
         audit_service=audit_service,
         identity_service=identity_service,
         qr_signer=qr_signer,
         vehicle_service=vehicle_service,
-    )
-    biometric_vault_service = BiometricVaultService(
-        vault=vault,
-        audit_service=audit_service,
+        policy_service=policy_governance_service,
     )
     visitor_service = VisitorService(
         vault=vault,
         audit_service=audit_service,
         tx_logger=tx_logger,
-    )
-    adms_sync_orchestrator = AdmsSyncOrchestrator(
-        vault=vault,
-        audit_service=audit_service,
-        biometric_vault_service=biometric_vault_service,
+        policy_service=policy_governance_service,
     )
     adms_ingestion_service = AdmsIngestionService(
         vault=vault,
@@ -101,12 +112,14 @@ def create_app(
         biometric_vault_service=biometric_vault_service,
         sync_orchestrator=adms_sync_orchestrator,
         live_event_bus=live_event_bus,
+        policy_service=policy_governance_service,
     )
     command_watchdog_service = CommandWatchdogService(
         audit_service=audit_service,
         tx_logger=tx_logger,
         visitor_service=visitor_service,
         live_event_bus=live_event_bus,
+        policy_service=policy_governance_service,
     )
 
     @asynccontextmanager
@@ -119,6 +132,7 @@ def create_app(
         application.state.audit_service = audit_service
         application.state.tx_logger = tx_logger
         application.state.dual_id_allocator = dual_id_allocator
+        application.state.policy_governance_service = policy_governance_service
         application.state.identity_service = identity_service
         application.state.live_event_bus = live_event_bus
         application.state.qr_signer = qr_signer
@@ -148,6 +162,7 @@ def create_app(
     application.state.audit_service = audit_service
     application.state.tx_logger = tx_logger
     application.state.dual_id_allocator = dual_id_allocator
+    application.state.policy_governance_service = policy_governance_service
     application.state.identity_service = identity_service
     application.state.live_event_bus = live_event_bus
     application.state.qr_signer = qr_signer
@@ -183,6 +198,7 @@ def create_app(
     application.include_router(iclock_router)
     application.include_router(adms_admin_router)
     application.include_router(command_router)
+    application.include_router(policies_router)
     application.include_router(ws_live_router)
     return application
 

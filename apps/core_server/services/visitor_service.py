@@ -21,6 +21,7 @@ from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
+from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import cascade_owner_vehicles_in_session
 from shared_contracts.enums import (
@@ -31,6 +32,7 @@ from shared_contracts.enums import (
     PunchDecision,
     RfidCardColorBatch,
     RfidCardStatus,
+    RoleCapabilityKey,
     SecurityZone,
     StatusTransitionReason,
     VerificationMethod,
@@ -126,10 +128,12 @@ class VisitorService:
         vault: CryptoVault,
         audit_service: AuditService,
         tx_logger: TransactionLogger,
+        policy_service: PolicyGovernanceService | None = None,
     ) -> None:
         self._vault = vault
         self._audit_service = audit_service
         self._tx_logger = tx_logger
+        self._policy_service = policy_service
 
     async def _get_identity_or_404(
         self,
@@ -457,6 +461,17 @@ class VisitorService:
         approver_stamp: ApproverStampRecord,
     ) -> VisitorPassResponse:
         """Issue a short-term visitor pass enforcing RAM-only QR redaction, escort, and RFID."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.ISSUE_VISITOR_PASS,
+            )
+            active_policy = await self._policy_service.get_active_policy(session)
+            escort_required_zones = set(active_policy.visitor_escort_zones)
+        else:
+            escort_required_zones = {SecurityZone.TECHNICAL_RED}
+
         now_utc = datetime.now(UTC)
         now_ist = now_utc.astimezone(_IST_TZ)
 
@@ -495,12 +510,9 @@ class VisitorService:
         self._assert_identity_active(host, label="Host", today_ist=now_ist)
 
         escort: IdentityProfile | None = None
-        if (
-            payload.assigned_zone is SecurityZone.TECHNICAL_RED
-            and payload.escort_identity_id is None
-        ):
+        if payload.assigned_zone in escort_required_zones and payload.escort_identity_id is None:
             raise VisitorValidationError(
-                "TECHNICAL_RED visitor passes require an active escort_identity_id"
+                f"{payload.assigned_zone.value} visitor passes require an active escort_identity_id"
             )
         if payload.escort_identity_id is not None:
             escort = await self._get_identity_or_404(

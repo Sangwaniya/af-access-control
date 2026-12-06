@@ -21,14 +21,22 @@ from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.live_event_bus import LiveEventBus
+from core_server.services.policy_governance_service import (
+    PolicyGovernanceService,
+    RuleEvaluationOutcome,
+    compute_deterministic_ba_sample,
+)
 from shared_contracts.enums import (
     AlertStatus,
     ComplianceAlertTier,
+    GatePostureLevel,
     IdentityStatus,
     ManualCheckoutSubjectKind,
     PlateFormat,
     PresenceState,
     PunchDecision,
+    RoleCapabilityKey,
+    RuleTargetScope,
     VehicleCategory,
     VehicleDocKind,
     VehicleStatus,
@@ -312,13 +320,19 @@ def _build_led_banner(
     owner: IdentityProfile | None,
     movement_decision: PunchDecision,
     resulting_presence: PresenceState | None,
+    ba_check_prompt_required: bool = False,
 ) -> GateLedVehicleBannerPayload:
-    if report.alert_tier is ComplianceAlertTier.GREEN:
+    if report.alert_tier is ComplianceAlertTier.GREEN and not report.sentry_halt_required:
         headline = f"GREEN ALLOW — {plate_display} ({movement_decision.value})"
-    elif report.alert_tier is ComplianceAlertTier.YELLOW:
+    elif report.alert_tier is ComplianceAlertTier.YELLOW and not report.sentry_halt_required:
         headline = f"YELLOW EXPIRY WARNING — {plate_display} ({report.primary_reason})"
-    else:
+    elif report.sentry_halt_required:
         headline = f"RED HALT AT GATE — {plate_display} ({report.primary_reason})"
+    else:
+        headline = f"ADVISORY PASS — {plate_display} ({report.primary_reason})"
+
+    if ba_check_prompt_required:
+        headline = f"{headline} [BA CHECK REQUIRED]"
 
     return GateLedVehicleBannerPayload(
         gate_id=gate_id,
@@ -334,6 +348,7 @@ def _build_led_banner(
         movement_decision=movement_decision,
         resulting_presence=resulting_presence,
         sentry_halt_required=report.sentry_halt_required,
+        ba_check_prompt_required=ba_check_prompt_required,
     )
 
 
@@ -437,10 +452,18 @@ class VehicleService:
         allocator: DualIdAllocator,
         audit_service: AuditService,
         live_event_bus: LiveEventBus | None = None,
+        policy_service: PolicyGovernanceService | None = None,
     ) -> None:
         self._allocator = allocator
         self._audit_service = audit_service
         self._live_event_bus = live_event_bus
+        self._policy_service = policy_service
+
+    async def _yellow_horizon_params(self, session: AsyncSession) -> tuple[int, bool]:
+        if self._policy_service is None:
+            return 30, True
+        policy = await self._policy_service.get_active_policy(session)
+        return policy.vehicle_yellow_warning_days, policy.vehicle_include_month_end_horizon
 
     async def _get_owner_or_404(
         self,
@@ -500,9 +523,17 @@ class VehicleService:
         owner: IdentityProfile,
         *,
         as_of_date: date | None = None,
+        yellow_warning_days: int = 30,
+        include_current_month_end: bool = True,
     ) -> VehicleDetailResponse:
         effective_date = as_of_date or datetime.now(_IST_TZ).date()
-        report = evaluate_vehicle_compliance(vehicle, owner, effective_date)
+        report = evaluate_vehicle_compliance(
+            vehicle,
+            owner,
+            effective_date,
+            yellow_warning_days=yellow_warning_days,
+            include_current_month_end=include_current_month_end,
+        )
 
         created_stamp = ApproverStampRecord.model_validate(vehicle.created_approver_stamp)
         renewal_stamp = (
@@ -569,6 +600,12 @@ class VehicleService:
         approver_stamp: ApproverStampRecord,
     ) -> VehicleDetailResponse:
         """Enroll a vehicle (.C1/.C2) under an ACTIVE owner with biometric ApprovalLineage."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
+            )
         today_ist = datetime.now(_IST_TZ).date()
         owner = await self._get_owner_or_404(session, payload.owner_identity_id)
         if owner.status is not IdentityStatus.ACTIVE:
@@ -649,7 +686,14 @@ class VehicleService:
             approver_stamp=approver_stamp,
         )
         await session.commit()
-        return self._build_detail_response(vehicle, owner, as_of_date=today_ist)
+        yellow_days, include_month_end = await self._yellow_horizon_params(session)
+        return self._build_detail_response(
+            vehicle,
+            owner,
+            as_of_date=today_ist,
+            yellow_warning_days=yellow_days,
+            include_current_month_end=include_month_end,
+        )
 
     async def get_vehicle(
         self,
@@ -697,7 +741,14 @@ class VehicleService:
         if vehicle is None:
             raise VehicleNotFoundError(f"Vehicle {vehicle_id_or_plate!r} not found")
         owner = await self._get_owner_or_404(session, vehicle.owner_identity_id)
-        return self._build_detail_response(vehicle, owner, as_of_date=as_of_date)
+        yellow_days, include_month_end = await self._yellow_horizon_params(session)
+        return self._build_detail_response(
+            vehicle,
+            owner,
+            as_of_date=as_of_date,
+            yellow_warning_days=yellow_days,
+            include_current_month_end=include_month_end,
+        )
 
     async def search_vehicles(
         self,
@@ -754,10 +805,17 @@ class VehicleService:
         owners_by_id = {row.id: row for row in owner_rows}
 
         effective_date = as_of_date or datetime.now(_IST_TZ).date()
+        yellow_days, include_month_end = await self._yellow_horizon_params(session)
         results: list[VehicleDetailResponse] = []
         for row in rows:
             owner = owners_by_id[row.owner_identity_id]
-            detail = self._build_detail_response(row, owner, as_of_date=effective_date)
+            detail = self._build_detail_response(
+                row,
+                owner,
+                as_of_date=effective_date,
+                yellow_warning_days=yellow_days,
+                include_current_month_end=include_month_end,
+            )
             if alert_tier is not None and detail.compliance_report.alert_tier is not alert_tier:
                 continue
             results.append(detail)
@@ -776,6 +834,12 @@ class VehicleService:
         approver_stamp: ApproverStampRecord,
     ) -> VehicleDetailResponse:
         """Renew RC/DL/Insurance/PUC/Permit dates while keeping created_approver_stamp."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
+            )
         vehicle = await self._get_vehicle_by_id_or_404(session, vehicle_id)
         owner = await self._get_owner_or_404(session, vehicle.owner_identity_id)
         before_state = _vehicle_snapshot(vehicle)
@@ -853,7 +917,14 @@ class VehicleService:
             approver_stamp=approver_stamp,
         )
         await session.commit()
-        return self._build_detail_response(vehicle, owner, as_of_date=today_ist)
+        yellow_days, include_month_end = await self._yellow_horizon_params(session)
+        return self._build_detail_response(
+            vehicle,
+            owner,
+            as_of_date=today_ist,
+            yellow_warning_days=yellow_days,
+            include_current_month_end=include_month_end,
+        )
 
     async def update_blacklist_status(
         self,
@@ -970,11 +1041,96 @@ class VehicleService:
                 )
             ).scalar_one_or_none()
 
-        report = evaluate_vehicle_compliance(vehicle, owner, as_of_date)
+        yellow_days, include_month_end = await self._yellow_horizon_params(session)
+        report = evaluate_vehicle_compliance(
+            vehicle,
+            owner,
+            as_of_date,
+            yellow_warning_days=yellow_days,
+            include_current_month_end=include_month_end,
+        )
 
-        if vehicle is None:
+        gate_profile = (
+            await self._policy_service.get_effective_gate_capability(
+                session,
+                payload.gate_id,
+                as_of_time=scanned_utc,
+            )
+            if self._policy_service is not None
+            else None
+        )
+        rule_eval: RuleEvaluationOutcome | None = (
+            await self._policy_service.evaluate_custom_rules(
+                session,
+                target_scope=RuleTargetScope.VEHICLE_ANPR,
+                event_time=scanned_utc,
+                gate_id=payload.gate_id,
+                category=owner.category if owner is not None else None,
+                vehicle_category=vehicle.vehicle_category if vehicle is not None else None,
+                residency_type=owner.residency_type if owner is not None else None,
+                pv_status=owner.pv_status if owner is not None else None,
+                custom_metadata=owner.custom_metadata if owner is not None else None,
+            )
+            if self._policy_service is not None
+            else None
+        )
+
+        ba_prompt_required = False
+        if gate_profile is not None and gate_profile.random_ba_check_pct > 0:
+            sample = compute_deterministic_ba_sample(
+                gate_id=payload.gate_id,
+                subject_key=plate_norm,
+                event_time=scanned_utc,
+            )
+            if sample < gate_profile.random_ba_check_pct:
+                ba_prompt_required = True
+        if rule_eval is not None and rule_eval.require_ba_check_prompt:
+            ba_prompt_required = True
+
+        effective_cooldown = (
+            rule_eval.cooldown_override_sec
+            if rule_eval is not None and rule_eval.cooldown_override_sec is not None
+            else payload.duplicate_cooldown_sec
+        )
+        anpr_bypassed = gate_profile is not None and not gate_profile.anpr_enforcement_enabled
+
+        if anpr_bypassed:
+            bypass_reason = f"DEGRADED_ANPR_BYPASS:{report.primary_reason}"[:120]
+            report = report.model_copy(
+                update={
+                    "sentry_halt_required": False,
+                    "primary_reason": bypass_reason,
+                }
+            )
+            if vehicle is not None:
+                movement_decision, next_presence = evaluate_bidirectional_direction(
+                    vehicle.presence_state,
+                    _db_dt_to_utc_opt(vehicle.last_accepted_scan_at),
+                    scanned_utc,
+                    cooldown_sec=effective_cooldown,
+                )
+                resulting_presence = next_presence
+                if movement_decision in {PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT}:
+                    vehicle.presence_state = next_presence
+                    vehicle.last_accepted_scan_at = scanned_utc
+                    vehicle.last_gate_id = payload.gate_id
+                    vehicle.updated_at = datetime.now(UTC)
+            else:
+                movement_decision = PunchDecision.ACCEPTED_IN
+                resulting_presence = None
+        elif rule_eval is not None and rule_eval.denied:
+            deny_reason = f"CUSTOM_RULE_DENY:{rule_eval.deny_reason}"[:120]
+            report = report.model_copy(
+                update={
+                    "sentry_halt_required": True,
+                    "primary_reason": deny_reason,
+                }
+            )
             movement_decision = PunchDecision.DENIED_GATE_UNAUTHORIZED
-            resulting_presence: PresenceState | None = None
+            resulting_presence = vehicle.presence_state if vehicle is not None else None
+        elif vehicle is None:
+            movement_decision = PunchDecision.DENIED_GATE_UNAUTHORIZED
+            resulting_presence = None
         elif report.alert_tier is ComplianceAlertTier.RED:
             resulting_presence = vehicle.presence_state
             if (
@@ -991,12 +1147,29 @@ class VehicleService:
                 movement_decision = PunchDecision.DENIED_SUSPENDED
             else:
                 movement_decision = PunchDecision.DENIED_EXPIRED
+        elif (
+            report.alert_tier is ComplianceAlertTier.YELLOW
+            and gate_profile is not None
+            and (
+                gate_profile.posture_level is GatePostureLevel.LEVEL_4_HIGH_ALERT
+                or gate_profile.block_yellow_vehicles
+            )
+        ):
+            halt_reason = f"HIGH_ALERT_YELLOW_BLOCKED:{report.primary_reason}"[:120]
+            report = report.model_copy(
+                update={
+                    "sentry_halt_required": True,
+                    "primary_reason": halt_reason,
+                }
+            )
+            movement_decision = PunchDecision.DENIED_EXPIRED
+            resulting_presence = vehicle.presence_state
         else:
             movement_decision, next_presence = evaluate_bidirectional_direction(
                 vehicle.presence_state,
                 _db_dt_to_utc_opt(vehicle.last_accepted_scan_at),
                 scanned_utc,
-                cooldown_sec=payload.duplicate_cooldown_sec,
+                cooldown_sec=effective_cooldown,
             )
             resulting_presence = next_presence
             if movement_decision in {PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT}:
@@ -1015,6 +1188,7 @@ class VehicleService:
             owner=owner,
             movement_decision=movement_decision,
             resulting_presence=resulting_presence,
+            ba_check_prompt_required=ba_prompt_required,
         )
 
         gate_log = VehicleGateLog(
@@ -1056,7 +1230,9 @@ class VehicleService:
             )
         await session.commit()
 
-        if self._live_event_bus is not None:
+        if self._live_event_bus is not None and (
+            gate_profile is None or gate_profile.tv_wall_broadcast_enabled
+        ):
             self._live_event_bus.publish_gate_event(
                 GateWallLiveEvent(
                     event_id=uuid4(),
@@ -1084,6 +1260,7 @@ class VehicleService:
             movement_decision=movement_decision,
             resulting_presence=resulting_presence,
             sentry_halt_required=report.sentry_halt_required,
+            ba_check_prompt_required=ba_prompt_required,
             compliance_report=report,
             led_banner=led_banner,
         )

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -22,6 +22,11 @@ from core_server.models.identity import (
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.policy_governance_service import (
+    PolicyGovernanceService,
+    PolicyValidationError,
+    capability_for_enrollment_module,
+)
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import reinstate_owner_vehicles_in_session
 from shared_contracts.enums import (
@@ -31,6 +36,7 @@ from shared_contracts.enums import (
     PoliceVerificationStatus,
     PresenceState,
     PunchDecision,
+    RoleCapabilityKey,
     SponsorType,
     StationCategory,
 )
@@ -55,6 +61,7 @@ from shared_contracts.schemas import (
     SchoolStudentGuardianView,
     SchoolVeteranEnrollRequest,
     SponsorSummaryView,
+    StationPolicyPayload,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -125,10 +132,74 @@ class IdentityService:
         allocator: DualIdAllocator,
         audit_service: AuditService,
         tx_logger: TransactionLogger,
+        policy_service: PolicyGovernanceService | None = None,
     ) -> None:
         self._allocator = allocator
         self._audit_service = audit_service
         self._tx_logger = tx_logger
+        self._policy_service = policy_service
+
+    async def _enforce_policy_on_enrollment(
+        self,
+        session: AsyncSession,
+        *,
+        module: EnrollmentModule,
+        category: StationCategory,
+        valid_from: date,
+        valid_until: date,
+        pv_status: PoliceVerificationStatus,
+        pv_valid_until: date | None,
+        custom_metadata: dict[str, Any] | None,
+        principal: OperatorPrincipal,
+        check_custom_fields: bool = True,
+        for_renewal: bool = False,
+    ) -> tuple[date | None, dict[str, Any], StationPolicyPayload | None]:
+        if self._policy_service is None:
+            return pv_valid_until, dict(custom_metadata or {}), None
+
+        await self._policy_service.assert_role_capability(
+            session,
+            actor=principal,
+            capability_key=capability_for_enrollment_module(module),
+        )
+        policy = await self._policy_service.get_active_policy(session)
+        today_ist = datetime.now(_IST_TZ).date()
+        anchor_date = max(valid_from, today_ist) if for_renewal else valid_from
+        span_days = (valid_until - anchor_date).days
+        max_days = policy.max_validity_days_by_category.get(category.value)
+        if max_days is not None and span_days > max_days:
+            raise IdentityValidationError(
+                f"Validity span ({span_days} days) exceeds policy max limit of {max_days} days "
+                f"for {category.value}"
+            )
+
+        effective_pv_valid_until = pv_valid_until
+        if pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE:
+            if not policy.provisional_pv_allowed:
+                raise IdentityValidationError(
+                    "Provisional online police verification is disabled by active station policy"
+                )
+            max_pv_date = today_ist + timedelta(days=policy.provisional_pv_grace_days)
+            if effective_pv_valid_until is None:
+                effective_pv_valid_until = max_pv_date
+            elif effective_pv_valid_until > max_pv_date:
+                raise IdentityValidationError(
+                    f"Provisional pv_valid_until cannot exceed {policy.provisional_pv_grace_days} "
+                    f"grace days ({max_pv_date.isoformat()}) under active policy"
+                )
+
+        validated_meta = dict(custom_metadata or {})
+        if check_custom_fields:
+            try:
+                validated_meta = await self._policy_service.validate_custom_metadata(
+                    session,
+                    module=module,
+                    custom_metadata=validated_meta,
+                )
+            except PolicyValidationError as exc:
+                raise IdentityValidationError(str(exc)) from exc
+
+        return effective_pv_valid_until, validated_meta, policy
 
     async def _get_identity_or_404(
         self,
@@ -700,14 +771,31 @@ class IdentityService:
         approver_stamp: ApproverStampRecord,
     ) -> IdentityDetailResponse:
         """Enroll an identity across any of the 5 modules with optional Pass Gate auto-IN."""
-        device = await self._resolve_enrollment_device(session, approver_stamp)
         resolved = await self._resolve_module_enrollment(session, payload)
+        effective_pv_valid_until, validated_meta, policy = await self._enforce_policy_on_enrollment(
+            session,
+            module=payload.enrollment_module,
+            category=payload.category,
+            valid_from=payload.valid_from,
+            valid_until=payload.valid_until,
+            pv_status=resolved.pv_status,
+            pv_valid_until=resolved.pv_valid_until,
+            custom_metadata=payload.custom_metadata,
+            principal=principal,
+            check_custom_fields=True,
+            for_renewal=False,
+        )
+        device = await self._resolve_enrollment_device(session, approver_stamp)
         await self._ensure_unique_pass_code(session, resolved.display_pass_code)
 
+        require_student_bio = bool(
+            policy is not None
+            and policy.school_student_biometric_required
+            and resolved.dormant_student
+        )
+        dormant_flag = resolved.dormant_student and not require_student_bio
         allocated_pin = (
-            None
-            if resolved.dormant_student
-            else await self._allocator.allocate_next_device_pin(session)
+            None if dormant_flag else await self._allocator.allocate_next_device_pin(session)
         )
 
         now_utc = datetime.now(UTC)
@@ -730,7 +818,7 @@ class IdentityService:
             is_govt_employee=resolved.is_govt_employee,
             pv_status=resolved.pv_status,
             pv_reference_no=resolved.pv_reference_no,
-            pv_valid_until=resolved.pv_valid_until,
+            pv_valid_until=effective_pv_valid_until,
             gov_id_verified_offline=payload.gov_id_verified_offline,
             gov_id_type=payload.gov_id_type,
             valid_from=payload.valid_from,
@@ -739,7 +827,7 @@ class IdentityService:
             created_approver_stamp=stamp_dict,
             enrolled_at_device_serial=device.serial_number,
             enrolled_at_device_name=device.display_name,
-            custom_metadata=scrub_value(dict(payload.custom_metadata)),
+            custom_metadata=scrub_value(validated_meta),
             created_at=now_utc,
             updated_at=now_utc,
         )
@@ -775,11 +863,28 @@ class IdentityService:
             )
         await session.flush()
 
-        if payload.gate_permissions:
+        effective_gate_permissions: list[GatePermissionInput] = list(payload.gate_permissions)
+        if not effective_gate_permissions:
+            if require_student_bio:
+                effective_gate_permissions = [
+                    GatePermissionInput(gate_id="G4_KV_SCHOOL", window_code=None, is_allowed=True)
+                ]
+            elif (
+                payload.category is StationCategory.EX_SERVICEMAN
+                and policy is not None
+                and policy.veteran_fast_track_enabled
+                and policy.veteran_fast_track_gates
+            ):
+                effective_gate_permissions = [
+                    GatePermissionInput(gate_id=gate_id, window_code=None, is_allowed=True)
+                    for gate_id in policy.veteran_fast_track_gates
+                ]
+
+        if effective_gate_permissions:
             await self._validate_and_apply_gate_permissions(
                 session,
                 identity=identity,
-                permissions=payload.gate_permissions,
+                permissions=effective_gate_permissions,
                 actor_service_no=principal.service_no,
             )
 
@@ -813,6 +918,19 @@ class IdentityService:
         approver_stamp: ApproverStampRecord,
     ) -> SchoolEnrollResponse:
         """Enroll a dormant school student paired with 1+ biometric parent/guardian passes."""
+        _, validated_meta, policy = await self._enforce_policy_on_enrollment(
+            session,
+            module=EnrollmentModule.SCHOOL_AND_VETERAN,
+            category=StationCategory.SCHOOL_GUARDIAN_STUDENT,
+            valid_from=payload.valid_from,
+            valid_until=payload.valid_until,
+            pv_status=PoliceVerificationStatus.NOT_REQUIRED,
+            pv_valid_until=None,
+            custom_metadata=payload.custom_metadata,
+            principal=principal,
+            check_custom_fields=True,
+            for_renewal=False,
+        )
         device = await self._resolve_enrollment_device(session, approver_stamp)
         school_code = payload.school_code or payload.school_name
         student_code = self._allocator.build_school_student_pass_code(
@@ -821,10 +939,11 @@ class IdentityService:
         )
         await self._ensure_unique_pass_code(session, student_code)
 
+        student_bio_enabled = payload.student_biometric_verification_enabled or bool(
+            policy is not None and policy.school_student_biometric_required
+        )
         student_pin = (
-            await self._allocator.allocate_next_device_pin(session)
-            if payload.student_biometric_verification_enabled
-            else None
+            await self._allocator.allocate_next_device_pin(session) if student_bio_enabled else None
         )
         now_utc = datetime.now(UTC)
         stamp_dict = scrub_value(approver_stamp.model_dump(mode="json"))
@@ -848,7 +967,7 @@ class IdentityService:
             enrolled_at_device_serial=device.serial_number,
             enrolled_at_device_name=device.display_name,
             custom_metadata={
-                **scrub_value(dict(payload.custom_metadata)),
+                **scrub_value(validated_meta),
                 "school_role": "STUDENT",
                 "school_name": payload.school_name,
                 "class_section": payload.student_class_section,
@@ -859,6 +978,16 @@ class IdentityService:
         session.add(student)
         await session.flush()
 
+        if student_bio_enabled:
+            await self._validate_and_apply_gate_permissions(
+                session,
+                identity=student,
+                permissions=[
+                    GatePermissionInput(gate_id="G4_KV_SCHOOL", window_code=None, is_allowed=True)
+                ],
+                actor_service_no=principal.service_no,
+            )
+
         await self._apply_pass_gate_auto_in_if_applicable(
             session,
             identity=student,
@@ -867,7 +996,18 @@ class IdentityService:
         )
 
         guardians: list[IdentityProfile] = []
+        max_school_days = (
+            policy.max_validity_days_by_category.get(StationCategory.SCHOOL_GUARDIAN_STUDENT.value)
+            if policy is not None
+            else None
+        )
         for g_input in payload.guardians:
+            g_from = g_input.valid_from or payload.valid_from
+            g_until = g_input.valid_until or payload.valid_until
+            if max_school_days is not None and (g_until - g_from).days > max_school_days:
+                raise IdentityValidationError(
+                    f"Guardian validity span exceeds policy max limit of {max_school_days} days"
+                )
             guardian_code = await self._allocator.allocate_child_pass_code(
                 session,
                 parent_code=student.display_pass_code,
@@ -889,8 +1029,8 @@ class IdentityService:
                 rfid_card_no=g_input.rfid_card_no,
                 gov_id_verified_offline=g_input.gov_id_verified_offline,
                 gov_id_type=g_input.gov_id_type,
-                valid_from=g_input.valid_from or payload.valid_from,
-                valid_until=g_input.valid_until or payload.valid_until,
+                valid_from=g_from,
+                valid_until=g_until,
                 presence_state=PresenceState.OUTSIDE,
                 created_approver_stamp=stamp_dict,
                 enrolled_at_device_serial=device.serial_number,
@@ -913,9 +1053,7 @@ class IdentityService:
                     school_name=payload.school_name,
                     student_class_section=payload.student_class_section,
                     relation_to_student=g_input.relation_to_student,
-                    student_biometric_verification_enabled=(
-                        payload.student_biometric_verification_enabled
-                    ),
+                    student_biometric_verification_enabled=student_bio_enabled,
                     created_at=now_utc,
                 )
             )
@@ -968,6 +1106,12 @@ class IdentityService:
         approver_stamp: ApproverStampRecord,
     ) -> IdentityDetailResponse:
         """Allocate a device_pin and activate biometric verification for a dormant student."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL,
+            )
         student = await self._get_identity_or_404(session, student_id)
         if student.category is not StationCategory.SCHOOL_GUARDIAN_STUDENT:
             raise IdentityValidationError(
@@ -1062,6 +1206,30 @@ class IdentityService:
                 f"Renewal valid_until cannot exceed {_MAX_RENEWAL_SPAN_DAYS} days (5 years)"
             )
 
+        effective_pv_status = payload.pv_status or identity.pv_status
+        requested_pv_until = (
+            payload.pv_valid_until
+            if payload.pv_valid_until is not None
+            else (
+                None
+                if payload.pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE
+                else identity.pv_valid_until
+            )
+        )
+        effective_pv_valid_until, _, _ = await self._enforce_policy_on_enrollment(
+            session,
+            module=identity.enrollment_module,
+            category=identity.category,
+            valid_from=identity.valid_from,
+            valid_until=payload.valid_until,
+            pv_status=effective_pv_status,
+            pv_valid_until=requested_pv_until,
+            custom_metadata=None,
+            principal=principal,
+            check_custom_fields=False,
+            for_renewal=True,
+        )
+
         before_state = _identity_snapshot(identity)
         identity.valid_until = payload.valid_until
         if identity.status in {
@@ -1074,8 +1242,11 @@ class IdentityService:
             identity.pv_status = payload.pv_status
         if payload.pv_reference_no is not None:
             identity.pv_reference_no = payload.pv_reference_no
-        if payload.pv_valid_until is not None:
-            identity.pv_valid_until = payload.pv_valid_until
+        if (
+            payload.pv_valid_until is not None
+            or payload.pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE
+        ):
+            identity.pv_valid_until = effective_pv_valid_until
 
         identity.last_renewal_approver_stamp = scrub_value(approver_stamp.model_dump(mode="json"))
         now_utc = datetime.now(UTC)
@@ -1113,6 +1284,12 @@ class IdentityService:
         approver_stamp: ApproverStampRecord,
     ) -> IdentityDetailResponse:
         """Link an additional active quarter sponsor to an existing domestic servant."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=RoleCapabilityKey.ENROLL_DEPENDENT_AND_DOMESTIC,
+            )
         servant = await self._get_identity_or_404(session, servant_id)
         if servant.category is not StationCategory.DOMESTIC_SERVANT:
             raise IdentityValidationError(

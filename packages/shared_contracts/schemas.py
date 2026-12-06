@@ -18,12 +18,15 @@ from shared_contracts.enums import (
     BiometricCredentialKind,
     BreathalyzerResult,
     ComplianceAlertTier,
+    CustomFieldType,
     DeviceDockState,
     DeviceOperationalMode,
     EdgeSyncAction,
     EnrollmentModule,
+    GatePostureLevel,
     IdentityStatus,
     LaneType,
+    LateExitActionMode,
     ManualCheckoutSubjectKind,
     PlateFormat,
     PoliceVerificationStatus,
@@ -32,6 +35,9 @@ from shared_contracts.enums import (
     ResidencyType,
     RfidCardColorBatch,
     RfidCardStatus,
+    RoleCapabilityKey,
+    RuleEffectKind,
+    RuleTargetScope,
     SecurityZone,
     SponsorType,
     StationCategory,
@@ -70,6 +76,24 @@ _TAGGED_FORBIDDEN_ID_RE = re.compile(
 APPROVER_ACTION_PASS = "PASS_APPROVAL"  # noqa: S105
 APPROVER_ACTION_DEVICE_MODE = "DEVICE_MODE_CHANGE"
 APPROVER_ACTION_ACCESS_WINDOW = "ACCESS_WINDOW_MUTATION"
+APPROVER_ACTION_POLICY_GOVERNANCE = "POLICY_GOVERNANCE_MUTATION"
+_CUSTOM_FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+_RULE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+
+DEFAULT_MAX_VALIDITY_DAYS_BY_CATEGORY: dict[str, int] = {
+    StationCategory.IAF_SERVING.value: 1827,
+    StationCategory.DEFENCE_CIVILIAN.value: 1827,
+    StationCategory.ALLIED_FORCE_DRDO.value: 1827,
+    StationCategory.DSC_PERSONNEL.value: 1827,
+    StationCategory.FAMILY_DEPENDENT.value: 1827,
+    StationCategory.DOMESTIC_SERVANT.value: 730,
+    StationCategory.QUARTER_GUEST.value: 730,
+    StationCategory.MES_WORKER.value: 730,
+    StationCategory.PARTNER_AGENCY.value: 730,
+    StationCategory.COMMERCIAL_SHOP_MESS.value: 730,
+    StationCategory.SCHOOL_GUARDIAN_STUDENT.value: 730,
+    StationCategory.EX_SERVICEMAN.value: 1827,
+}
 
 
 def _is_forbidden_dpdp_key(key: str) -> bool:
@@ -1477,8 +1501,6 @@ class VisitorPassCreateRequest(_ImmutableContract):
             raise ValueError(
                 "visitor_full_name is required when offline_qr_payload is not provided"
             )
-        if self.assigned_zone is SecurityZone.TECHNICAL_RED and self.escort_identity_id is None:
-            raise ValueError("TECHNICAL_RED visitor passes require an active escort_identity_id")
         if self.valid_from is not None and self.valid_until is not None:
             start = _ensure_ist_aware(self.valid_from)
             end = _ensure_ist_aware(self.valid_until)
@@ -1716,6 +1738,7 @@ class GateLedVehicleBannerPayload(_ImmutableContract):
     movement_decision: PunchDecision
     resulting_presence: PresenceState | None = None
     sentry_halt_required: bool
+    ba_check_prompt_required: bool = False
 
 
 class VehicleEnrollRequest(_ImmutableContract):
@@ -1995,6 +2018,7 @@ class AnprGateDecisionResponse(_ImmutableContract):
     movement_decision: PunchDecision
     resulting_presence: PresenceState | None
     sentry_halt_required: bool
+    ba_check_prompt_required: bool = False
     compliance_report: VehicleComplianceReport
     led_banner: GateLedVehicleBannerPayload
 
@@ -2215,6 +2239,7 @@ class GateWallPersonnelBanner(_ImmutableContract):
     resulting_presence: PresenceState | None = None
     alert_tier: ComplianceAlertTier
     headline_text: str
+    ba_check_prompt_required: bool = False
     event_time: datetime
 
 
@@ -2281,3 +2306,495 @@ class CommandLogSearchItem(_ImmutableContract):
     decision: PunchDecision
     resulting_presence: PresenceState | None
     approver_lineage_snapshot: dict[str, Any] | None
+
+
+class CustomFieldDefinition(_ImmutableContract):
+    """No-code custom enrollment field schema validated on identity creation."""
+
+    field_key: str
+    label: str
+    field_type: CustomFieldType
+    applies_to_modules: list[EnrollmentModule] = Field(min_length=1)
+    allowed_options: list[str] = Field(default_factory=list)
+    required: bool = False
+    is_active: bool = True
+
+    @field_validator("field_key")
+    @classmethod
+    def _validate_field_key(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "field_key").lower()
+        if _is_forbidden_dpdp_key(normalized):
+            raise ValueError(f"field_key {normalized!r} violates DPDP-23")
+        _assert_dpdp_safe_str(normalized, "field_key")
+        if _CUSTOM_FIELD_KEY_RE.fullmatch(normalized) is None:
+            raise ValueError("field_key must match ^[a-z][a-z0-9_]{1,63}$ (lowercase snake_case)")
+        return normalized
+
+    @field_validator("label")
+    @classmethod
+    def _validate_label(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "label"), "label")
+
+    @field_validator("applies_to_modules")
+    @classmethod
+    def _dedupe_modules(cls, value: list[EnrollmentModule]) -> list[EnrollmentModule]:
+        return list(dict.fromkeys(value))
+
+    @field_validator("allowed_options")
+    @classmethod
+    def _validate_options(cls, value: list[str]) -> list[str]:
+        deduped: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            cleaned = _assert_dpdp_safe_str(
+                _normalize_required_text(item, "allowed_options"),
+                "allowed_options",
+            )
+            if cleaned not in seen:
+                seen.add(cleaned)
+                deduped.append(cleaned)
+        return deduped
+
+    @model_validator(mode="after")
+    def _validate_enum_options(self) -> "CustomFieldDefinition":
+        if self.field_type is CustomFieldType.SELECT_ENUM and not self.allowed_options:
+            raise ValueError("SELECT_ENUM custom field requires non-empty allowed_options")
+        return self
+
+
+def _normalize_category_cooldown_map(raw: dict[str, int]) -> dict[str, int]:
+    normalized: dict[str, int] = {}
+    for raw_key, sec in raw.items():
+        cat = StationCategory(str(raw_key).strip().upper())
+        if sec < 10 or sec > 3600:
+            raise ValueError(
+                f"Cooldown override for {cat.value} must be between 10 and 3600 seconds"
+            )
+        normalized[cat.value] = int(sec)
+    return normalized
+
+
+def _normalize_category_validity_map(raw: dict[str, int]) -> dict[str, int]:
+    merged = dict(DEFAULT_MAX_VALIDITY_DAYS_BY_CATEGORY)
+    for raw_key, days in raw.items():
+        cat = StationCategory(str(raw_key).strip().upper())
+        if days < 1 or days > _MAX_VALIDITY_SPAN_DAYS:
+            raise ValueError(
+                f"Max validity days for {cat.value} must be between 1 and {_MAX_VALIDITY_SPAN_DAYS}"
+            )
+        merged[cat.value] = int(days)
+    return merged
+
+
+def _normalize_gate_list(raw: list[str]) -> list[str]:
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for gate in raw:
+        norm = _normalize_required_text(gate, "gate_id").upper()
+        if norm not in seen:
+            seen.add(norm)
+            deduped.append(norm)
+    return deduped
+
+
+class StationPolicyPayload(_ImmutableContract):
+    """Versioned station AOC policies, cooldowns, validity caps, and no-code custom fields."""
+
+    school_student_biometric_required: bool = False
+    visitor_escort_zones: list[SecurityZone] = Field(
+        default_factory=lambda: [SecurityZone.TECHNICAL_RED]
+    )
+    provisional_pv_allowed: bool = True
+    provisional_pv_grace_days: int = Field(default=30, ge=0, le=180)
+    veteran_fast_track_enabled: bool = True
+    veteran_fast_track_gates: list[str] = Field(default_factory=lambda: ["G6_WELFARE", "G2_MAIN"])
+    default_duplicate_cooldown_sec: int = Field(default=60, ge=10, le=3600)
+    category_cooldown_overrides: dict[str, int] = Field(default_factory=dict)
+    max_validity_days_by_category: dict[str, int] = Field(
+        default_factory=lambda: dict(DEFAULT_MAX_VALIDITY_DAYS_BY_CATEGORY)
+    )
+    vehicle_yellow_warning_days: int = Field(default=30, ge=1, le=90)
+    vehicle_include_month_end_horizon: bool = True
+    late_exit_action_mode: LateExitActionMode = LateExitActionMode.ALLOW_WITH_ALERT
+    watchdog_shift_grace_minutes: int = Field(default=15, ge=0, le=240)
+    watchdog_max_outsider_hours: int = Field(default=14, ge=1, le=72)
+    watchdog_max_vehicle_hours: int = Field(default=16, ge=1, le=168)
+    custom_field_definitions: list[CustomFieldDefinition] = Field(default_factory=list)
+
+    @field_validator("visitor_escort_zones")
+    @classmethod
+    def _dedupe_zones(cls, value: list[SecurityZone]) -> list[SecurityZone]:
+        return list(dict.fromkeys(value))
+
+    @field_validator("veteran_fast_track_gates")
+    @classmethod
+    def _normalize_fast_track_gates(cls, value: list[str]) -> list[str]:
+        return _normalize_gate_list(value)
+
+    @field_validator("category_cooldown_overrides")
+    @classmethod
+    def _validate_cooldown_overrides(cls, value: dict[str, int]) -> dict[str, int]:
+        return _normalize_category_cooldown_map(value)
+
+    @field_validator("max_validity_days_by_category")
+    @classmethod
+    def _validate_validity_caps(cls, value: dict[str, int]) -> dict[str, int]:
+        return _normalize_category_validity_map(value)
+
+    @model_validator(mode="after")
+    def _validate_unique_custom_field_keys(self) -> "StationPolicyPayload":
+        seen: set[str] = set()
+        for defn in self.custom_field_definitions:
+            if defn.field_key in seen:
+                raise ValueError(f"Duplicate custom field_key: {defn.field_key!r}")
+            seen.add(defn.field_key)
+        return self
+
+
+class StationPolicyUpdateRequest(_ImmutableContract):
+    """Partial or full station policy update producing an append-only policy version."""
+
+    change_summary: str = Field(default="Updated station policy", min_length=3, max_length=240)
+    school_student_biometric_required: bool | None = None
+    visitor_escort_zones: list[SecurityZone] | None = None
+    provisional_pv_allowed: bool | None = None
+    provisional_pv_grace_days: int | None = Field(default=None, ge=0, le=180)
+    veteran_fast_track_enabled: bool | None = None
+    veteran_fast_track_gates: list[str] | None = None
+    default_duplicate_cooldown_sec: int | None = Field(default=None, ge=10, le=3600)
+    category_cooldown_overrides: dict[str, int] | None = None
+    max_validity_days_by_category: dict[str, int] | None = None
+    vehicle_yellow_warning_days: int | None = Field(default=None, ge=1, le=90)
+    vehicle_include_month_end_horizon: bool | None = None
+    late_exit_action_mode: LateExitActionMode | None = None
+    watchdog_shift_grace_minutes: int | None = Field(default=None, ge=0, le=240)
+    watchdog_max_outsider_hours: int | None = Field(default=None, ge=1, le=72)
+    watchdog_max_vehicle_hours: int | None = Field(default=None, ge=1, le=168)
+    custom_field_definitions: list[CustomFieldDefinition] | None = None
+
+    @field_validator("change_summary")
+    @classmethod
+    def _validate_summary(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "change_summary")
+        if len(normalized) < 3:
+            raise ValueError("change_summary must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "change_summary")
+
+    @field_validator("visitor_escort_zones")
+    @classmethod
+    def _dedupe_zones(cls, value: list[SecurityZone] | None) -> list[SecurityZone] | None:
+        return list(dict.fromkeys(value)) if value is not None else None
+
+    @field_validator("veteran_fast_track_gates")
+    @classmethod
+    def _normalize_gates(cls, value: list[str] | None) -> list[str] | None:
+        return _normalize_gate_list(value) if value is not None else None
+
+    @field_validator("category_cooldown_overrides")
+    @classmethod
+    def _validate_cooldowns(cls, value: dict[str, int] | None) -> dict[str, int] | None:
+        return _normalize_category_cooldown_map(value) if value is not None else None
+
+    @field_validator("max_validity_days_by_category")
+    @classmethod
+    def _validate_caps(cls, value: dict[str, int] | None) -> dict[str, int] | None:
+        return _normalize_category_validity_map(value) if value is not None else None
+
+
+class PolicyRollbackRequest(_ImmutableContract):
+    """Optional audit note supplied during 1-click policy rollback."""
+
+    change_summary: str | None = Field(default=None, min_length=3, max_length=240)
+
+    @field_validator("change_summary")
+    @classmethod
+    def _validate_summary(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "change_summary")
+        if normalized is None:
+            return None
+        if len(normalized) < 3:
+            raise ValueError("change_summary must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "change_summary")
+
+
+class StationPolicyVersionResponse(_ResponseContract):
+    """Versioned station policy snapshot returned by active and history endpoints."""
+
+    version_no: int
+    policy_id: UUID
+    is_active: bool
+    change_summary: str
+    policy_payload: StationPolicyPayload
+    created_by_service_no: str
+    approver_stamp: ApproverStampRecord | None = None
+    created_at: datetime
+
+
+class GateCapabilityUpdateRequest(_ImmutableContract):
+    """Self-upgrade or self-degrade posture & hardware capability update for a gate."""
+
+    posture_level: GatePostureLevel | None = None
+    biometric_face_enabled: bool | None = None
+    biometric_finger_enabled: bool | None = None
+    rfid_card_enabled: bool | None = None
+    anpr_enforcement_enabled: bool | None = None
+    block_yellow_vehicles: bool | None = None
+    tv_wall_broadcast_enabled: bool | None = None
+    time_window_check_enabled: bool | None = None
+    random_ba_check_pct: int | None = Field(default=None, ge=0, le=100)
+    degraded_reason: str | None = Field(default=None, max_length=240)
+    auto_restore_at: datetime | None = None
+
+    @field_validator("degraded_reason")
+    @classmethod
+    def _validate_degraded_reason(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "degraded_reason")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "degraded_reason")
+
+
+class GateCapabilityProfileResponse(_ResponseContract):
+    """Effective per-gate operational posture, modality flags, and auto-restore timer."""
+
+    gate_id: str
+    posture_level: GatePostureLevel
+    biometric_face_enabled: bool
+    biometric_finger_enabled: bool
+    rfid_card_enabled: bool
+    anpr_enforcement_enabled: bool
+    block_yellow_vehicles: bool
+    tv_wall_broadcast_enabled: bool
+    time_window_check_enabled: bool
+    random_ba_check_pct: int
+    degraded_reason: str | None = None
+    auto_restore_at: datetime | None = None
+    is_auto_restored: bool = False
+    updated_by_service_no: str
+    approver_stamp: ApproverStampRecord | None = None
+    updated_at: datetime
+
+
+class RuleConditionSpec(_ImmutableContract):
+    """Zero-eval structural predicate matcher for no-code CustomAccessRule evaluation."""
+
+    categories: list[StationCategory] = Field(default_factory=list)
+    gate_ids: list[str] = Field(default_factory=list)
+    verify_methods: list[VerificationMethod] = Field(default_factory=list)
+    vehicle_categories: list[VehicleCategory] = Field(default_factory=list)
+    weekdays: list[int] = Field(default_factory=list)
+    start_time_ist: time | None = None
+    end_time_ist: time | None = None
+    residency_types: list[ResidencyType] = Field(default_factory=list)
+    pv_statuses: list[PoliceVerificationStatus] = Field(default_factory=list)
+    custom_metadata_equals: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("gate_ids")
+    @classmethod
+    def _normalize_gates(cls, value: list[str]) -> list[str]:
+        return _normalize_gate_list(value)
+
+    @field_validator("weekdays")
+    @classmethod
+    def _validate_weekdays(cls, value: list[int]) -> list[int]:
+        deduped = list(dict.fromkeys(value))
+        if any(day < 0 or day > 6 for day in deduped):
+            raise ValueError("weekdays entries must be integers in range 0..6")
+        return deduped
+
+    @field_validator("custom_metadata_equals")
+    @classmethod
+    def _validate_metadata_equals(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata_equals")
+        if not isinstance(checked, dict):  # pragma: no cover
+            raise ValueError("custom_metadata_equals must be a mapping")
+        return checked
+
+    @model_validator(mode="after")
+    def _validate_time_pair(self) -> "RuleConditionSpec":
+        if (self.start_time_ist is None) != (self.end_time_ist is None):
+            raise ValueError("start_time_ist and end_time_ist must both be set or both omitted")
+        return self
+
+
+class CustomAccessRuleCreateRequest(_ImmutableContract):
+    """Create a declarative no-code IF-THEN access or compliance rule."""
+
+    rule_code: str
+    display_name: str
+    priority: int = Field(default=100, ge=1, le=10000)
+    is_enabled: bool = True
+    target_scope: RuleTargetScope
+    conditions: RuleConditionSpec = Field(default_factory=RuleConditionSpec)
+    effect_kind: RuleEffectKind
+    effect_value_int: int | None = Field(default=None, ge=0, le=3600)
+    rule_message: str = Field(min_length=3, max_length=240)
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+
+    @field_validator("rule_code")
+    @classmethod
+    def _validate_rule_code(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "rule_code").upper()
+        _assert_dpdp_safe_str(normalized, "rule_code")
+        if _RULE_CODE_RE.fullmatch(normalized) is None:
+            raise ValueError("rule_code must match ^[A-Z0-9][A-Z0-9_-]{1,63}$")
+        return normalized
+
+    @field_validator("display_name", "rule_message")
+    @classmethod
+    def _validate_rule_texts(cls, value: str, info: Any) -> str:
+        normalized = _normalize_required_text(value, str(info.field_name))
+        if str(info.field_name) == "rule_message" and len(normalized) < 3:
+            raise ValueError("rule_message must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class CustomAccessRuleUpdateRequest(_ImmutableContract):
+    """Partial update payload for an existing no-code CustomAccessRule."""
+
+    display_name: str | None = None
+    priority: int | None = Field(default=None, ge=1, le=10000)
+    is_enabled: bool | None = None
+    target_scope: RuleTargetScope | None = None
+    conditions: RuleConditionSpec | None = None
+    effect_kind: RuleEffectKind | None = None
+    effect_value_int: int | None = Field(default=None, ge=0, le=3600)
+    rule_message: str | None = Field(default=None, min_length=3, max_length=240)
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+
+    @field_validator("display_name", "rule_message")
+    @classmethod
+    def _validate_opt_texts(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        if str(info.field_name) == "rule_message" and len(normalized) < 3:
+            raise ValueError("rule_message must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class CustomAccessRuleResponse(_ResponseContract):
+    """Persisted no-code access or compliance rule."""
+
+    id: UUID
+    rule_code: str
+    display_name: str
+    priority: int
+    is_enabled: bool
+    target_scope: RuleTargetScope
+    conditions: RuleConditionSpec
+    effect_kind: RuleEffectKind
+    effect_value_int: int | None
+    rule_message: str
+    valid_from: datetime | None
+    valid_until: datetime | None
+    created_by_service_no: str
+    approver_stamp: ApproverStampRecord | None = None
+    updated_at: datetime
+
+
+class CustomAccessRuleDeleteResponse(_ImmutableContract):
+    """Confirmation of deleted CustomAccessRule."""
+
+    deleted: bool = True
+    rule_id: UUID
+    rule_code: str
+
+
+class RoleCapabilityGrantInput(_ImmutableContract):
+    """Single role sub-capability toggle update."""
+
+    capability_key: RoleCapabilityKey
+    is_allowed: bool
+    requires_approver_ticket: bool = False
+
+
+class RoleCapabilitiesUpdateRequest(_ImmutableContract):
+    """Update one or more sub-capability grants for a non-MASTER_ADMIN role."""
+
+    grants: list[RoleCapabilityGrantInput] = Field(default_factory=list)
+    capability_key: RoleCapabilityKey | None = None
+    is_allowed: bool | None = None
+    requires_approver_ticket: bool = False
+
+    @model_validator(mode="after")
+    def _normalize_grants(self) -> "RoleCapabilitiesUpdateRequest":
+        resolved = list(self.grants)
+        if not resolved and self.capability_key is not None and self.is_allowed is not None:
+            resolved = [
+                RoleCapabilityGrantInput(
+                    capability_key=self.capability_key,
+                    is_allowed=self.is_allowed,
+                    requires_approver_ticket=self.requires_approver_ticket,
+                )
+            ]
+        if not resolved:
+            raise ValueError(
+                "At least one grant entry (or capability_key + is_allowed) must be provided"
+            )
+        seen: set[RoleCapabilityKey] = set()
+        for item in resolved:
+            if item.capability_key in seen:
+                raise ValueError(f"Duplicate capability_key in grants: {item.capability_key.value}")
+            seen.add(item.capability_key)
+        object.__setattr__(self, "grants", resolved)
+        return self
+
+
+class RoleCapabilityGrantResponse(_ResponseContract):
+    """Persisted or effective role sub-capability permission toggle."""
+
+    role: SystemRole
+    capability_key: RoleCapabilityKey
+    is_allowed: bool
+    requires_approver_ticket: bool
+    updated_by_service_no: str
+    updated_at: datetime
+
+
+class RoleCapabilitiesResponse(_ImmutableContract):
+    """Full list of capability grants for one role."""
+
+    role: SystemRole
+    grants: list[RoleCapabilityGrantResponse]
+
+
+class TarangShaktiToggleRequest(_ImmutableContract):
+    """1-click Tarang Shakti emergency gate activation/deactivation payload."""
+
+    activate: bool
+    reason: str = Field(min_length=3, max_length=240)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason")
+        if len(normalized) < 3:
+            raise ValueError("reason must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason")
+
+
+class TarangShaktiToggleResponse(_ImmutableContract):
+    """Outcome of 1-click Tarang Shakti emergency gate activation or standby return."""
+
+    activated: bool
+    gate_id: str
+    posture_level: GatePostureLevel
+    operational_mode: DeviceOperationalMode
+    affected_device_serials: list[str]
+    queued_commands: int
+    reason: str
+    toggled_at: datetime
+    audit_id: UUID
+
+
+class ActiveGovernanceBootstrapResponse(_ImmutableContract):
+    """Single UI bootstrap snapshot of policy, gate postures, custom rules, and role matrix."""
+
+    active_policy: StationPolicyVersionResponse
+    gate_capabilities: list[GateCapabilityProfileResponse]
+    custom_rules: list[CustomAccessRuleResponse]
+    role_capability_grants: list[RoleCapabilityGrantResponse]
+    role_capability_matrix: dict[str, dict[str, RoleCapabilityGrantResponse]]

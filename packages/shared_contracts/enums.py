@@ -331,6 +331,61 @@ class ManualCheckoutSubjectKind(StrEnum):
     VEHICLE = "VEHICLE"
 
 
+class GatePostureLevel(StrEnum):
+    """Per-gate operational security posture levels managed self-service from Station UI."""
+
+    LEVEL_4_HIGH_ALERT = "LEVEL_4_HIGH_ALERT"
+    LEVEL_3_STANDARD = "LEVEL_3_STANDARD"
+    LEVEL_2_DEGRADED_HARDWARE = "LEVEL_2_DEGRADED_HARDWARE"
+    LEVEL_1_EMERGENCY_SCRAMBLE = "LEVEL_1_EMERGENCY_SCRAMBLE"
+
+
+class LateExitActionMode(StrEnum):
+    """Station policy behavior when an inside pass holder exits outside permitted shift hours."""
+
+    ALLOW_WITH_ALERT = "ALLOW_WITH_ALERT"
+    HARD_DENY_EXIT = "HARD_DENY_EXIT"
+
+
+class CustomFieldType(StrEnum):
+    """Supported data types for no-code custom enrollment metadata fields."""
+
+    TEXT = "TEXT"
+    INTEGER = "INTEGER"
+    BOOLEAN = "BOOLEAN"
+    DATE_ISO = "DATE_ISO"
+    SELECT_ENUM = "SELECT_ENUM"
+
+
+class RuleTargetScope(StrEnum):
+    """Gate enforcement pipeline targeted by a no-code CustomAccessRule."""
+
+    PERSONNEL_PUNCH = "PERSONNEL_PUNCH"
+    VEHICLE_ANPR = "VEHICLE_ANPR"
+
+
+class RuleEffectKind(StrEnum):
+    """Deterministic action applied when a no-code CustomAccessRule matches."""
+
+    DENY_ACCESS = "DENY_ACCESS"
+    ALLOW_TEMPORARY_WINDOW_BYPASS = "ALLOW_TEMPORARY_WINDOW_BYPASS"
+    OVERRIDE_COOLDOWN_SEC = "OVERRIDE_COOLDOWN_SEC"
+    REQUIRE_BA_CHECK_PROMPT = "REQUIRE_BA_CHECK_PROMPT"
+
+
+class RoleCapabilityKey(StrEnum):
+    """Granular sub-capability toggles configurable per non-MASTER_ADMIN system role."""
+
+    ENROLL_MASTER_PERSONNEL = "ENROLL_MASTER_PERSONNEL"
+    ENROLL_DEPENDENT_AND_DOMESTIC = "ENROLL_DEPENDENT_AND_DOMESTIC"
+    ENROLL_CONTRACTOR_AND_SCHOOL = "ENROLL_CONTRACTOR_AND_SCHOOL"
+    ISSUE_VISITOR_PASS = "".join(("ISSUE_VISITOR_", "PASS"))
+    REGISTER_AND_UPDATE_VEHICLE = "REGISTER_AND_UPDATE_VEHICLE"
+    SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET = "SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET"
+    RUN_WATCHDOG_AND_ACK_ALERTS = "RUN_WATCHDOG_AND_ACK_ALERTS"
+    EXPORT_EVACUATION_AND_DAILY_REPORTS = "EXPORT_EVACUATION_AND_DAILY_REPORTS"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

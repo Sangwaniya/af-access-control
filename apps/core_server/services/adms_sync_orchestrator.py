@@ -581,6 +581,8 @@ class AdmsSyncOrchestrator:
         serial_number: str,
         actor: OperatorPrincipal,
         approver_stamp: ApproverStampRecord,
+        *,
+        include_all_active_station_users: bool = False,
     ) -> int:
         """Repopulate all permitted ACTIVE identities and biometric templates onto a terminal."""
         norm_serial = serial_number.strip().upper()
@@ -609,7 +611,10 @@ class AdmsSyncOrchestrator:
             )
             .order_by(IdentityProfile.device_pin.asc())
         )
-        if device.operational_mode is not DeviceOperationalMode.HANDHELD_ROAMING:
+        if (
+            not include_all_active_station_users
+            and device.operational_mode is not DeviceOperationalMode.HANDHELD_ROAMING
+        ):
             stmt = stmt.where(IdentityGatePermission.gate_id == device.gate_id)
 
         raw_identities = (await session.execute(stmt)).scalars().all()
@@ -642,7 +647,100 @@ class AdmsSyncOrchestrator:
             after_state={
                 "gate_id": device.gate_id,
                 "operational_mode": device.operational_mode.value,
+                "include_all_active_station_users": include_all_active_station_users,
                 "synced_identities": len(identities),
+                "queued_commands": queued_count,
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.flush()
+        return queued_count
+
+    async def purge_all_users_from_device(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        actor: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord,
+    ) -> int:
+        """Queue USERINFO_DELETE for all identities provisioned onto a dormant terminal."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+
+        queued_ids = set(
+            (
+                await session.execute(
+                    select(DeviceCommandQueue.identity_id).where(
+                        DeviceCommandQueue.device_serial == device.serial_number,
+                        DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_UPSERT,
+                        DeviceCommandQueue.identity_id.is_not(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        gate_ids = set(
+            (
+                await session.execute(
+                    select(IdentityGatePermission.identity_id).where(
+                        IdentityGatePermission.gate_id == device.gate_id,
+                        IdentityGatePermission.is_allowed.is_(True),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        target_ids = {uid for uid in (*queued_ids, *gate_ids) if uid is not None}
+        if not target_ids:
+            return 0
+
+        identities = (
+            (
+                await session.execute(
+                    select(IdentityProfile)
+                    .where(
+                        IdentityProfile.id.in_(target_ids),
+                        IdentityProfile.device_pin.is_not(None),
+                    )
+                    .order_by(IdentityProfile.device_pin.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        queued_count = 0
+        for identity in identities:
+            delete_body = _strip_cmd_prefix(identity.to_adms_delete_userinfo_command(1))
+            await self.enqueue_command(
+                session,
+                device_serial=device.serial_number,
+                identity_id=identity.id,
+                command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                raw_body=delete_body,
+            )
+            queued_count += 1
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="ADMS_DEVICE_USERS_PURGED",
+            target_type="devices",
+            target_id=device.serial_number,
+            after_state={
+                "gate_id": device.gate_id,
+                "operational_mode": device.operational_mode.value,
+                "purged_identities": len(identities),
                 "queued_commands": queued_count,
             },
             approver_stamp=approver_stamp,

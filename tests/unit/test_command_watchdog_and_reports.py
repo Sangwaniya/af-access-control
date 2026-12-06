@@ -36,6 +36,7 @@ from shared_contracts.enums import (
     DeviceOperationalMode,
     EnrollmentModule,
     LaneType,
+    LateExitActionMode,
     ManualCheckoutSubjectKind,
     PresenceState,
     PunchDecision,
@@ -53,6 +54,7 @@ from shared_contracts.enums import (
 from shared_contracts.schemas import (
     APPROVER_ACTION_ACCESS_WINDOW,
     APPROVER_ACTION_PASS,
+    APPROVER_ACTION_POLICY_GOVERNANCE,
     GateWallLiveEvent,
     GateWallPersonnelBanner,
 )
@@ -1000,6 +1002,17 @@ async def test_watchdog_resolve_late_exit_and_auto_resolve_on_exit(
             },
         )
     ).json()
+
+    t_pol = await _mint_ticket(client, admin_hdrs, action=APPROVER_ACTION_POLICY_GOVERNANCE)
+    pol_resp = await client.put(
+        "/api/v1/policies/active",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_pol},
+        json={
+            "change_summary": "Enforce HARD_DENY_EXIT for late exit test",
+            "late_exit_action_mode": LateExitActionMode.HARD_DENY_EXIT.value,
+        },
+    )
+    assert pol_resp.status_code == 200, pol_resp.text
 
     # Worker tries to punch at 21:00 IST -> DENIED_TIME_WINDOW + LATE_EXIT_ATTEMPT alert
     future_day = today_ist + timedelta(days=1)

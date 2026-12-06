@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -26,6 +26,7 @@ from core_server.services.identity_service import (
     IdentityService,
     IdentityValidationError,
 )
+from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.vehicle_service import (
     VehicleService,
     cascade_owner_vehicles_in_session,
@@ -88,11 +89,13 @@ class LifecycleService:
         identity_service: IdentityService,
         qr_signer: QrSlipSigner,
         vehicle_service: VehicleService | None = None,
+        policy_service: PolicyGovernanceService | None = None,
     ) -> None:
         self._audit_service = audit_service
         self._identity_service = identity_service
         self._qr_signer = qr_signer
         self._vehicle_service = vehicle_service
+        self._policy_service = policy_service
 
     async def _cascade_owner_vehicles(
         self,
@@ -899,6 +902,11 @@ class LifecycleService:
         today_ist = datetime.now(_IST_TZ).date()
         now_ist = datetime.now(_IST_TZ)
         now_utc = datetime.now(UTC)
+        active_policy = (
+            await self._policy_service.get_active_policy(session)
+            if self._policy_service is not None
+            else None
+        )
 
         # Validate the entire batch atomically before mutating any row.
         for profile in ordered_profiles:
@@ -912,11 +920,19 @@ class LifecycleService:
                     f"new_valid_until {payload.new_valid_until.isoformat()} cannot be in the past"
                 )
             anchor_date = max(profile.valid_from, today_ist)
-            if (payload.new_valid_until - anchor_date).days > _MAX_RENEWAL_SPAN_DAYS:
+            span_days = (payload.new_valid_until - anchor_date).days
+            if span_days > _MAX_RENEWAL_SPAN_DAYS:
                 raise IdentityValidationError(
                     f"Renewal span for {profile.display_pass_code} exceeds "
                     f"{_MAX_RENEWAL_SPAN_DAYS} days (5 years)"
                 )
+            if active_policy is not None:
+                cat_max = active_policy.max_validity_days_by_category.get(profile.category.value)
+                if cat_max is not None and span_days > cat_max:
+                    raise IdentityValidationError(
+                        f"Renewal span ({span_days} days) for {profile.display_pass_code} "
+                        f"exceeds policy max {cat_max} days for {profile.category.value}"
+                    )
             if profile.status is IdentityStatus.POSTED_OUT:
                 raise IdentityConflictError(
                     f"Cannot renew {profile.display_pass_code}: identity is POSTED_OUT"
@@ -961,6 +977,20 @@ class LifecycleService:
                 if payload.pv_valid_until is not None
                 else profile.pv_valid_until
             )
+            if (
+                active_policy is not None
+                and eff_pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE
+            ):
+                if not active_policy.provisional_pv_allowed:
+                    raise IdentityValidationError(
+                        "Provisional online police verification is disabled by active policy"
+                    )
+                max_pv_date = today_ist + timedelta(days=active_policy.provisional_pv_grace_days)
+                if eff_pv_until is not None and eff_pv_until > max_pv_date:
+                    raise IdentityValidationError(
+                        f"Provisional pv_valid_until cannot exceed "
+                        f"{active_policy.provisional_pv_grace_days} grace days"
+                    )
             if (
                 profile.status is IdentityStatus.SUSPENDED
                 and profile.status_reason == StatusTransitionReason.PV_GRACE_EXPIRED.value

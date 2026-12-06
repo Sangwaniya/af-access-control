@@ -25,10 +25,15 @@ from core_server.services.identity_service import (
     IdentityService,
     IdentityValidationError,
 )
+from core_server.services.policy_governance_service import (
+    PolicyGovernanceService,
+    capability_for_enrollment_module,
+)
 from shared_contracts.enums import (
     EnrollmentModule,
     IdentityStatus,
     PresenceState,
+    RoleCapabilityKey,
     StationCategory,
     SystemRole,
 )
@@ -61,6 +66,32 @@ def _get_adms_orchestrator(request: Request) -> AdmsSyncOrchestrator:
     return cast(AdmsSyncOrchestrator, request.app.state.adms_sync_orchestrator)
 
 
+def _get_policy_service(request: Request) -> PolicyGovernanceService | None:
+    return cast(
+        PolicyGovernanceService | None,
+        getattr(request.app.state, "policy_governance_service", None),
+    )
+
+
+async def _assert_capability_or_403(
+    session: AsyncSession,
+    policy_service: PolicyGovernanceService | None,
+    *,
+    principal: OperatorPrincipal,
+    capability_key: RoleCapabilityKey,
+) -> None:
+    if policy_service is None:
+        return
+    try:
+        await policy_service.assert_role_capability(
+            session,
+            actor=principal,
+            capability_key=capability_key,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
 async def _consume_pass_approver_ticket(
     approver_manager: ApproverTicketManager,
     ticket_header: str | None,
@@ -82,6 +113,8 @@ async def _consume_pass_approver_ticket(
 
 
 def _translate_identity_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, PermissionError):
+        return HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc))
     if isinstance(exc, IdentityNotFoundError):
         return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
     if isinstance(exc, IdentityConflictError):
@@ -108,9 +141,16 @@ async def enroll_identity(
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
     adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Enroll an identity across any of the 5 consolidated modules under biometric approval."""
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=capability_for_enrollment_module(payload.enrollment_module),
+    )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         result = await identity_service.enroll_identity(
@@ -119,7 +159,12 @@ async def enroll_identity(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
         raise _translate_identity_error(exc) from exc
     if result.device_pin is not None:
         await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
@@ -148,9 +193,16 @@ async def enroll_school_batch(
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
     adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> SchoolEnrollResponse:
     """Enroll a dormant school student together with 1+ biometric guardian passes."""
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL,
+    )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         result = await identity_service.enroll_school_batch(
@@ -159,7 +211,12 @@ async def enroll_school_batch(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
         raise _translate_identity_error(exc) from exc
     if result.student.device_pin is not None:
         await adms_orchestrator.sync_identity_to_authorized_devices(session, result.student.id)
@@ -189,10 +246,17 @@ async def activate_student_biometrics(
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
     adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     payload: ActivateStudentBiometricsRequest | None = None,
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Allocate a hardware device_pin to a previously dormant school student."""
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL,
+    )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     resolved_payload = payload or ActivateStudentBiometricsRequest()
     try:
@@ -203,7 +267,12 @@ async def activate_student_biometrics(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
         raise _translate_identity_error(exc) from exc
     await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
     await session.commit()
@@ -276,9 +345,20 @@ async def renew_identity(
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
     adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Extend pass validity under fresh biometric approval while keeping created lineage."""
+    try:
+        existing_identity = await identity_service.get_identity(session, identity_id)
+    except IdentityNotFoundError as exc:
+        raise _translate_identity_error(exc) from exc
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=capability_for_enrollment_module(existing_identity.enrollment_module),
+    )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         result = await identity_service.renew_identity(
@@ -288,7 +368,12 @@ async def renew_identity(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
         raise _translate_identity_error(exc) from exc
     if result.device_pin is not None:
         await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
@@ -349,9 +434,16 @@ async def add_servant_sponsor(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Attach an additional active quarter sponsor to an existing domestic servant."""
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=RoleCapabilityKey.ENROLL_DEPENDENT_AND_DOMESTIC,
+    )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
     try:
         return await identity_service.add_servant_sponsor(
@@ -361,5 +453,10 @@ async def add_servant_sponsor(
             principal=principal,
             approver_stamp=approver_stamp,
         )
-    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
         raise _translate_identity_error(exc) from exc

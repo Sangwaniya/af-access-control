@@ -23,6 +23,10 @@ from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.live_event_bus import LiveEventBus
+from core_server.services.policy_governance_service import (
+    CapabilityDeniedError,
+    PolicyGovernanceService,
+)
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import evaluate_vehicle_compliance
 from core_server.services.visitor_service import (
@@ -41,8 +45,10 @@ from shared_contracts.enums import (
     PresenceState,
     PunchDecision,
     ResidencyType,
+    RoleCapabilityKey,
     SecurityZone,
     StationCategory,
+    SystemRole,
     VehicleCategory,
     VerificationMethod,
     VisitorPassStatus,
@@ -132,11 +138,13 @@ class CommandWatchdogService:
         tx_logger: TransactionLogger,
         visitor_service: VisitorService,
         live_event_bus: LiveEventBus,
+        policy_service: PolicyGovernanceService | None = None,
     ) -> None:
         self._audit_service = audit_service
         self._tx_logger = tx_logger
         self._visitor_service = visitor_service
         self._live_event_bus = live_event_bus
+        self._policy_service = policy_service
 
     def _to_alert_response(self, row: SecurityWatchdogAlert) -> WatchdogAlertResponse:
         return WatchdogAlertResponse(
@@ -428,6 +436,24 @@ class CommandWatchdogService:
         actor: OperatorPrincipal | None = None,
     ) -> list[WatchdogAlertResponse]:
         """Detect shift/max-hour, visitor, and vehicle overstays idempotently."""
+        shift_grace_minutes = request.shift_grace_minutes
+        max_outsider_hours = request.max_outsider_hours
+        max_vehicle_hours = request.max_vehicle_hours
+        if self._policy_service is not None:
+            if actor is not None:
+                await self._policy_service.assert_role_capability(
+                    session,
+                    actor=actor,
+                    capability_key=RoleCapabilityKey.RUN_WATCHDOG_AND_ACK_ALERTS,
+                )
+            policy = await self._policy_service.get_active_policy(session)
+            if "shift_grace_minutes" not in request.model_fields_set:
+                shift_grace_minutes = policy.watchdog_shift_grace_minutes
+            if "max_outsider_hours" not in request.model_fields_set:
+                max_outsider_hours = policy.watchdog_max_outsider_hours
+            if "max_vehicle_hours" not in request.model_fields_set:
+                max_vehicle_hours = policy.watchdog_max_vehicle_hours
+
         as_of_utc = (
             _input_dt_to_utc(request.as_of_time)
             if request.as_of_time is not None
@@ -515,7 +541,7 @@ class CommandWatchdogService:
                             window.end_time_ist,
                             tzinfo=_IST_TZ,
                         )
-                    grace_deadline = shift_end_ist + timedelta(minutes=request.shift_grace_minutes)
+                    grace_deadline = shift_end_ist + timedelta(minutes=shift_grace_minutes)
                     outside_weekday = as_of_ist.weekday() not in set(window.allowed_weekdays)
                     if as_of_ist > grace_deadline or (outside_weekday and as_of_ist > entry_ist):
                         overrun = max(timedelta(0), as_of_ist - shift_end_ist)
@@ -544,7 +570,7 @@ class CommandWatchdogService:
                                 )[:320],
                             )
                         )
-                elif (as_of_utc - entry_utc) > timedelta(hours=request.max_outsider_hours):
+                elif (as_of_utc - entry_utc) > timedelta(hours=max_outsider_hours):
                     alert_kind = WatchdogAlertKind.PERSONNEL_MAX_HOURS_OVERSTAY
                     hours_inside = int((as_of_utc - entry_utc).total_seconds() // 3600)
                     candidates.append(
@@ -641,7 +667,7 @@ class CommandWatchdogService:
                 if owner is not None and owner.residency_type is ResidencyType.INSIDE_QUARTER:
                     continue
                 veh_entry_utc = _ensure_aware_utc(veh.last_accepted_scan_at or veh.created_at)
-                if (as_of_utc - veh_entry_utc) > timedelta(hours=request.max_vehicle_hours):
+                if (as_of_utc - veh_entry_utc) > timedelta(hours=max_vehicle_hours):
                     alert_kind = WatchdogAlertKind.VEHICLE_OVERSTAY
                     hours_inside = int((as_of_utc - veh_entry_utc).total_seconds() // 3600)
                     candidates.append(
@@ -658,7 +684,7 @@ class CommandWatchdogService:
                             triggered_at=as_of_utc,
                             detail_message=(
                                 f"Vehicle {veh.plate_number_normalized} inside for {hours_inside}h "
-                                f"exceeding {request.max_vehicle_hours}h limit"
+                                f"exceeding {max_vehicle_hours}h limit"
                             )[:320],
                         )
                     )
@@ -753,6 +779,12 @@ class CommandWatchdogService:
         note: str | None = None,
     ) -> WatchdogAlertResponse:
         """Acknowledge an OPEN alert or resolve an OPEN/ACKNOWLEDGED alert with audit trail."""
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=RoleCapabilityKey.RUN_WATCHDOG_AND_ACK_ALERTS,
+            )
         alert = (
             await session.execute(
                 select(SecurityWatchdogAlert).where(SecurityWatchdogAlert.id == alert_id).limit(1)
@@ -850,6 +882,22 @@ class CommandWatchdogService:
         approver_stamp: ApproverStampRecord | None = None,
     ) -> ManualCheckoutResponse:
         """Manually check out an identity, visitor pass, or vehicle with forensic audit."""
+        if self._policy_service is not None:
+            grant = await self._policy_service.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=RoleCapabilityKey.SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET,
+            )
+            if (
+                actor.role is not SystemRole.MASTER_ADMIN
+                and grant.requires_approver_ticket
+                and approver_stamp is None
+            ):
+                raise CapabilityDeniedError(
+                    "Manual workstation checkout requires X-Approver-Biometric-Ticket "
+                    "under current role policy."
+                )
+
         now_utc = datetime.now(UTC)
         gate_id = request.gate_id.strip().upper()
         resolution_note = f"MANUAL_CHECKOUT: {request.reason_note}"[:240]
@@ -1172,8 +1220,15 @@ class CommandWatchdogService:
         session: AsyncSession,
         *,
         report_date: date | None = None,
+        actor: OperatorPrincipal | None = None,
     ) -> DailyInOutReportResponse:
         """Compute daily IST IN/OUT/denied totals and unit-wise breakdown."""
+        if actor is not None and self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=RoleCapabilityKey.EXPORT_EVACUATION_AND_DAILY_REPORTS,
+            )
         target_date = report_date or datetime.now(_IST_TZ).date()
         ist_start = datetime(
             target_date.year,
@@ -1358,8 +1413,15 @@ class CommandWatchdogService:
         session: AsyncSession,
         *,
         exclude_quarter_residents: bool = False,
+        actor: OperatorPrincipal | None = None,
     ) -> str:
         """Generate RFC-4180 emergency evacuation muster CSV for everyone currently on base."""
+        if actor is not None and self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=RoleCapabilityKey.EXPORT_EVACUATION_AND_DAILY_REPORTS,
+            )
         items = await self.list_entered_not_exited(
             session,
             exclude_quarter_residents=exclude_quarter_residents,

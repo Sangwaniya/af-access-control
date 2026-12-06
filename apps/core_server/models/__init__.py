@@ -13,6 +13,12 @@ from core_server.models.identity import (
     SchoolStudentGuardianLink,
 )
 from core_server.models.operator import SystemOperator
+from core_server.models.policy_governance import (
+    CustomAccessRule,
+    GateCapabilityProfile,
+    RoleCapabilityGrant,
+    StationPolicyVersion,
+)
 from core_server.models.transaction import (
     GateTransaction,
     build_monthly_partition_ddl,
@@ -31,11 +37,13 @@ __all__ = [
     "Base",
     "BiometricCredential",
     "BreathalyzerCheck",
+    "CustomAccessRule",
     "DeviceCommandQueue",
     "DevicePinAllocator",
     "DeviceRecord",
     "ForensicAuditLedger",
     "GateAccessWindow",
+    "GateCapabilityProfile",
     "GateTransaction",
     "HardwareSpoofAlertError",
     "IdentityGatePermission",
@@ -43,8 +51,10 @@ __all__ = [
     "IdentitySponsorLink",
     "PortableJSON",
     "RfidCardInventory",
+    "RoleCapabilityGrant",
     "SchoolStudentGuardianLink",
     "SecurityWatchdogAlert",
+    "StationPolicyVersion",
     "SystemOperator",
     "VehicleGateLog",
     "VehicleRecord",
