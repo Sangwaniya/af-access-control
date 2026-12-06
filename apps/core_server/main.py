@@ -10,6 +10,7 @@ from core_server.api.adms_admin import router as adms_admin_router
 from core_server.api.audit import router as audit_router
 from core_server.api.auth import router as auth_router
 from core_server.api.biometrics import router as biometrics_router
+from core_server.api.command import router as command_router
 from core_server.api.devices import router as devices_router
 from core_server.api.health import router as health_router
 from core_server.api.iclock import router as iclock_router
@@ -17,6 +18,7 @@ from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
 from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
+from core_server.api.ws_live import router as ws_live_router
 from core_server.config import Settings, get_settings
 from core_server.db import InfraManager
 from core_server.logging_guard import configure_logging
@@ -28,9 +30,11 @@ from core_server.services.adms_ingestion_service import AdmsIngestionService
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.command_watchdog_service import CommandWatchdogService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
+from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import VehicleService
 from core_server.services.visitor_service import VisitorService
@@ -62,10 +66,12 @@ def create_app(
         audit_service=audit_service,
         tx_logger=tx_logger,
     )
+    live_event_bus = LiveEventBus()
     qr_signer = QrSlipSigner.from_settings(resolved_settings)
     vehicle_service = VehicleService(
         allocator=dual_id_allocator,
         audit_service=audit_service,
+        live_event_bus=live_event_bus,
     )
     lifecycle_service = LifecycleService(
         audit_service=audit_service,
@@ -94,6 +100,13 @@ def create_app(
         approver_manager=approver_manager,
         biometric_vault_service=biometric_vault_service,
         sync_orchestrator=adms_sync_orchestrator,
+        live_event_bus=live_event_bus,
+    )
+    command_watchdog_service = CommandWatchdogService(
+        audit_service=audit_service,
+        tx_logger=tx_logger,
+        visitor_service=visitor_service,
+        live_event_bus=live_event_bus,
     )
 
     @asynccontextmanager
@@ -107,6 +120,7 @@ def create_app(
         application.state.tx_logger = tx_logger
         application.state.dual_id_allocator = dual_id_allocator
         application.state.identity_service = identity_service
+        application.state.live_event_bus = live_event_bus
         application.state.qr_signer = qr_signer
         application.state.lifecycle_service = lifecycle_service
         application.state.vehicle_service = vehicle_service
@@ -114,6 +128,7 @@ def create_app(
         application.state.visitor_service = visitor_service
         application.state.adms_sync_orchestrator = adms_sync_orchestrator
         application.state.adms_ingestion_service = adms_ingestion_service
+        application.state.command_watchdog_service = command_watchdog_service
         try:
             yield
         finally:
@@ -134,6 +149,7 @@ def create_app(
     application.state.tx_logger = tx_logger
     application.state.dual_id_allocator = dual_id_allocator
     application.state.identity_service = identity_service
+    application.state.live_event_bus = live_event_bus
     application.state.qr_signer = qr_signer
     application.state.lifecycle_service = lifecycle_service
     application.state.vehicle_service = vehicle_service
@@ -141,6 +157,7 @@ def create_app(
     application.state.visitor_service = visitor_service
     application.state.adms_sync_orchestrator = adms_sync_orchestrator
     application.state.adms_ingestion_service = adms_ingestion_service
+    application.state.command_watchdog_service = command_watchdog_service
 
     @application.middleware("http")
     async def enforce_offline_security_headers(
@@ -165,6 +182,8 @@ def create_app(
     application.include_router(audit_router)
     application.include_router(iclock_router)
     application.include_router(adms_admin_router)
+    application.include_router(command_router)
+    application.include_router(ws_live_router)
     return application
 
 

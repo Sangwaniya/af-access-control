@@ -17,6 +17,12 @@ from core_server.services.biometric_vault_service import (
     BiometricVaultService,
     build_biometric_aad_context,
 )
+from core_server.services.command_watchdog_service import (
+    CommandConflictError,
+    CommandNotFoundError,
+    CommandValidationError,
+    CommandWatchdogService,
+)
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.identity_service import (
     IdentityConflictError,
@@ -25,6 +31,7 @@ from core_server.services.identity_service import (
     IdentityValidationError,
 )
 from core_server.services.lifecycle_service import LifecycleService
+from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import (
@@ -54,6 +61,10 @@ __all__ = [
     "AuditChainVerification",
     "AuditService",
     "BiometricVaultService",
+    "CommandConflictError",
+    "CommandNotFoundError",
+    "CommandValidationError",
+    "CommandWatchdogService",
     "DualIdAllocator",
     "IdentityConflictError",
     "IdentityNotFoundError",
@@ -61,6 +72,7 @@ __all__ = [
     "IdentityValidationError",
     "InvalidPlateFormatError",
     "LifecycleService",
+    "LiveEventBus",
     "OfflineQrParseError",
     "TransactionLogger",
     "VehicleConflictError",

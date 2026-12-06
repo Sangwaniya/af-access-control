@@ -6,13 +6,15 @@ import ipaddress
 import re
 from datetime import date, datetime, time, timedelta
 from typing import Annotated, Any, ClassVar, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shared_contracts.enums import (
     MODULE_ALLOWED_CATEGORIES,
+    AlertSeverity,
+    AlertStatus,
     BiometricCredentialKind,
     BreathalyzerResult,
     ComplianceAlertTier,
@@ -22,6 +24,7 @@ from shared_contracts.enums import (
     EnrollmentModule,
     IdentityStatus,
     LaneType,
+    ManualCheckoutSubjectKind,
     PlateFormat,
     PoliceVerificationStatus,
     PresenceState,
@@ -38,6 +41,8 @@ from shared_contracts.enums import (
     VehicleStatus,
     VerificationMethod,
     VisitorPassStatus,
+    WallEventKind,
+    WatchdogAlertKind,
 )
 
 _SERIAL_RE = re.compile(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*$")
@@ -2083,3 +2088,196 @@ class SentryCooldownOverrideResponse(_ImmutableContract):
     verify_method: VerificationMethod
     transaction_id: UUID
     approver_stamp: ApproverStampRecord
+
+
+class LivePresenceSummaryResponse(_ImmutableContract):
+    """Real-time base headcount split by 12 categories, residency, visitors, and vehicles."""
+
+    as_of_utc: datetime
+    total_identities_inside: int
+    quarter_residents_inside: int
+    outside_workers_inside: int
+    by_category_inside: dict[str, int]
+    active_visitors_inside: int
+    visitors_by_zone: dict[str, int]
+    vehicles_inside: int
+    open_watchdog_alerts: int
+    critical_watchdog_alerts: int
+
+
+class EnteredNotExitedItem(_ImmutableContract):
+    """Single person, visitor pass, or vehicle currently on base awaiting exit."""
+
+    subject_kind: ManualCheckoutSubjectKind
+    subject_id: UUID
+    identifier_code: str
+    display_name: str
+    category_or_zone: str
+    unit_or_host: str | None = None
+    residency_type: ResidencyType | None = None
+    entered_at: datetime
+    gate_id: str
+    duration_inside_minutes: int
+    is_overstay: bool
+    approved_by_summary: str
+
+
+class WatchdogSweepRequest(_ImmutableContract):
+    """Configurable thresholds for the automated overstay and late-exit watchdog sweep."""
+
+    as_of_time: datetime | None = None
+    shift_grace_minutes: int = Field(default=15, ge=0, le=240)
+    max_outsider_hours: int = Field(default=14, ge=1, le=72)
+    max_vehicle_hours: int = Field(default=16, ge=1, le=168)
+
+
+class WatchdogAlertResponse(_ResponseContract):
+    """Persisted security watchdog alert surfaced to command and gate UIs."""
+
+    id: UUID
+    alert_kind: WatchdogAlertKind
+    severity: AlertSeverity
+    status: AlertStatus
+    subject_kind: ManualCheckoutSubjectKind
+    subject_id: UUID
+    subject_code: str
+    subject_display_name: str
+    gate_id: str
+    triggered_at: datetime
+    detail_message: str
+    acknowledged_by: str | None = None
+    resolved_at: datetime | None = None
+
+
+class WatchdogAlertActionRequest(_ImmutableContract):
+    """Optional note and resolution flag when acknowledging or resolving a watchdog alert."""
+
+    resolve: bool = False
+    note: str | None = Field(default=None, max_length=240)
+
+    @field_validator("note")
+    @classmethod
+    def _validate_note(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "note")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "note")
+
+
+class ManualCheckoutRequest(_ImmutableContract):
+    """Authorized sentry/operator manual workstation checkout with mandatory DPDP-safe reason."""
+
+    subject_kind: ManualCheckoutSubjectKind
+    subject_id: UUID
+    gate_id: str
+    reason_note: str = Field(min_length=5, max_length=240)
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_reason_note(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason_note")
+        if len(normalized) < 5:
+            raise ValueError("reason_note must be at least 5 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason_note")
+
+
+class ManualCheckoutResponse(_ImmutableContract):
+    """Forensic outcome of an audited manual workstation checkout."""
+
+    subject_kind: ManualCheckoutSubjectKind
+    subject_id: UUID
+    identifier_code: str
+    previous_state: str
+    resulting_state: str
+    gate_id: str
+    checked_out_at: datetime
+    resolved_alert_ids: list[UUID] = Field(default_factory=list)
+    rfid_card_released: int | None = None
+    audit_id: UUID
+
+
+class GateWallPersonnelBanner(_ImmutableContract):
+    """55-inch HDMI-2 Smart TV live personnel punch decision banner payload."""
+
+    gate_id: str
+    device_display_name: str
+    display_pass_code: str
+    full_name: str
+    rank_or_title: str | None = None
+    category: StationCategory | str
+    unit_or_org: str | None = None
+    decision: PunchDecision
+    resulting_presence: PresenceState | None = None
+    alert_tier: ComplianceAlertTier
+    headline_text: str
+    event_time: datetime
+
+
+class GateWallLiveEvent(_ImmutableContract):
+    """Real-time event envelope streamed over WebSocket to 55-inch gate TVs and Command."""
+
+    event_id: UUID = Field(default_factory=uuid4)
+    event_kind: WallEventKind
+    gate_id: str
+    emitted_at: datetime
+    personnel_banner: GateWallPersonnelBanner | None = None
+    vehicle_banner: GateLedVehicleBannerPayload | None = None
+    watchdog_alert: WatchdogAlertResponse | None = None
+
+
+class GateWallStateSnapshotResponse(_ImmutableContract):
+    """Sticky in-memory gate wall snapshot served immediately on TV boot or reconnect."""
+
+    gate_id: str
+    updated_at: datetime
+    latest_vehicle_banner: GateLedVehicleBannerPayload | None = None
+    latest_personnel_banner: GateWallPersonnelBanner | None = None
+    recent_events: list[GateWallLiveEvent] = Field(default_factory=list)
+
+
+class UnitAttendanceBucket(_ImmutableContract):
+    """Per-unit daily IN/OUT/denied punch counts paired with live inside headcount."""
+
+    unit_or_org: str
+    accepted_in_count: int
+    accepted_out_count: int
+    denied_count: int
+    currently_inside_count: int
+
+
+class DailyInOutReportResponse(_ImmutableContract):
+    """Station-wide daily attendance summary and unit-wise breakdown in IST."""
+
+    report_date_ist: date
+    total_accepted_in: int
+    total_accepted_out: int
+    total_duplicate_ignored: int
+    total_denied: int
+    unique_personnel_seen: int
+    unit_breakdown: list[UnitAttendanceBucket]
+
+
+class CommandLogSearchItem(_ImmutableContract):
+    """Multi-parameter gate transaction search projection with unit and approver lineage."""
+
+    id: UUID
+    event_time: datetime
+    event_uid: str
+    device_serial: str
+    device_display_name: str
+    gate_id: str
+    device_pin: int
+    identity_id: UUID | None
+    service_no_snapshot: str | None
+    full_name_snapshot: str | None
+    category_snapshot: str | None
+    unit_or_org: str | None = None
+    verify_method: VerificationMethod
+    decision: PunchDecision
+    resulting_presence: PresenceState | None
+    approver_lineage_snapshot: dict[str, Any] | None

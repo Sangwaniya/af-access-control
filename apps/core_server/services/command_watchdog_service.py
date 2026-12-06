@@ -1,0 +1,1403 @@
+"""Live base presence matrix, overstay watchdog, manual checkout, and command reports."""
+
+from __future__ import annotations
+
+import csv
+import io
+from collections import defaultdict
+from datetime import UTC, date, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core_server.logging_guard import scrub_value
+from core_server.models.device import GateAccessWindow
+from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.transaction import GateTransaction
+from core_server.models.vehicle import VehicleGateLog, VehicleRecord
+from core_server.models.visitor_rfid import VisitorPass
+from core_server.models.watchdog_alert import SecurityWatchdogAlert
+from core_server.security.auth_rbac import OperatorPrincipal
+from core_server.services.audit_service import AuditService
+from core_server.services.live_event_bus import LiveEventBus
+from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.vehicle_service import evaluate_vehicle_compliance
+from core_server.services.visitor_service import (
+    VisitorConflictError,
+    VisitorNotFoundError,
+    VisitorService,
+    VisitorValidationError,
+)
+from shared_contracts.enums import (
+    AlertSeverity,
+    AlertStatus,
+    ComplianceAlertTier,
+    IdentityStatus,
+    LaneType,
+    ManualCheckoutSubjectKind,
+    PresenceState,
+    PunchDecision,
+    ResidencyType,
+    SecurityZone,
+    StationCategory,
+    VehicleCategory,
+    VerificationMethod,
+    VisitorPassStatus,
+    WallEventKind,
+    WatchdogAlertKind,
+)
+from shared_contracts.schemas import (
+    ApproverStampRecord,
+    CommandLogSearchItem,
+    DailyInOutReportResponse,
+    EnteredNotExitedItem,
+    GateLedVehicleBannerPayload,
+    GateWallLiveEvent,
+    GateWallPersonnelBanner,
+    LivePresenceSummaryResponse,
+    ManualCheckoutRequest,
+    ManualCheckoutResponse,
+    UnitAttendanceBucket,
+    VisitorPassCheckoutRequest,
+    WatchdogAlertResponse,
+    WatchdogSweepRequest,
+)
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+_DENIED_DECISIONS = frozenset(
+    {
+        PunchDecision.DENIED_TIME_WINDOW,
+        PunchDecision.DENIED_GATE_UNAUTHORIZED,
+        PunchDecision.DENIED_EXPIRED,
+        PunchDecision.DENIED_SUSPENDED,
+    }
+)
+
+
+class CommandNotFoundError(LookupError):
+    """Raised when a watchdog alert or manual checkout subject does not exist."""
+
+
+class CommandConflictError(ValueError):
+    """Raised when manual checkout or alert transition conflicts with current state."""
+
+
+class CommandValidationError(ValueError):
+    """Raised on invalid command query or manual checkout parameters."""
+
+
+def _ensure_aware_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
+
+
+def _ensure_aware_utc_opt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return _ensure_aware_utc(dt)
+
+
+def _input_dt_to_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_IST_TZ).astimezone(UTC)
+    return dt.astimezone(UTC)
+
+
+def _format_approver_summary(stamp_json: dict[str, Any] | None) -> str:
+    if not stamp_json:
+        return "SYSTEM RECORD"
+    stamp = ApproverStampRecord.model_validate(stamp_json)
+    return f"{stamp.approver_rank} {stamp.approver_full_name} ({stamp.approver_service_no})"
+
+
+def _lane_for_vehicle_category(category: VehicleCategory) -> LaneType:
+    if category is VehicleCategory.TWO_WHEELER:
+        return LaneType.TWO_WHEELER
+    if category in {VehicleCategory.HEAVY_COMMERCIAL, VehicleCategory.SCHOOL_BUS}:
+        return LaneType.HEAVY_VEHICLE
+    return LaneType.FOUR_WHEELER
+
+
+class CommandWatchdogService:
+    """Computes live base presence, automated overstay sweeps, manual checkout, and reports."""
+
+    def __init__(
+        self,
+        *,
+        audit_service: AuditService,
+        tx_logger: TransactionLogger,
+        visitor_service: VisitorService,
+        live_event_bus: LiveEventBus,
+    ) -> None:
+        self._audit_service = audit_service
+        self._tx_logger = tx_logger
+        self._visitor_service = visitor_service
+        self._live_event_bus = live_event_bus
+
+    def _to_alert_response(self, row: SecurityWatchdogAlert) -> WatchdogAlertResponse:
+        return WatchdogAlertResponse(
+            id=row.id,
+            alert_kind=row.alert_kind,
+            severity=row.severity,
+            status=row.status,
+            subject_kind=row.subject_kind,
+            subject_id=row.subject_id,
+            subject_code=row.subject_code,
+            subject_display_name=row.subject_display_name,
+            gate_id=row.gate_id,
+            triggered_at=_ensure_aware_utc(row.triggered_at),
+            detail_message=row.detail_message,
+            acknowledged_by=row.acknowledged_by_service_no,
+            resolved_at=_ensure_aware_utc_opt(row.resolved_at),
+        )
+
+    async def get_live_presence_summary(
+        self,
+        session: AsyncSession,
+    ) -> LivePresenceSummaryResponse:
+        """Aggregate real-time on-base presence across identities, visitors, vehicles, alerts."""
+        now_utc = datetime.now(UTC)
+
+        inside_identities = (
+            (
+                await session.execute(
+                    select(IdentityProfile).where(
+                        IdentityProfile.status == IdentityStatus.ACTIVE,
+                        IdentityProfile.presence_state == PresenceState.INSIDE,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        by_category: dict[str, int] = {cat.value: 0 for cat in StationCategory}
+        quarter_residents = 0
+        outside_workers = 0
+        for row in inside_identities:
+            by_category[row.category.value] = by_category.get(row.category.value, 0) + 1
+            if row.residency_type is ResidencyType.INSIDE_QUARTER:
+                quarter_residents += 1
+            else:
+                outside_workers += 1
+
+        active_visitors = (
+            (
+                await session.execute(
+                    select(VisitorPass).where(
+                        VisitorPass.status.in_(
+                            [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
+                        )
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        visitors_by_zone: dict[str, int] = {zone.value: 0 for zone in SecurityZone}
+        for vp in active_visitors:
+            visitors_by_zone[vp.assigned_zone.value] = (
+                visitors_by_zone.get(vp.assigned_zone.value, 0) + 1
+            )
+
+        vehicles_inside_count = (
+            await session.execute(
+                select(func.count(VehicleRecord.id)).where(
+                    VehicleRecord.presence_state == PresenceState.INSIDE
+                )
+            )
+        ).scalar_one()
+
+        open_alerts_count = (
+            await session.execute(
+                select(func.count(SecurityWatchdogAlert.id)).where(
+                    SecurityWatchdogAlert.status == AlertStatus.OPEN
+                )
+            )
+        ).scalar_one()
+
+        critical_alerts_count = (
+            await session.execute(
+                select(func.count(SecurityWatchdogAlert.id)).where(
+                    SecurityWatchdogAlert.status.in_([AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]),
+                    SecurityWatchdogAlert.severity == AlertSeverity.CRITICAL,
+                )
+            )
+        ).scalar_one()
+
+        return LivePresenceSummaryResponse(
+            as_of_utc=now_utc,
+            total_identities_inside=len(inside_identities),
+            quarter_residents_inside=quarter_residents,
+            outside_workers_inside=outside_workers,
+            by_category_inside=by_category,
+            active_visitors_inside=len(active_visitors),
+            visitors_by_zone=visitors_by_zone,
+            vehicles_inside=int(vehicles_inside_count),
+            open_watchdog_alerts=int(open_alerts_count),
+            critical_watchdog_alerts=int(critical_alerts_count),
+        )
+
+    async def list_entered_not_exited(
+        self,
+        session: AsyncSession,
+        *,
+        exclude_quarter_residents: bool = True,
+        overstay_only: bool = False,
+        category: StationCategory | None = None,
+        unit_or_org: str | None = None,
+        gate_id: str | None = None,
+        as_of_time: datetime | None = None,
+    ) -> list[EnteredNotExitedItem]:
+        """List all personnel, visitors, and vehicles inside base awaiting exit."""
+        now_utc = _input_dt_to_utc(as_of_time) if as_of_time is not None else datetime.now(UTC)
+        unit_filter = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
+        gate_filter = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+
+        active_alert_pairs = set(
+            (
+                await session.execute(
+                    select(
+                        SecurityWatchdogAlert.subject_kind,
+                        SecurityWatchdogAlert.subject_id,
+                    ).where(
+                        SecurityWatchdogAlert.status.in_(
+                            [AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]
+                        )
+                    )
+                )
+            ).all()
+        )
+        alert_subjects = {(kind, sid) for kind, sid in active_alert_pairs}
+
+        items: list[EnteredNotExitedItem] = []
+
+        id_stmt = select(IdentityProfile).where(
+            IdentityProfile.presence_state == PresenceState.INSIDE
+        )
+        if exclude_quarter_residents:
+            id_stmt = id_stmt.where(IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER)
+        if category is not None:
+            id_stmt = id_stmt.where(IdentityProfile.category == category)
+        if gate_filter is not None:
+            id_stmt = id_stmt.where(IdentityProfile.last_gate_id == gate_filter)
+        identities = (await session.execute(id_stmt)).scalars().all()
+
+        for person in identities:
+            if unit_filter is not None:
+                unit_haystack = (person.unit_or_org or "").lower()
+                if unit_filter not in unit_haystack:
+                    continue
+            entered_at = _ensure_aware_utc(person.last_accepted_punch_at or person.created_at)
+            duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
+            is_overstay = (ManualCheckoutSubjectKind.IDENTITY, person.id) in alert_subjects
+            items.append(
+                EnteredNotExitedItem(
+                    subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                    subject_id=person.id,
+                    identifier_code=person.display_pass_code,
+                    display_name=person.full_name,
+                    category_or_zone=person.category.value,
+                    unit_or_host=person.unit_or_org,
+                    residency_type=person.residency_type,
+                    entered_at=entered_at,
+                    gate_id=person.last_gate_id or "G1_PASS",
+                    duration_inside_minutes=duration_min,
+                    is_overstay=is_overstay,
+                    approved_by_summary=_format_approver_summary(person.created_approver_stamp),
+                )
+            )
+
+        if category is None:
+            vp_stmt = select(VisitorPass).where(
+                VisitorPass.status.in_(
+                    [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
+                )
+            )
+            if gate_filter is not None:
+                vp_stmt = vp_stmt.where(VisitorPass.checked_in_gate_id == gate_filter)
+            visitors = (await session.execute(vp_stmt)).scalars().all()
+            for vp in visitors:
+                if unit_filter is not None and unit_filter not in vp.host_quarter_or_unit.lower():
+                    continue
+                entered_at = _ensure_aware_utc(vp.valid_from)
+                duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
+                is_overstay = (
+                    vp.status is VisitorPassStatus.OVERSTAY_ALERT
+                    or (ManualCheckoutSubjectKind.VISITOR_PASS, vp.id) in alert_subjects
+                    or _ensure_aware_utc(vp.valid_until) < now_utc
+                )
+                items.append(
+                    EnteredNotExitedItem(
+                        subject_kind=ManualCheckoutSubjectKind.VISITOR_PASS,
+                        subject_id=vp.id,
+                        identifier_code=vp.pass_number,
+                        display_name=vp.visitor_full_name,
+                        category_or_zone=vp.assigned_zone.value,
+                        unit_or_host=vp.host_quarter_or_unit,
+                        residency_type=None,
+                        entered_at=entered_at,
+                        gate_id=vp.checked_in_gate_id,
+                        duration_inside_minutes=duration_min,
+                        is_overstay=is_overstay,
+                        approved_by_summary=_format_approver_summary(vp.created_approver_stamp),
+                    )
+                )
+
+            veh_stmt = select(VehicleRecord).where(
+                VehicleRecord.presence_state == PresenceState.INSIDE
+            )
+            if gate_filter is not None:
+                veh_stmt = veh_stmt.where(VehicleRecord.last_gate_id == gate_filter)
+            vehicles = (await session.execute(veh_stmt)).scalars().all()
+            owner_ids = list({veh.owner_identity_id for veh in vehicles})
+            owners_by_id: dict[UUID, IdentityProfile] = {}
+            if owner_ids:
+                owner_rows = (
+                    (
+                        await session.execute(
+                            select(IdentityProfile).where(IdentityProfile.id.in_(owner_ids))
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                owners_by_id = {owner.id: owner for owner in owner_rows}
+
+            for veh in vehicles:
+                owner = owners_by_id.get(veh.owner_identity_id)
+                unit_host = (
+                    (owner.unit_or_org or owner.display_pass_code) if owner is not None else None
+                )
+                if unit_filter is not None and unit_filter not in (unit_host or "").lower():
+                    continue
+                entered_at = _ensure_aware_utc(veh.last_accepted_scan_at or veh.created_at)
+                duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
+                is_overstay = (ManualCheckoutSubjectKind.VEHICLE, veh.id) in alert_subjects
+                items.append(
+                    EnteredNotExitedItem(
+                        subject_kind=ManualCheckoutSubjectKind.VEHICLE,
+                        subject_id=veh.id,
+                        identifier_code=veh.plate_number_normalized,
+                        display_name=f"{veh.make_model} ({veh.color})",
+                        category_or_zone=veh.vehicle_category.value,
+                        unit_or_host=unit_host,
+                        residency_type=owner.residency_type if owner is not None else None,
+                        entered_at=entered_at,
+                        gate_id=veh.last_gate_id or "G2_MAIN",
+                        duration_inside_minutes=duration_min,
+                        is_overstay=is_overstay,
+                        approved_by_summary=_format_approver_summary(veh.created_approver_stamp),
+                    )
+                )
+
+        if overstay_only:
+            items = [item for item in items if item.is_overstay]
+
+        items.sort(key=lambda item: (not item.is_overstay, item.entered_at, item.identifier_code))
+        return items
+
+    def _select_applicable_window(
+        self,
+        *,
+        perms: list[IdentityGatePermission],
+        last_gate_id: str | None,
+        windows_by_code: dict[str, GateAccessWindow],
+    ) -> GateAccessWindow | None:
+        if last_gate_id:
+            for perm in perms:
+                if (
+                    perm.gate_id == last_gate_id
+                    and perm.window_code
+                    and perm.window_code in windows_by_code
+                ):
+                    return windows_by_code[perm.window_code]
+        for perm in perms:
+            if perm.window_code and perm.window_code in windows_by_code:
+                return windows_by_code[perm.window_code]
+        return None
+
+    async def run_overstay_watchdog_sweep(
+        self,
+        session: AsyncSession,
+        request: WatchdogSweepRequest,
+        *,
+        actor: OperatorPrincipal | None = None,
+    ) -> list[WatchdogAlertResponse]:
+        """Detect shift/max-hour, visitor, and vehicle overstays idempotently."""
+        as_of_utc = (
+            _input_dt_to_utc(request.as_of_time)
+            if request.as_of_time is not None
+            else datetime.now(UTC)
+        )
+        as_of_ist = as_of_utc.astimezone(_IST_TZ)
+
+        candidates: list[SecurityWatchdogAlert] = []
+
+        # Rules 1 & 2: Exempt INSIDE_QUARTER residents; evaluate outsider shift & max-hours.
+        outsider_identities = (
+            (
+                await session.execute(
+                    select(IdentityProfile).where(
+                        IdentityProfile.presence_state == PresenceState.INSIDE,
+                        IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER,
+                        IdentityProfile.status != IdentityStatus.SOFT_DELETED,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if outsider_identities:
+            outsider_ids = [row.id for row in outsider_identities]
+            perm_rows = (
+                (
+                    await session.execute(
+                        select(IdentityGatePermission).where(
+                            IdentityGatePermission.identity_id.in_(outsider_ids),
+                            IdentityGatePermission.is_allowed.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            perms_by_identity: dict[UUID, list[IdentityGatePermission]] = defaultdict(list)
+            window_codes: set[str] = set()
+            for perm in perm_rows:
+                perms_by_identity[perm.identity_id].append(perm)
+                if perm.window_code:
+                    window_codes.add(perm.window_code)
+
+            windows_by_code: dict[str, GateAccessWindow] = {}
+            if window_codes:
+                win_rows = (
+                    (
+                        await session.execute(
+                            select(GateAccessWindow).where(
+                                GateAccessWindow.window_code.in_(window_codes),
+                                GateAccessWindow.is_active.is_(True),
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                windows_by_code = {win.window_code: win for win in win_rows}
+
+            for person in outsider_identities:
+                entry_utc = _ensure_aware_utc(person.last_accepted_punch_at or person.created_at)
+                entry_ist = entry_utc.astimezone(_IST_TZ)
+                gate_id = person.last_gate_id or "G1_PASS"
+                window = self._select_applicable_window(
+                    perms=perms_by_identity.get(person.id, []),
+                    last_gate_id=person.last_gate_id,
+                    windows_by_code=windows_by_code,
+                )
+                if window is not None:
+                    if window.start_time_ist <= window.end_time_ist:
+                        shift_end_ist = datetime.combine(
+                            entry_ist.date(),
+                            window.end_time_ist,
+                            tzinfo=_IST_TZ,
+                        )
+                    else:
+                        end_day = (
+                            entry_ist.date() + timedelta(days=1)
+                            if entry_ist.time() >= window.start_time_ist
+                            else entry_ist.date()
+                        )
+                        shift_end_ist = datetime.combine(
+                            end_day,
+                            window.end_time_ist,
+                            tzinfo=_IST_TZ,
+                        )
+                    grace_deadline = shift_end_ist + timedelta(minutes=request.shift_grace_minutes)
+                    outside_weekday = as_of_ist.weekday() not in set(window.allowed_weekdays)
+                    if as_of_ist > grace_deadline or (outside_weekday and as_of_ist > entry_ist):
+                        overrun = max(timedelta(0), as_of_ist - shift_end_ist)
+                        severity = (
+                            AlertSeverity.CRITICAL
+                            if overrun > timedelta(hours=2)
+                            else AlertSeverity.WARNING
+                        )
+                        alert_kind = WatchdogAlertKind.PERSONNEL_SHIFT_OVERSTAY
+                        candidates.append(
+                            SecurityWatchdogAlert(
+                                dedup_key=f"{alert_kind.value}:{person.id}:{entry_utc.isoformat()}",
+                                alert_kind=alert_kind,
+                                severity=severity,
+                                status=AlertStatus.OPEN,
+                                subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                                subject_id=person.id,
+                                subject_code=person.display_pass_code,
+                                subject_display_name=person.full_name,
+                                gate_id=gate_id,
+                                triggered_at=as_of_utc,
+                                detail_message=(
+                                    f"{person.display_pass_code} ({person.full_name}) still "
+                                    f"INSIDE past {window.window_code} shift end "
+                                    f"{window.end_time_ist:%H:%M} IST"
+                                )[:320],
+                            )
+                        )
+                elif (as_of_utc - entry_utc) > timedelta(hours=request.max_outsider_hours):
+                    alert_kind = WatchdogAlertKind.PERSONNEL_MAX_HOURS_OVERSTAY
+                    hours_inside = int((as_of_utc - entry_utc).total_seconds() // 3600)
+                    candidates.append(
+                        SecurityWatchdogAlert(
+                            dedup_key=f"{alert_kind.value}:{person.id}:{entry_utc.isoformat()}",
+                            alert_kind=alert_kind,
+                            severity=AlertSeverity.WARNING,
+                            status=AlertStatus.OPEN,
+                            subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                            subject_id=person.id,
+                            subject_code=person.display_pass_code,
+                            subject_display_name=person.full_name,
+                            gate_id=gate_id,
+                            triggered_at=as_of_utc,
+                            detail_message=(
+                                f"{person.display_pass_code} ({person.full_name}) inside for "
+                                f"{hours_inside}h exceeding {request.max_outsider_hours}h limit"
+                            )[:320],
+                        )
+                    )
+
+        # Rule 3: Visitor pass expiration sweep
+        expired_visitors = (
+            (
+                await session.execute(
+                    select(VisitorPass).where(
+                        VisitorPass.status.in_(
+                            [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
+                        ),
+                        VisitorPass.valid_until < as_of_utc,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        for vp in expired_visitors:
+            if vp.status is VisitorPassStatus.CHECKED_IN_ACTIVE:
+                vp.status = VisitorPassStatus.OVERSTAY_ALERT
+                vp.updated_at = as_of_utc
+            vp_entry_utc = _ensure_aware_utc(vp.valid_from)
+            severity = (
+                AlertSeverity.CRITICAL
+                if vp.assigned_zone is SecurityZone.TECHNICAL_RED
+                else AlertSeverity.WARNING
+            )
+            alert_kind = WatchdogAlertKind.VISITOR_PASS_OVERSTAY
+            candidates.append(
+                SecurityWatchdogAlert(
+                    dedup_key=f"{alert_kind.value}:{vp.id}:{vp_entry_utc.isoformat()}",
+                    alert_kind=alert_kind,
+                    severity=severity,
+                    status=AlertStatus.OPEN,
+                    subject_kind=ManualCheckoutSubjectKind.VISITOR_PASS,
+                    subject_id=vp.id,
+                    subject_code=vp.pass_number,
+                    subject_display_name=vp.visitor_full_name,
+                    gate_id=vp.checked_in_gate_id,
+                    triggered_at=as_of_utc,
+                    detail_message=(
+                        f"Visitor pass {vp.pass_number} ({vp.visitor_full_name}, "
+                        f"{vp.assigned_zone.value}) expired at "
+                        f"{_ensure_aware_utc(vp.valid_until).astimezone(_IST_TZ):%H:%M IST}"
+                    )[:320],
+                )
+            )
+
+        # Rule 4: Non-quarter-resident vehicle overstay
+        inside_vehicles = (
+            (
+                await session.execute(
+                    select(VehicleRecord).where(
+                        VehicleRecord.presence_state == PresenceState.INSIDE
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if inside_vehicles:
+            veh_owner_ids = list({veh.owner_identity_id for veh in inside_vehicles})
+            veh_owners = (
+                (
+                    await session.execute(
+                        select(IdentityProfile).where(IdentityProfile.id.in_(veh_owner_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            veh_owners_by_id = {owner.id: owner for owner in veh_owners}
+            for veh in inside_vehicles:
+                owner = veh_owners_by_id.get(veh.owner_identity_id)
+                if owner is not None and owner.residency_type is ResidencyType.INSIDE_QUARTER:
+                    continue
+                veh_entry_utc = _ensure_aware_utc(veh.last_accepted_scan_at or veh.created_at)
+                if (as_of_utc - veh_entry_utc) > timedelta(hours=request.max_vehicle_hours):
+                    alert_kind = WatchdogAlertKind.VEHICLE_OVERSTAY
+                    hours_inside = int((as_of_utc - veh_entry_utc).total_seconds() // 3600)
+                    candidates.append(
+                        SecurityWatchdogAlert(
+                            dedup_key=f"{alert_kind.value}:{veh.id}:{veh_entry_utc.isoformat()}",
+                            alert_kind=alert_kind,
+                            severity=AlertSeverity.WARNING,
+                            status=AlertStatus.OPEN,
+                            subject_kind=ManualCheckoutSubjectKind.VEHICLE,
+                            subject_id=veh.id,
+                            subject_code=veh.plate_number_normalized,
+                            subject_display_name=f"{veh.make_model} ({veh.color})",
+                            gate_id=veh.last_gate_id or "G2_MAIN",
+                            triggered_at=as_of_utc,
+                            detail_message=(
+                                f"Vehicle {veh.plate_number_normalized} inside for {hours_inside}h "
+                                f"exceeding {request.max_vehicle_hours}h limit"
+                            )[:320],
+                        )
+                    )
+
+        created_alerts: list[SecurityWatchdogAlert] = []
+        if candidates:
+            candidate_keys = [item.dedup_key for item in candidates]
+            existing_keys = set(
+                (
+                    await session.execute(
+                        select(SecurityWatchdogAlert.dedup_key).where(
+                            SecurityWatchdogAlert.dedup_key.in_(candidate_keys)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            seen_batch_keys: set[str] = set()
+            for candidate in candidates:
+                if candidate.dedup_key in existing_keys or candidate.dedup_key in seen_batch_keys:
+                    continue
+                seen_batch_keys.add(candidate.dedup_key)
+                session.add(candidate)
+                created_alerts.append(candidate)
+
+        if created_alerts or expired_visitors:
+            await session.flush()
+            await self._audit_service.record_event(
+                session,
+                actor_id=actor.id if actor is not None else None,
+                actor_service_no=actor.service_no if actor is not None else "SYSTEM_WATCHDOG",
+                actor_role=actor.role.value if actor is not None else "SYSTEM",
+                action_type="WATCHDOG_OVERSTAY_SWEEP",
+                target_type="security_watchdog_alerts",
+                target_id=f"SWEEP:{as_of_utc.isoformat()}",
+                after_state={
+                    "as_of_utc": as_of_utc.isoformat(),
+                    "alerts_created_count": len(created_alerts),
+                    "alert_codes": [a.subject_code for a in created_alerts],
+                },
+            )
+
+        await session.commit()
+
+        responses = [self._to_alert_response(alert) for alert in created_alerts]
+        for alert_dto in responses:
+            self._live_event_bus.publish_gate_event(
+                GateWallLiveEvent(
+                    event_id=uuid4(),
+                    event_kind=WallEventKind.WATCHDOG_ALERT,
+                    gate_id=alert_dto.gate_id,
+                    emitted_at=as_of_utc,
+                    watchdog_alert=alert_dto,
+                )
+            )
+        return responses
+
+    async def list_watchdog_alerts(
+        self,
+        session: AsyncSession,
+        *,
+        status: AlertStatus | None = None,
+        severity: AlertSeverity | None = None,
+        alert_kind: WatchdogAlertKind | None = None,
+        gate_id: str | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[WatchdogAlertResponse]:
+        """List security watchdog alerts filtered by status, severity, kind, and gate."""
+        stmt = select(SecurityWatchdogAlert)
+        if status is not None:
+            stmt = stmt.where(SecurityWatchdogAlert.status == status)
+        if severity is not None:
+            stmt = stmt.where(SecurityWatchdogAlert.severity == severity)
+        if alert_kind is not None:
+            stmt = stmt.where(SecurityWatchdogAlert.alert_kind == alert_kind)
+        if gate_id is not None and gate_id.strip():
+            stmt = stmt.where(SecurityWatchdogAlert.gate_id == gate_id.strip().upper())
+
+        stmt = stmt.order_by(SecurityWatchdogAlert.triggered_at.desc()).limit(limit).offset(offset)
+        rows = (await session.execute(stmt)).scalars().all()
+        return [self._to_alert_response(row) for row in rows]
+
+    async def acknowledge_or_resolve_alert(
+        self,
+        session: AsyncSession,
+        *,
+        alert_id: UUID,
+        actor: OperatorPrincipal,
+        resolve: bool = False,
+        note: str | None = None,
+    ) -> WatchdogAlertResponse:
+        """Acknowledge an OPEN alert or resolve an OPEN/ACKNOWLEDGED alert with audit trail."""
+        alert = (
+            await session.execute(
+                select(SecurityWatchdogAlert).where(SecurityWatchdogAlert.id == alert_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if alert is None:
+            raise CommandNotFoundError(f"Watchdog alert {alert_id} not found")
+        if alert.status is AlertStatus.RESOLVED:
+            raise CommandConflictError(f"Watchdog alert {alert_id} is already RESOLVED")
+
+        now_utc = datetime.now(UTC)
+        before_state = {
+            "status": alert.status.value,
+            "acknowledged_by": alert.acknowledged_by_service_no,
+            "resolved_by": alert.resolved_by_service_no,
+        }
+
+        if alert.acknowledged_at is None:
+            alert.acknowledged_by_service_no = actor.service_no
+            alert.acknowledged_at = now_utc
+
+        if resolve:
+            alert.status = AlertStatus.RESOLVED
+            alert.resolved_by_service_no = actor.service_no
+            alert.resolved_at = now_utc
+            alert.resolution_note = note or "MANUALLY_RESOLVED"
+            action_type = "WATCHDOG_ALERT_RESOLVED"
+        else:
+            alert.status = AlertStatus.ACKNOWLEDGED
+            action_type = "WATCHDOG_ALERT_ACKNOWLEDGED"
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type=action_type,
+            target_type="security_watchdog_alerts",
+            target_id=str(alert.id),
+            before_state=before_state,
+            after_state={
+                "status": alert.status.value,
+                "acknowledged_by": alert.acknowledged_by_service_no,
+                "resolved_by": alert.resolved_by_service_no,
+                "resolution_note": alert.resolution_note,
+                "note": note,
+            },
+        )
+        await session.commit()
+        return self._to_alert_response(alert)
+
+    async def _resolve_subject_alerts(
+        self,
+        session: AsyncSession,
+        *,
+        subject_kind: ManualCheckoutSubjectKind,
+        subject_id: UUID,
+        actor_service_no: str,
+        resolved_at: datetime,
+        resolution_note: str,
+    ) -> list[UUID]:
+        open_alerts = (
+            (
+                await session.execute(
+                    select(SecurityWatchdogAlert).where(
+                        SecurityWatchdogAlert.subject_kind == subject_kind,
+                        SecurityWatchdogAlert.subject_id == subject_id,
+                        SecurityWatchdogAlert.status.in_(
+                            [AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        resolved_ids: list[UUID] = []
+        for alert in open_alerts:
+            if alert.acknowledged_at is None:
+                alert.acknowledged_by_service_no = actor_service_no
+                alert.acknowledged_at = resolved_at
+            alert.status = AlertStatus.RESOLVED
+            alert.resolved_by_service_no = actor_service_no
+            alert.resolved_at = resolved_at
+            alert.resolution_note = resolution_note[:240]
+            resolved_ids.append(alert.id)
+        return resolved_ids
+
+    async def manual_workstation_checkout(
+        self,
+        session: AsyncSession,
+        request: ManualCheckoutRequest,
+        *,
+        actor: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord | None = None,
+    ) -> ManualCheckoutResponse:
+        """Manually check out an identity, visitor pass, or vehicle with forensic audit."""
+        now_utc = datetime.now(UTC)
+        gate_id = request.gate_id.strip().upper()
+        resolution_note = f"MANUAL_CHECKOUT: {request.reason_note}"[:240]
+
+        if request.subject_kind is ManualCheckoutSubjectKind.IDENTITY:
+            identity = (
+                await session.execute(
+                    select(IdentityProfile).where(IdentityProfile.id == request.subject_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if identity is None:
+                raise CommandNotFoundError(f"Identity {request.subject_id} not found")
+            if identity.presence_state is not PresenceState.INSIDE:
+                raise CommandConflictError(
+                    f"Identity {identity.display_pass_code} is already "
+                    f"{identity.presence_state.value}"
+                )
+
+            previous_state = identity.presence_state.value
+            device_serial = (
+                approver_stamp.device_serial if approver_stamp is not None else "SENTRY-WORKSTATION"
+            )
+            device_display_name = (
+                approver_stamp.device_display_name
+                if approver_stamp is not None
+                else f"Sentry Workstation ({gate_id})"
+            )
+
+            identity.presence_state = PresenceState.OUTSIDE
+            identity.last_accepted_punch_at = now_utc
+            identity.last_gate_id = gate_id
+            identity.last_device_serial = device_serial
+            identity.updated_at = now_utc
+
+            lineage_payload: ApproverStampRecord | dict[str, Any] = (
+                approver_stamp
+                if approver_stamp is not None
+                else {
+                    "manual_checkout_by": actor.service_no,
+                    "actor_rank": actor.rank,
+                    "actor_full_name": actor.full_name,
+                    "reason_note": request.reason_note,
+                }
+            )
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=now_utc,
+                device_serial=device_serial,
+                device_display_name=device_display_name,
+                gate_id=gate_id,
+                device_pin=identity.device_pin or 0,
+                verify_method=VerificationMethod.SENTRY_OVERRIDE_BIO,
+                decision=PunchDecision.ACCEPTED_OUT,
+                resulting_presence=PresenceState.OUTSIDE,
+                identity_id=identity.id,
+                service_no_snapshot=identity.display_pass_code,
+                full_name_snapshot=identity.full_name,
+                category_snapshot=identity.category.value,
+                approver_lineage=lineage_payload,
+                raw_payload={
+                    "manual_checkout_by": actor.service_no,
+                    "reason_note": request.reason_note,
+                },
+            )
+            resolved_ids = await self._resolve_subject_alerts(
+                session,
+                subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                subject_id=identity.id,
+                actor_service_no=actor.service_no,
+                resolved_at=now_utc,
+                resolution_note=resolution_note,
+            )
+            audit_entry = await self._audit_service.record_event(
+                session,
+                actor_id=actor.id,
+                actor_service_no=actor.service_no,
+                actor_role=actor.role.value,
+                action_type="MANUAL_WORKSTATION_CHECKOUT",
+                target_type="identities",
+                target_id=identity.display_pass_code,
+                before_state={"presence_state": previous_state},
+                after_state={
+                    "presence_state": PresenceState.OUTSIDE.value,
+                    "gate_id": gate_id,
+                    "reason_note": request.reason_note,
+                    "resolved_alert_ids": [str(aid) for aid in resolved_ids],
+                },
+                approver_stamp=approver_stamp,
+            )
+            await session.commit()
+
+            self._live_event_bus.publish_gate_event(
+                GateWallLiveEvent(
+                    event_id=uuid4(),
+                    event_kind=WallEventKind.PERSONNEL_PUNCH,
+                    gate_id=gate_id,
+                    emitted_at=now_utc,
+                    personnel_banner=GateWallPersonnelBanner(
+                        gate_id=gate_id,
+                        device_display_name=device_display_name,
+                        display_pass_code=identity.display_pass_code,
+                        full_name=identity.full_name,
+                        rank_or_title=identity.rank_or_title,
+                        category=identity.category,
+                        unit_or_org=identity.unit_or_org,
+                        decision=PunchDecision.ACCEPTED_OUT,
+                        resulting_presence=PresenceState.OUTSIDE,
+                        alert_tier=ComplianceAlertTier.GREEN,
+                        headline_text=(
+                            f"GREEN MANUAL CHECKOUT — {identity.display_pass_code} "
+                            f"({identity.full_name})"
+                        ),
+                        event_time=now_utc,
+                    ),
+                )
+            )
+            return ManualCheckoutResponse(
+                subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                subject_id=identity.id,
+                identifier_code=identity.display_pass_code,
+                previous_state=previous_state,
+                resulting_state=PresenceState.OUTSIDE.value,
+                gate_id=gate_id,
+                checked_out_at=now_utc,
+                resolved_alert_ids=resolved_ids,
+                rfid_card_released=None,
+                audit_id=audit_entry.audit_id,
+            )
+
+        if request.subject_kind is ManualCheckoutSubjectKind.VISITOR_PASS:
+            existing_vp = (
+                await session.execute(
+                    select(VisitorPass).where(VisitorPass.id == request.subject_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing_vp is None:
+                raise CommandNotFoundError(f"Visitor pass {request.subject_id} not found")
+            previous_state = existing_vp.status.value
+            try:
+                vp_resp = await self._visitor_service.checkout_visitor_pass(
+                    session,
+                    pass_id=request.subject_id,
+                    payload=VisitorPassCheckoutRequest(
+                        checked_out_gate_id=gate_id,
+                        device_serial=(
+                            approver_stamp.device_serial
+                            if approver_stamp is not None
+                            else "SENTRY-WORKSTATION"
+                        ),
+                        notes=request.reason_note,
+                    ),
+                    principal=actor,
+                )
+            except VisitorNotFoundError as exc:  # pragma: no cover - prechecked above
+                raise CommandNotFoundError(str(exc)) from exc
+            except (VisitorConflictError, VisitorValidationError) as exc:
+                raise CommandConflictError(str(exc)) from exc
+
+            resolved_ids = await self._resolve_subject_alerts(
+                session,
+                subject_kind=ManualCheckoutSubjectKind.VISITOR_PASS,
+                subject_id=vp_resp.id,
+                actor_service_no=actor.service_no,
+                resolved_at=now_utc,
+                resolution_note=resolution_note,
+            )
+            audit_entry = await self._audit_service.record_event(
+                session,
+                actor_id=actor.id,
+                actor_service_no=actor.service_no,
+                actor_role=actor.role.value,
+                action_type="MANUAL_WORKSTATION_CHECKOUT",
+                target_type="visitor_passes",
+                target_id=vp_resp.pass_number,
+                before_state={"status": previous_state},
+                after_state={
+                    "status": vp_resp.status.value,
+                    "gate_id": gate_id,
+                    "rfid_card_released": vp_resp.rfid_card_number,
+                    "reason_note": request.reason_note,
+                    "resolved_alert_ids": [str(aid) for aid in resolved_ids],
+                },
+                approver_stamp=approver_stamp,
+            )
+            await session.commit()
+            return ManualCheckoutResponse(
+                subject_kind=ManualCheckoutSubjectKind.VISITOR_PASS,
+                subject_id=vp_resp.id,
+                identifier_code=vp_resp.pass_number,
+                previous_state=previous_state,
+                resulting_state=vp_resp.status.value,
+                gate_id=gate_id,
+                checked_out_at=vp_resp.checked_out_at or now_utc,
+                resolved_alert_ids=resolved_ids,
+                rfid_card_released=vp_resp.rfid_card_number,
+                audit_id=audit_entry.audit_id,
+            )
+
+        # ManualCheckoutSubjectKind.VEHICLE
+        vehicle = (
+            await session.execute(
+                select(VehicleRecord).where(VehicleRecord.id == request.subject_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if vehicle is None:
+            raise CommandNotFoundError(f"Vehicle {request.subject_id} not found")
+        if vehicle.presence_state is not PresenceState.INSIDE:
+            raise CommandConflictError(
+                f"Vehicle {vehicle.plate_number_normalized} is already "
+                f"{vehicle.presence_state.value}"
+            )
+
+        owner = (
+            await session.execute(
+                select(IdentityProfile)
+                .where(IdentityProfile.id == vehicle.owner_identity_id)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        previous_state = vehicle.presence_state.value
+        vehicle.presence_state = PresenceState.OUTSIDE
+        vehicle.last_accepted_scan_at = now_utc
+        vehicle.last_gate_id = gate_id
+        vehicle.updated_at = now_utc
+
+        as_of_date = now_utc.astimezone(_IST_TZ).date()
+        report = evaluate_vehicle_compliance(vehicle, owner, as_of_date)
+        owner_summary = (
+            f"{owner.rank_or_title + ' ' if owner.rank_or_title else ''}"
+            f"{owner.full_name} ({owner.display_pass_code})"
+            if owner is not None
+            else None
+        )
+        led_banner = GateLedVehicleBannerPayload(
+            gate_id=gate_id,
+            scanned_at=now_utc,
+            plate_display=vehicle.plate_number_normalized,
+            plate_format=vehicle.plate_format,
+            alert_tier=report.alert_tier,
+            primary_reason=report.primary_reason,
+            headline_banner=(f"MANUAL CHECKOUT — {vehicle.plate_number_normalized} (ACCEPTED_OUT)"),
+            owner_summary=owner_summary,
+            vehicle_pass_code=vehicle.vehicle_pass_code,
+            certificate_badges=list(report.certificate_statuses),
+            movement_decision=PunchDecision.ACCEPTED_OUT,
+            resulting_presence=PresenceState.OUTSIDE,
+            sentry_halt_required=False,
+        )
+        session.add(
+            VehicleGateLog(
+                scanned_at=now_utc,
+                gate_id=gate_id,
+                lane_type=_lane_for_vehicle_category(vehicle.vehicle_category),
+                camera_id="SENTRY-WORKSTATION",
+                source_mode="SENTRY_MANUAL",
+                plate_number_normalized=vehicle.plate_number_normalized,
+                raw_ocr_text=vehicle.plate_number_normalized,
+                ocr_confidence=1.0,
+                vehicle_id=vehicle.id,
+                owner_identity_id=vehicle.owner_identity_id,
+                alert_tier=report.alert_tier,
+                primary_reason=report.primary_reason,
+                movement_decision=PunchDecision.ACCEPTED_OUT,
+                resulting_presence=PresenceState.OUTSIDE,
+                led_banner_snapshot=scrub_value(led_banner.model_dump(mode="json")),
+            )
+        )
+        resolved_ids = await self._resolve_subject_alerts(
+            session,
+            subject_kind=ManualCheckoutSubjectKind.VEHICLE,
+            subject_id=vehicle.id,
+            actor_service_no=actor.service_no,
+            resolved_at=now_utc,
+            resolution_note=resolution_note,
+        )
+        audit_entry = await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="MANUAL_WORKSTATION_CHECKOUT",
+            target_type="vehicles",
+            target_id=vehicle.vehicle_pass_code,
+            before_state={"presence_state": previous_state},
+            after_state={
+                "presence_state": PresenceState.OUTSIDE.value,
+                "gate_id": gate_id,
+                "plate_number_normalized": vehicle.plate_number_normalized,
+                "reason_note": request.reason_note,
+                "resolved_alert_ids": [str(aid) for aid in resolved_ids],
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.commit()
+
+        self._live_event_bus.publish_gate_event(
+            GateWallLiveEvent(
+                event_id=uuid4(),
+                event_kind=WallEventKind.VEHICLE_ANPR_DECISION,
+                gate_id=gate_id,
+                emitted_at=now_utc,
+                vehicle_banner=led_banner,
+            )
+        )
+        return ManualCheckoutResponse(
+            subject_kind=ManualCheckoutSubjectKind.VEHICLE,
+            subject_id=vehicle.id,
+            identifier_code=vehicle.plate_number_normalized,
+            previous_state=previous_state,
+            resulting_state=PresenceState.OUTSIDE.value,
+            gate_id=gate_id,
+            checked_out_at=now_utc,
+            resolved_alert_ids=resolved_ids,
+            rfid_card_released=None,
+            audit_id=audit_entry.audit_id,
+        )
+
+    async def generate_daily_in_out_report(
+        self,
+        session: AsyncSession,
+        *,
+        report_date: date | None = None,
+    ) -> DailyInOutReportResponse:
+        """Compute daily IST IN/OUT/denied totals and unit-wise breakdown."""
+        target_date = report_date or datetime.now(_IST_TZ).date()
+        ist_start = datetime(
+            target_date.year,
+            target_date.month,
+            target_date.day,
+            0,
+            0,
+            0,
+            tzinfo=_IST_TZ,
+        )
+        utc_start = ist_start.astimezone(UTC)
+        utc_end = (ist_start + timedelta(days=1)).astimezone(UTC)
+
+        tx_rows = (
+            (
+                await session.execute(
+                    select(GateTransaction).where(
+                        GateTransaction.event_time >= utc_start,
+                        GateTransaction.event_time < utc_end,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        tx_identity_ids = {tx.identity_id for tx in tx_rows if tx.identity_id is not None}
+        inside_rows = (
+            (
+                await session.execute(
+                    select(IdentityProfile).where(
+                        IdentityProfile.status == IdentityStatus.ACTIVE,
+                        IdentityProfile.presence_state == PresenceState.INSIDE,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        missing_ids = [uid for uid in tx_identity_ids if uid not in {r.id for r in inside_rows}]
+        extra_identities: list[IdentityProfile] = []
+        if missing_ids:
+            extra_identities = list(
+                (
+                    await session.execute(
+                        select(IdentityProfile).where(IdentityProfile.id.in_(missing_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        identities_by_id = {row.id: row for row in [*inside_rows, *extra_identities]}
+
+        unit_buckets: dict[str, dict[str, int]] = {}
+
+        def _ensure_bucket(unit_name: str) -> dict[str, int]:
+            return unit_buckets.setdefault(
+                unit_name,
+                {
+                    "accepted_in": 0,
+                    "accepted_out": 0,
+                    "denied": 0,
+                    "currently_inside": 0,
+                },
+            )
+
+        for inside_person in inside_rows:
+            unit_label = inside_person.unit_or_org or "UNASSIGNED"
+            _ensure_bucket(unit_label)["currently_inside"] += 1
+
+        total_in = 0
+        total_out = 0
+        total_dup = 0
+        total_denied = 0
+
+        for tx in tx_rows:
+            person = identities_by_id.get(tx.identity_id) if tx.identity_id is not None else None
+            unit_label = (
+                (person.unit_or_org or "UNASSIGNED")
+                if person is not None
+                else (tx.category_snapshot or "UNASSIGNED")
+            )
+            bucket = _ensure_bucket(unit_label)
+
+            if tx.decision is PunchDecision.ACCEPTED_IN:
+                total_in += 1
+                bucket["accepted_in"] += 1
+            elif tx.decision is PunchDecision.ACCEPTED_OUT:
+                total_out += 1
+                bucket["accepted_out"] += 1
+            elif tx.decision is PunchDecision.DUPLICATE_IGNORED:
+                total_dup += 1
+            elif tx.decision in _DENIED_DECISIONS:
+                total_denied += 1
+                bucket["denied"] += 1
+
+        breakdown = [
+            UnitAttendanceBucket(
+                unit_or_org=unit_name,
+                accepted_in_count=counts["accepted_in"],
+                accepted_out_count=counts["accepted_out"],
+                denied_count=counts["denied"],
+                currently_inside_count=counts["currently_inside"],
+            )
+            for unit_name, counts in sorted(unit_buckets.items(), key=lambda item: item[0])
+        ]
+
+        return DailyInOutReportResponse(
+            report_date_ist=target_date,
+            total_accepted_in=total_in,
+            total_accepted_out=total_out,
+            total_duplicate_ignored=total_dup,
+            total_denied=total_denied,
+            unique_personnel_seen=len(tx_identity_ids),
+            unit_breakdown=breakdown,
+        )
+
+    async def search_gate_logs(
+        self,
+        session: AsyncSession,
+        *,
+        name: str | None = None,
+        gate_id: str | None = None,
+        unit_or_org: str | None = None,
+        decision: PunchDecision | None = None,
+        from_time: datetime | None = None,
+        to_time: datetime | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> list[CommandLogSearchItem]:
+        """Search gate transactions by name, gate, unit, decision, and time window."""
+        stmt = select(GateTransaction, IdentityProfile.unit_or_org).outerjoin(
+            IdentityProfile,
+            IdentityProfile.id == GateTransaction.identity_id,
+        )
+
+        if name is not None and name.strip():
+            stmt = stmt.where(
+                GateTransaction.full_name_snapshot.is_not(None),
+                func.lower(GateTransaction.full_name_snapshot).contains(name.strip().lower()),
+            )
+        if gate_id is not None and gate_id.strip():
+            stmt = stmt.where(GateTransaction.gate_id == gate_id.strip().upper())
+        if unit_or_org is not None and unit_or_org.strip():
+            stmt = stmt.where(
+                IdentityProfile.unit_or_org.is_not(None),
+                func.lower(IdentityProfile.unit_or_org).contains(unit_or_org.strip().lower()),
+            )
+        if decision is not None:
+            stmt = stmt.where(GateTransaction.decision == decision)
+        if from_time is not None:
+            stmt = stmt.where(GateTransaction.event_time >= _input_dt_to_utc(from_time))
+        if to_time is not None:
+            stmt = stmt.where(GateTransaction.event_time <= _input_dt_to_utc(to_time))
+
+        stmt = stmt.order_by(GateTransaction.event_time.desc()).limit(limit).offset(offset)
+        rows = (await session.execute(stmt)).all()
+        return [
+            CommandLogSearchItem(
+                id=tx.id,
+                event_time=_ensure_aware_utc(tx.event_time),
+                event_uid=tx.event_uid,
+                device_serial=tx.device_serial,
+                device_display_name=tx.device_display_name,
+                gate_id=tx.gate_id,
+                device_pin=tx.device_pin,
+                identity_id=tx.identity_id,
+                service_no_snapshot=tx.service_no_snapshot,
+                full_name_snapshot=tx.full_name_snapshot,
+                category_snapshot=tx.category_snapshot,
+                unit_or_org=unit_val,
+                verify_method=tx.verify_method,
+                decision=tx.decision,
+                resulting_presence=tx.resulting_presence,
+                approver_lineage_snapshot=tx.approver_lineage_snapshot,
+            )
+            for tx, unit_val in rows
+        ]
+
+    async def export_evacuation_roll_csv(
+        self,
+        session: AsyncSession,
+        *,
+        exclude_quarter_residents: bool = False,
+    ) -> str:
+        """Generate RFC-4180 emergency evacuation muster CSV for everyone currently on base."""
+        items = await self.list_entered_not_exited(
+            session,
+            exclude_quarter_residents=exclude_quarter_residents,
+        )
+        buffer = io.StringIO(newline="")
+        writer = csv.writer(buffer, lineterminator="\r\n")
+        writer.writerow(
+            [
+                "subject_kind",
+                "subject_id",
+                "identifier_code",
+                "display_name",
+                "category_or_zone",
+                "unit_or_host",
+                "residency_type",
+                "gate_id",
+                "entered_at_ist",
+                "duration_inside_minutes",
+                "is_overstay",
+                "approved_by_summary",
+            ]
+        )
+        for item in items:
+            entered_ist = item.entered_at.astimezone(_IST_TZ).isoformat()
+            writer.writerow(
+                [
+                    item.subject_kind.value,
+                    str(item.subject_id),
+                    item.identifier_code,
+                    item.display_name,
+                    item.category_or_zone,
+                    item.unit_or_host or "",
+                    item.residency_type.value if item.residency_type is not None else "",
+                    item.gate_id,
+                    entered_ist,
+                    str(item.duration_inside_minutes),
+                    "YES" if item.is_overstay else "NO",
+                    item.approved_by_summary,
+                ]
+            )
+        return buffer.getvalue()

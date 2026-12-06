@@ -288,6 +288,49 @@ class AdmsCommandVerb(StrEnum):
     RAW_ADMIN = "RAW_ADMIN"
 
 
+class WatchdogAlertKind(StrEnum):
+    """Automated overstay and late-exit security watchdog alert classifications."""
+
+    PERSONNEL_SHIFT_OVERSTAY = "PERSONNEL_SHIFT_OVERSTAY"
+    PERSONNEL_MAX_HOURS_OVERSTAY = "PERSONNEL_MAX_HOURS_OVERSTAY"
+    VISITOR_PASS_OVERSTAY = "VISITOR_PASS_OVERSTAY"  # noqa: S105
+    VEHICLE_OVERSTAY = "VEHICLE_OVERSTAY"
+    LATE_EXIT_ATTEMPT = "LATE_EXIT_ATTEMPT"
+
+
+class AlertSeverity(StrEnum):
+    """Operational severity tier for security watchdog alerts."""
+
+    INFO = "INFO"
+    WARNING = "WARNING"
+    CRITICAL = "CRITICAL"
+
+
+class AlertStatus(StrEnum):
+    """Lifecycle status of a security watchdog alert."""
+
+    OPEN = "OPEN"
+    ACKNOWLEDGED = "ACKNOWLEDGED"
+    RESOLVED = "RESOLVED"
+
+
+class WallEventKind(StrEnum):
+    """Event types streamed over the sub-30ms 55-inch gate TV and command WebSocket bus."""
+
+    PERSONNEL_PUNCH = "PERSONNEL_PUNCH"
+    VEHICLE_ANPR_DECISION = "VEHICLE_ANPR_DECISION"
+    WATCHDOG_ALERT = "WATCHDOG_ALERT"
+    HEARTBEAT_STATE = "HEARTBEAT_STATE"
+
+
+class ManualCheckoutSubjectKind(StrEnum):
+    """Subject kinds eligible for audited manual workstation checkout and watchdog tracking."""
+
+    IDENTITY = "IDENTITY"
+    VISITOR_PASS = "VISITOR_PASS"  # noqa: S105
+    VEHICLE = "VEHICLE"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

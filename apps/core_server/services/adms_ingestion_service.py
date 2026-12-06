@@ -8,11 +8,11 @@ import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import structlog
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
@@ -20,6 +20,7 @@ from core_server.models.device import DeviceRecord, GateAccessWindow, HardwareSp
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
 from core_server.models.operator import SystemOperator
 from core_server.models.transaction import GateTransaction
+from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
@@ -30,17 +31,26 @@ from core_server.services.adms_sync_orchestrator import (
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
 from core_server.services.identity_service import IdentityConflictError, IdentityValidationError
+from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.transaction_logger import TransactionLogger
 from shared_contracts.enums import (
     AdmsCommandVerb,
+    AlertSeverity,
+    AlertStatus,
     BiometricCredentialKind,
+    ComplianceAlertTier,
     DeviceDockState,
     DeviceOperationalMode,
     IdentityStatus,
+    ManualCheckoutSubjectKind,
     PresenceState,
     PunchDecision,
+    ResidencyType,
+    StationCategory,
     SystemRole,
     VerificationMethod,
+    WallEventKind,
+    WatchdogAlertKind,
     parse_adms_verify_mode,
 )
 from shared_contracts.schemas import (
@@ -49,6 +59,9 @@ from shared_contracts.schemas import (
     ApproverStampRecord,
     BiometricCredentialUpsertRequest,
     DeskLatestApproverTicketResponse,
+    GateWallLiveEvent,
+    GateWallPersonnelBanner,
+    WatchdogAlertResponse,
     evaluate_bidirectional_direction,
 )
 
@@ -216,6 +229,62 @@ def _window_permits_punch(window: GateAccessWindow | None, punch_ist: datetime) 
     return punch_tod >= start_t or punch_tod <= end_t
 
 
+def _alert_tier_for_punch_decision(decision: PunchDecision) -> ComplianceAlertTier:
+    if decision in {
+        PunchDecision.ACCEPTED_IN,
+        PunchDecision.ACCEPTED_OUT,
+        PunchDecision.APPROVER_BIOMETRIC_STAMP,
+    }:
+        return ComplianceAlertTier.GREEN
+    if decision is PunchDecision.DUPLICATE_IGNORED:
+        return ComplianceAlertTier.YELLOW
+    return ComplianceAlertTier.RED
+
+
+def _build_personnel_wall_event(
+    *,
+    device: DeviceRecord,
+    display_pass_code: str,
+    full_name: str,
+    rank_or_title: str | None,
+    category: StationCategory | str,
+    unit_or_org: str | None,
+    decision: PunchDecision,
+    resulting_presence: PresenceState | None,
+    event_time: datetime,
+    emitted_at: datetime,
+) -> GateWallLiveEvent:
+    alert_tier = _alert_tier_for_punch_decision(decision)
+    if alert_tier is ComplianceAlertTier.GREEN:
+        headline = f"GREEN {decision.value} — {display_pass_code} ({full_name})"
+    elif alert_tier is ComplianceAlertTier.YELLOW:
+        headline = f"YELLOW DUPLICATE COOLDOWN — {display_pass_code} ({full_name})"
+    else:
+        headline = f"RED {decision.value} — {display_pass_code} ({full_name})"
+
+    banner = GateWallPersonnelBanner(
+        gate_id=device.gate_id,
+        device_display_name=device.display_name,
+        display_pass_code=display_pass_code,
+        full_name=full_name,
+        rank_or_title=rank_or_title,
+        category=category,
+        unit_or_org=unit_or_org,
+        decision=decision,
+        resulting_presence=resulting_presence,
+        alert_tier=alert_tier,
+        headline_text=headline,
+        event_time=event_time,
+    )
+    return GateWallLiveEvent(
+        event_id=uuid4(),
+        event_kind=WallEventKind.PERSONNEL_PUNCH,
+        gate_id=device.gate_id,
+        emitted_at=emitted_at,
+        personnel_banner=banner,
+    )
+
+
 class AdmsIngestionService:
     """Processes ADMS wire handshakes, ATTLOG punches, BIODATA/OPERLOG, and ACKs."""
 
@@ -228,6 +297,7 @@ class AdmsIngestionService:
         approver_manager: ApproverTicketManager,
         biometric_vault_service: BiometricVaultService,
         sync_orchestrator: AdmsSyncOrchestrator,
+        live_event_bus: LiveEventBus | None = None,
     ) -> None:
         self._vault = vault
         self._audit_service = audit_service
@@ -235,6 +305,7 @@ class AdmsIngestionService:
         self._approver_manager = approver_manager
         self._biometric_vault_service = biometric_vault_service
         self._sync_orchestrator = sync_orchestrator
+        self._live_event_bus = live_event_bus
         self._desk_tickets: dict[str, _CachedDeskTicket] = {}
         self._desk_lock = asyncio.Lock()
 
@@ -550,6 +621,91 @@ class AdmsIngestionService:
             last_renewal_approval=renewal_stamp,
         )
 
+    async def _resolve_identity_alerts_on_exit(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+        now_utc: datetime,
+    ) -> None:
+        await session.execute(
+            update(SecurityWatchdogAlert)
+            .where(
+                SecurityWatchdogAlert.subject_kind == ManualCheckoutSubjectKind.IDENTITY,
+                SecurityWatchdogAlert.subject_id == identity_id,
+                SecurityWatchdogAlert.status.in_([AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]),
+            )
+            .values(
+                status=AlertStatus.RESOLVED,
+                resolved_by_service_no="SYSTEM_GATE_EXIT",
+                resolved_at=now_utc,
+                resolution_note="AUTO_RESOLVED_ON_EXIT_PUNCH",
+            )
+        )
+
+    async def _record_late_exit_attempt_alert(
+        self,
+        session: AsyncSession,
+        *,
+        identity: IdentityProfile,
+        device: DeviceRecord,
+        punch_time_utc: datetime,
+    ) -> GateWallLiveEvent | None:
+        dedup_key = (
+            f"{WatchdogAlertKind.LATE_EXIT_ATTEMPT.value}:"
+            f"{identity.id}:{punch_time_utc.isoformat()}"
+        )
+        existing = (
+            await session.execute(
+                select(SecurityWatchdogAlert.id)
+                .where(SecurityWatchdogAlert.dedup_key == dedup_key)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            return None
+
+        alert = SecurityWatchdogAlert(
+            dedup_key=dedup_key,
+            alert_kind=WatchdogAlertKind.LATE_EXIT_ATTEMPT,
+            severity=AlertSeverity.WARNING,
+            status=AlertStatus.OPEN,
+            subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+            subject_id=identity.id,
+            subject_code=identity.display_pass_code,
+            subject_display_name=identity.full_name,
+            gate_id=device.gate_id,
+            triggered_at=punch_time_utc,
+            detail_message=(
+                f"Late exit attempt outside permitted window at {device.display_name} "
+                f"({device.gate_id})"
+            )[:320],
+        )
+        session.add(alert)
+        await session.flush()
+        alert_dto = WatchdogAlertResponse(
+            id=alert.id,
+            alert_kind=alert.alert_kind,
+            severity=alert.severity,
+            status=alert.status,
+            subject_kind=alert.subject_kind,
+            subject_id=alert.subject_id,
+            subject_code=alert.subject_code,
+            subject_display_name=alert.subject_display_name,
+            gate_id=alert.gate_id,
+            triggered_at=alert.triggered_at,
+            detail_message=alert.detail_message,
+            acknowledged_by=alert.acknowledged_by_service_no,
+            resolved_at=alert.resolved_at,
+        )
+        return GateWallLiveEvent(
+            event_id=uuid4(),
+            event_kind=WallEventKind.WATCHDOG_ALERT,
+            gate_id=device.gate_id,
+            emitted_at=punch_time_utc,
+            watchdog_alert=alert_dto,
+        )
+
     async def _handle_operator_desk_scan(
         self,
         session: AsyncSession,
@@ -559,7 +715,9 @@ class AdmsIngestionService:
         pin: int,
         verify_method: VerificationMethod,
         punch_time_utc: datetime,
+        now_utc: datetime,
         raw_line: str,
+        pending_events: list[GateWallLiveEvent],
     ) -> None:
         if verify_method not in {VerificationMethod.FACE, VerificationMethod.FINGERPRINT}:
             await self._tx_logger.record_gate_transaction(
@@ -577,6 +735,20 @@ class AdmsIngestionService:
                 full_name_snapshot=operator.full_name,
                 category_snapshot=operator.role.value,
                 raw_payload=raw_line,
+            )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=operator.service_no,
+                    full_name=operator.full_name,
+                    rank_or_title=operator.rank,
+                    category=operator.role.value,
+                    unit_or_org=None,
+                    decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                    resulting_presence=None,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
             )
             return
 
@@ -631,6 +803,20 @@ class AdmsIngestionService:
                 "device_pin": pin,
             },
             approver_stamp=stamp,
+        )
+        pending_events.append(
+            _build_personnel_wall_event(
+                device=device,
+                display_pass_code=operator.service_no,
+                full_name=operator.full_name,
+                rank_or_title=operator.rank,
+                category=operator.role.value,
+                unit_or_org=None,
+                decision=PunchDecision.APPROVER_BIOMETRIC_STAMP,
+                resulting_presence=None,
+                event_time=punch_time_utc,
+                emitted_at=now_utc,
+            )
         )
 
     async def _evaluate_out_of_order_historical_punch(
@@ -750,6 +936,7 @@ class AdmsIngestionService:
         device: DeviceRecord,
         raw_line: str,
         now_utc: datetime,
+        pending_events: list[GateWallLiveEvent],
     ) -> bool:
         parts = raw_line.split("\t")
         if len(parts) < 4:
@@ -791,7 +978,9 @@ class AdmsIngestionService:
                     pin=pin,
                     verify_method=verify_method,
                     punch_time_utc=punch_time_utc,
+                    now_utc=now_utc,
                     raw_line=raw_line,
+                    pending_events=pending_events,
                 )
                 return True
 
@@ -829,6 +1018,22 @@ class AdmsIngestionService:
                 approver_lineage=lineage,
                 raw_payload=raw_line,
             )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=(
+                        identity.display_pass_code if identity is not None else f"PIN-{pin}"
+                    ),
+                    full_name=identity.full_name if identity is not None else "UNREGISTERED PIN",
+                    rank_or_title=identity.rank_or_title if identity is not None else None,
+                    category=identity.category if identity is not None else "UNREGISTERED",
+                    unit_or_org=identity.unit_or_org if identity is not None else None,
+                    decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                    resulting_presence=identity.presence_state if identity is not None else None,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
+            )
             return True
 
         # Rule D — Live Gate & Roaming Handheld Validation
@@ -851,6 +1056,20 @@ class AdmsIngestionService:
                 resulting_presence=None,
                 identity_id=None,
                 raw_payload=raw_line,
+            )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=f"PIN-{pin}",
+                    full_name="UNREGISTERED PIN",
+                    rank_or_title=None,
+                    category="UNREGISTERED",
+                    unit_or_org=None,
+                    decision=PunchDecision.DENIED_GATE_UNAUTHORIZED,
+                    resulting_presence=None,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
             )
             return True
 
@@ -903,6 +1122,33 @@ class AdmsIngestionService:
                 approver_lineage=lineage,
                 raw_payload=raw_line,
             )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=identity.display_pass_code,
+                    full_name=identity.full_name,
+                    rank_or_title=identity.rank_or_title,
+                    category=identity.category,
+                    unit_or_org=identity.unit_or_org,
+                    decision=denied_decision,
+                    resulting_presence=identity.presence_state,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
+            )
+            if (
+                denied_decision is PunchDecision.DENIED_TIME_WINDOW
+                and identity.presence_state is PresenceState.INSIDE
+                and identity.residency_type is not ResidencyType.INSIDE_QUARTER
+            ):
+                late_alert_event = await self._record_late_exit_attempt_alert(
+                    session,
+                    identity=identity,
+                    device=device,
+                    punch_time_utc=punch_time_utc,
+                )
+                if late_alert_event is not None:
+                    pending_events.append(late_alert_event)
             return True
 
         last_punch_utc = _ensure_aware_utc_opt(identity.last_accepted_punch_at)
@@ -931,6 +1177,20 @@ class AdmsIngestionService:
                 approver_lineage=lineage,
                 raw_payload=raw_line,
             )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=identity.display_pass_code,
+                    full_name=identity.full_name,
+                    rank_or_title=identity.rank_or_title,
+                    category=identity.category,
+                    unit_or_org=identity.unit_or_org,
+                    decision=hist_decision,
+                    resulting_presence=hist_presence,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
+            )
             return True
 
         decision, next_presence = evaluate_bidirectional_direction(
@@ -945,6 +1205,12 @@ class AdmsIngestionService:
             identity.last_gate_id = device.gate_id
             identity.last_device_serial = device.serial_number
             identity.updated_at = now_utc
+            if decision is PunchDecision.ACCEPTED_OUT:
+                await self._resolve_identity_alerts_on_exit(
+                    session,
+                    identity_id=identity.id,
+                    now_utc=now_utc,
+                )
             await session.flush()
 
         await self._tx_logger.record_gate_transaction(
@@ -963,6 +1229,20 @@ class AdmsIngestionService:
             category_snapshot=identity.category.value,
             approver_lineage=lineage,
             raw_payload=raw_line,
+        )
+        pending_events.append(
+            _build_personnel_wall_event(
+                device=device,
+                display_pass_code=identity.display_pass_code,
+                full_name=identity.full_name,
+                rank_or_title=identity.rank_or_title,
+                category=identity.category,
+                unit_or_org=identity.unit_or_org,
+                decision=decision,
+                resulting_presence=next_presence,
+                event_time=punch_time_utc,
+                emitted_at=now_utc,
+            )
         )
         return True
 
@@ -1204,15 +1484,20 @@ class AdmsIngestionService:
             if stamp and stamp.strip():
                 device.attlog_stamp = stamp.strip()[:64]
             processed = 0
+            pending_events: list[GateWallLiveEvent] = []
             for line in lines:
                 if await self._process_attlog_line(
                     session,
                     device=device,
                     raw_line=line,
                     now_utc=now_utc,
+                    pending_events=pending_events,
                 ):
                     processed += 1
             await session.commit()
+            if self._live_event_bus is not None:
+                for event in pending_events:
+                    self._live_event_bus.publish_gate_event(event)
             return f"OK: {processed}"
 
         captured_ids: list[UUID] = []

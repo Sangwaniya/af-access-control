@@ -24,6 +24,7 @@ from core_server.models.visitor_rfid import (
     RfidCardInventory,
     VisitorPass,
 )
+from core_server.models.watchdog_alert import SecurityWatchdogAlert
 
 __all__ = [
     "GENESIS_PREV_HASH",
@@ -43,6 +44,7 @@ __all__ = [
     "PortableJSON",
     "RfidCardInventory",
     "SchoolStudentGuardianLink",
+    "SecurityWatchdogAlert",
     "SystemOperator",
     "VehicleGateLog",
     "VehicleRecord",

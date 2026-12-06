@@ -7,27 +7,32 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
 from typing import Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, or_, select
+from sqlalchemy import func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
 from core_server.models.identity import IdentityProfile
 from core_server.models.vehicle import VehicleGateLog, VehicleRecord
+from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.live_event_bus import LiveEventBus
 from shared_contracts.enums import (
+    AlertStatus,
     ComplianceAlertTier,
     IdentityStatus,
+    ManualCheckoutSubjectKind,
     PlateFormat,
     PresenceState,
     PunchDecision,
     VehicleCategory,
     VehicleDocKind,
     VehicleStatus,
+    WallEventKind,
 )
 from shared_contracts.schemas import (
     AnprGateDecisionResponse,
@@ -36,6 +41,7 @@ from shared_contracts.schemas import (
     ApproverStampRecord,
     CertificateComplianceItem,
     GateLedVehicleBannerPayload,
+    GateWallLiveEvent,
     VehicleBlacklistRequest,
     VehicleComplianceReport,
     VehicleDetailResponse,
@@ -430,9 +436,11 @@ class VehicleService:
         *,
         allocator: DualIdAllocator,
         audit_service: AuditService,
+        live_event_bus: LiveEventBus | None = None,
     ) -> None:
         self._allocator = allocator
         self._audit_service = audit_service
+        self._live_event_bus = live_event_bus
 
     async def _get_owner_or_404(
         self,
@@ -1027,7 +1035,37 @@ class VehicleService:
             led_banner_snapshot=scrub_value(led_banner.model_dump(mode="json")),
         )
         session.add(gate_log)
+        if (
+            vehicle is not None
+            and movement_decision is PunchDecision.ACCEPTED_OUT
+            and resulting_presence is PresenceState.OUTSIDE
+        ):
+            await session.execute(
+                update(SecurityWatchdogAlert)
+                .where(
+                    SecurityWatchdogAlert.subject_kind == ManualCheckoutSubjectKind.VEHICLE,
+                    SecurityWatchdogAlert.subject_id == vehicle.id,
+                    SecurityWatchdogAlert.status.in_([AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]),
+                )
+                .values(
+                    status=AlertStatus.RESOLVED,
+                    resolved_by_service_no="SYSTEM_ANPR_EXIT",
+                    resolved_at=scanned_utc,
+                    resolution_note="AUTO_RESOLVED_ON_EXIT_SCAN",
+                )
+            )
         await session.commit()
+
+        if self._live_event_bus is not None:
+            self._live_event_bus.publish_gate_event(
+                GateWallLiveEvent(
+                    event_id=uuid4(),
+                    event_kind=WallEventKind.VEHICLE_ANPR_DECISION,
+                    gate_id=payload.gate_id,
+                    emitted_at=scanned_utc,
+                    vehicle_banner=led_banner,
+                )
+            )
 
         return AnprGateDecisionResponse(
             log_id=gate_log.id,
