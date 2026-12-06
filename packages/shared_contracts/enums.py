@@ -141,6 +141,29 @@ class PoliceVerificationStatus(StrEnum):
     EXPIRED = "EXPIRED"
 
 
+class StatusTransitionReason(StrEnum):
+    """Auditable reason codes explaining identity lifecycle state transitions."""
+
+    INITIAL_ENROLLMENT = "INITIAL_ENROLLMENT"
+    SPONSOR_POSTED_OUT = "SPONSOR_POSTED_OUT"
+    SPONSOR_SUSPENDED = "SPONSOR_SUSPENDED"
+    SPONSOR_UNLINKED_LAST = "SPONSOR_UNLINKED_LAST"
+    MANUAL_SUSPENSION = "MANUAL_SUSPENSION"
+    MANUAL_REVOCATION = "MANUAL_REVOCATION"
+    VALIDITY_EXPIRED_SOFT_DELETE = "VALIDITY_EXPIRED_SOFT_DELETE"
+    PV_GRACE_EXPIRED = "PV_GRACE_EXPIRED"
+    PASS_RENEWED = "PASS_RENEWED"  # noqa: S105
+    SPONSOR_REINSTATED = "SPONSOR_REINSTATED"
+    MANUAL_REINSTATEMENT = "MANUAL_REINSTATEMENT"
+
+
+class EdgeSyncAction(StrEnum):
+    """Edge terminal ADMS USERINFO synchronization directive action."""
+
+    UPSERT_USERINFO = "UPSERT_USERINFO"
+    DELETE_USERINFO = "DELETE_USERINFO"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

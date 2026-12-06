@@ -8,6 +8,7 @@ from core_server.services.identity_service import (
     IdentityService,
     IdentityValidationError,
 )
+from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.transaction_logger import TransactionLogger
 
 __all__ = [
@@ -18,5 +19,6 @@ __all__ = [
     "IdentityNotFoundError",
     "IdentityService",
     "IdentityValidationError",
+    "LifecycleService",
     "TransactionLogger",
 ]

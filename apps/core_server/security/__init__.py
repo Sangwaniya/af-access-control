@@ -20,13 +20,21 @@ from core_server.security.crypto_vault import (
     VaultConfigurationError,
     VaultIntegrityError,
 )
+from core_server.security.qr_slip_signer import (
+    InvalidQrSlipError,
+    QrSlipClaims,
+    QrSlipSigner,
+)
 
 __all__ = [
     "ApproverBiometricError",
     "ApproverTicketManager",
     "AuthenticationError",
     "CryptoVault",
+    "InvalidQrSlipError",
     "OperatorPrincipal",
+    "QrSlipClaims",
+    "QrSlipSigner",
     "TicketReplayError",
     "TicketValidationError",
     "TokenService",

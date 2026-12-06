@@ -82,6 +82,17 @@ class IdentityProfile(Base):
         index=True,
         nullable=False,
     )
+    status_reason: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    status_changed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    qr_slip_version: Mapped[int] = mapped_column(
+        Integer,
+        default=1,
+        server_default="1",
+        nullable=False,
+    )
     service_or_emp_no: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     rank_or_title: Mapped[str | None] = mapped_column(String(64), nullable=True)
     full_name: Mapped[str] = mapped_column(String(160), index=True, nullable=False)

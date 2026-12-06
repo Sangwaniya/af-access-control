@@ -12,6 +12,7 @@ from shared_contracts.enums import (
     MODULE_ALLOWED_CATEGORIES,
     DeviceDockState,
     DeviceOperationalMode,
+    EdgeSyncAction,
     EnrollmentModule,
     IdentityStatus,
     LaneType,
@@ -1080,6 +1081,140 @@ class SchoolEnrollResponse(_ImmutableContract):
 
     student: IdentityDetailResponse
     guardians: list[IdentityDetailResponse]
+
+
+class EdgeDeviceSyncDirective(_ImmutableContract):
+    """Edge FRT ADMS USERINFO upsert or delete directive emitted by lifecycle events."""
+
+    identity_id: UUID
+    display_pass_code: str
+    device_pin: int
+    gate_id: str
+    action: EdgeSyncAction
+    adms_command_preview: str
+
+
+class IdentityStatusChangeRequest(_ImmutableContract):
+    """Privileged lifecycle status transition request with mandatory DPDP-safe reason."""
+
+    new_status: Literal[
+        IdentityStatus.SUSPENDED,
+        IdentityStatus.POSTED_OUT,
+        IdentityStatus.SOFT_DELETED,
+        IdentityStatus.ACTIVE,
+    ]
+    reason_note: str = Field(min_length=3, max_length=240)
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_reason_note(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason_note")
+        if len(normalized) < 3:
+            raise ValueError("reason_note must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason_note")
+
+
+class CascadedChildSummary(_ImmutableContract):
+    """Child identity state change triggered by sponsor revocation or reinstatement."""
+
+    identity_id: UUID
+    display_pass_code: str
+    category: StationCategory
+    previous_status: IdentityStatus
+    new_status: IdentityStatus
+    status_reason: str
+
+
+class CascadingStatusChangeResponse(_ImmutableContract):
+    """Result of cascading status transition or sponsor unlink with edge sync directives."""
+
+    target_identity_id: UUID
+    display_pass_code: str
+    previous_status: IdentityStatus
+    new_status: IdentityStatus
+    cascaded_children: list[CascadedChildSummary]
+    spared_multi_sponsor_servants: list[str]
+    edge_directives: list[EdgeDeviceSyncDirective]
+
+
+class ExpirySweepRequest(_ImmutableContract):
+    """Optional effective date override (defaults to current IST date) for watchdog sweep."""
+
+    as_of_date: date | None = None
+
+
+class ExpirySweepResponse(_ImmutableContract):
+    """Summary of passes soft-deleted on expiry or suspended for provisional PV grace expiry."""
+
+    as_of_date: date
+    soft_deleted_pass_codes: list[str]
+    pv_expired_pass_codes: list[str]
+    edge_directives: list[EdgeDeviceSyncDirective]
+
+
+class QrStickySlipResponse(_ImmutableContract):
+    """Signed offline QR sticky-slip token and metadata for card-back printing."""
+
+    identity_id: UUID
+    display_pass_code: str
+    device_pin: int
+    qr_slip_version: int
+    valid_until: date
+    qr_token: str
+
+
+class QrStickySlipResolveRequest(_ImmutableContract):
+    """Payload submitted by Pass Section 2D scanner to resolve a QR sticky-slip."""
+
+    qr_token: str = Field(min_length=16, max_length=1024)
+
+    @field_validator("qr_token")
+    @classmethod
+    def _validate_qr_token(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "qr_token")
+        if len(normalized) < 16:
+            raise ValueError("qr_token must be at least 16 characters")
+        return normalized
+
+
+class BatchQrRenewRequest(_ImmutableContract):
+    """Renew 1..100 passes atomically under a single live biometric Approver Ticket."""
+
+    qr_tokens: list[str] = Field(default_factory=list)
+    identity_ids: list[UUID] = Field(default_factory=list)
+    new_valid_until: date
+    pv_status: PoliceVerificationStatus | None = None
+    pv_reference_no: str | None = None
+    pv_valid_until: date | None = None
+
+    @field_validator("qr_tokens")
+    @classmethod
+    def _validate_qr_tokens(cls, value: list[str]) -> list[str]:
+        return [_normalize_required_text(token, "qr_tokens") for token in value]
+
+    @field_validator("pv_reference_no")
+    @classmethod
+    def _validate_pv_ref(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "pv_reference_no")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "pv_reference_no")
+
+    @model_validator(mode="after")
+    def _validate_batch_bounds(self) -> "BatchQrRenewRequest":
+        total = len(self.qr_tokens) + len(self.identity_ids)
+        if total < 1 or total > 100:
+            raise ValueError("Batch renewal requires between 1 and 100 total targets")
+        return self
+
+
+class BatchQrRenewResponse(_ImmutableContract):
+    """Result of atomic batch renewal with approver lineage stamp and edge upsert directives."""
+
+    renewed_count: int
+    renewed_pass_codes: list[str]
+    approver_stamp: ApproverStampRecord
+    edge_directives: list[EdgeDeviceSyncDirective]
 
 
 def evaluate_bidirectional_direction(
