@@ -1,0 +1,123 @@
+"""Collision-free sequential 32-bit device_pin and hierarchical display_pass_code allocator."""
+
+from __future__ import annotations
+
+import asyncio
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core_server.models.identity import MAX_ADMS_PIN, DevicePinAllocator, IdentityProfile
+
+_INITIAL_PIN_BASE = 100000
+_VALID_SUFFIX_LETTERS = frozenset({"F", "S", "G", "W", "P"})
+
+
+def _normalize_token(raw: str) -> str:
+    cleaned = " ".join(raw.strip().upper().split())
+    if not cleaned:
+        raise ValueError("Pass code component must not be blank")
+    return cleaned
+
+
+def _escape_like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+class DualIdAllocator:
+    """Allocates monotonic 32-bit device_pin values and unique display_pass_code strings."""
+
+    def __init__(self) -> None:
+        self._pin_lock = asyncio.Lock()
+
+    async def allocate_next_device_pin(self, session: AsyncSession) -> int:
+        """Atomically allocate the next unique positive 32-bit hardware device_pin (>= 100001)."""
+        async with self._pin_lock:
+            stmt = (
+                update(DevicePinAllocator)
+                .where(DevicePinAllocator.singleton_id == 1)
+                .values(last_allocated_pin=DevicePinAllocator.last_allocated_pin + 1)
+                .returning(DevicePinAllocator.last_allocated_pin)
+            )
+            allocated = (await session.execute(stmt)).scalar_one_or_none()
+            if allocated is None:
+                try:
+                    async with session.begin_nested():
+                        session.add(
+                            DevicePinAllocator(
+                                singleton_id=1,
+                                last_allocated_pin=_INITIAL_PIN_BASE + 1,
+                            )
+                        )
+                        await session.flush()
+                    allocated = _INITIAL_PIN_BASE + 1
+                except IntegrityError:
+                    allocated = (await session.execute(stmt)).scalar_one()
+
+            if allocated < _INITIAL_PIN_BASE + 1 or allocated > MAX_ADMS_PIN:
+                raise ValueError(f"Allocated device_pin {allocated} out of 32-bit ADMS range")
+            return allocated
+
+    def build_master_pass_code(self, service_or_org_id: str) -> str:
+        """Normalize authentic service or organizational ID for MASTER_PERSONNEL."""
+        return _normalize_token(service_or_org_id)
+
+    def build_contractor_top_pass_code(
+        self,
+        *,
+        org_prefix: str | None,
+        code: str,
+    ) -> str:
+        """Build top-level institutional or contractor display_pass_code."""
+        norm_code = _normalize_token(code)
+        if org_prefix is None:
+            return norm_code
+        norm_prefix = _normalize_token(org_prefix).rstrip("-")
+        if norm_code.startswith(f"{norm_prefix}-"):
+            return norm_code
+        return f"{norm_prefix}-{norm_code}"
+
+    def build_esm_pass_code(self, echs_or_ppo_no: str) -> str:
+        """Build Ex-Serviceman display_pass_code prefixed with ESM-."""
+        norm = _normalize_token(echs_or_ppo_no)
+        return norm if norm.startswith("ESM-") else f"ESM-{norm}"
+
+    def build_school_student_pass_code(self, school_code: str, student_roll: str) -> str:
+        """Build dormant school student display_pass_code SCH-{school_code}-{student_roll}."""
+        return f"SCH-{_normalize_token(school_code)}-{_normalize_token(student_roll)}"
+
+    async def allocate_child_pass_code(
+        self,
+        session: AsyncSession,
+        *,
+        parent_code: str,
+        suffix_letter: str,
+    ) -> str:
+        """Atomically allocate next monotonic .{suffix_letter}{index} code without reuse."""
+        letter = suffix_letter.strip().upper()
+        if letter not in _VALID_SUFFIX_LETTERS:
+            raise ValueError(f"Unsupported child suffix letter: {suffix_letter!r}")
+
+        norm_parent = _normalize_token(parent_code)
+        prefix = f"{norm_parent}.{letter}"
+        escaped = _escape_like(prefix)
+
+        stmt = select(IdentityProfile.display_pass_code).where(
+            IdentityProfile.display_pass_code.like(f"{escaped}%", escape="\\")
+        )
+        existing_codes = (await session.execute(stmt)).scalars().all()
+
+        max_index = 0
+        prefix_len = len(prefix)
+        for existing in existing_codes:
+            if not existing.startswith(prefix):
+                continue
+            tail = existing[prefix_len:]
+            if tail.isdigit():
+                max_index = max(max_index, int(tail))
+
+        candidate = f"{prefix}{max_index + 1}"
+        if len(candidate) > 96:
+            raise ValueError("Generated display_pass_code exceeds 96-character limit")
+        return candidate

@@ -67,3 +67,27 @@
   - Encrypt biometric templates, photos, and sensitive payloads at rest with `AES-256-GCM`.
 - **Expand-and-Contract Migrations:**
   - Alembic migrations MUST NEVER drop or rename live columns destructively in the same release version, ensuring Ed25519-signed `.afspkg` pen-drive updates can roll back cleanly with zero downtime.
+
+---
+
+## 5. Verified Physical Hardware Profile (`ZAM70-NF70VA-3.4.13`)
+
+Captured live on the physical eSSL Earth Face Pro bench unit (`SN=HHB5262900024`, `MAC=74:a2:35:b0:01:ac`, `~Platform=ZAM70_TFT`, `~DeviceName=x 2008`, `User-Agent: iClock Proxy/1.09`):
+
+- **Firmware & Push Dialect:**
+  - Firmware: `ZAM70-NF70VA-3.4.13-eSSL-OCM-4256-Ver1.0.1`
+  - Push Version: `PushVersion=Ver 3.1.0S-20241113`
+  - Handshake query parameters: `pushver=2.4.1&DeviceType=att&language=69&options=all`
+- **Supported HTTP ADMS Routes:**
+  - Core server and probe MUST serve both `/iclock/{cdata,getrequest,devicecmd,ping,fdata}` and `.aspx` suffixed variants (`/iclock/{cdata,getrequest,devicecmd,ping,fdata}.aspx`).
+- **Verified `VerifyMode` Integer Codes (`ATTLOG` field 4):**
+  - `1 -> FINGERPRINT`
+  - `4 -> RFID_CARD`
+  - `15 -> FACE`
+- **Verified `DeviceType=att` User Sync Syntax & Per-Gate Enforcement:**
+  - Upsert: `DATA UPDATE USERINFO PIN={pin}\tName={name}\tPri=0\tPasswd=\tCard={card}\tGrp={grp}\tTZ=0000000100000000\tStartDatetime={YYYYMMDD}\tEndDatetime={YYYYMMDD}` (returns `Return=0&CMD=DATA`)
+  - Delete: `DATA DELETE USERINFO PIN={pin}`
+  - Firmware constraint: `DATA UPDATE timezone` returns `Return=-1004` on `DeviceType=att` firmware. Therefore, per-gate access control is enforced by `USERINFO` presence only on allowed gate terminals + `StartDatetime`/`EndDatetime` validity bounds + server-side `GateAccessWindow` enforcement, while Hardware Anti-Passback remains `OFF` (server computes universal 60s bidirectional `IN`/`OUT` state).
+- **Template & Profile Uploads:**
+  - `table=BIODATA`: `Type=9, MajorVer=37, MinorVer=1` (`FaceVersion=37`, `MaxFaceCount=50000`)
+  - `table=OPERLOG`: `BIOPHOTO Type=9`, `USERPIC`, `FP` (`FPVersion=10`), `USER`, `OPLOG`

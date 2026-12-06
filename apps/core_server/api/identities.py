@@ -1,0 +1,330 @@
+"""360-degree identity enrollment, Pass Gate auto-IN, lineage, and gate-access endpoints."""
+
+from typing import Annotated, cast
+from uuid import UUID
+
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core_server.db import get_db_session
+from core_server.security.approver_stamp import (
+    ApproverBiometricError,
+    ApproverTicketManager,
+    TicketReplayError,
+    TicketValidationError,
+)
+from core_server.security.auth_rbac import (
+    OperatorPrincipal,
+    get_current_principal,
+    require_roles,
+)
+from core_server.services.identity_service import (
+    IdentityConflictError,
+    IdentityNotFoundError,
+    IdentityService,
+    IdentityValidationError,
+)
+from shared_contracts.enums import (
+    EnrollmentModule,
+    IdentityStatus,
+    PresenceState,
+    StationCategory,
+    SystemRole,
+)
+from shared_contracts.schemas import (
+    APPROVER_ACTION_PASS,
+    ActivateStudentBiometricsRequest,
+    AddSponsorRequest,
+    ApproverStampRecord,
+    GatePermissionsSyncPlanResponse,
+    GatePermissionsUpdateRequest,
+    IdentityDetailResponse,
+    IdentityEnrollRequest,
+    IdentityRenewRequest,
+    SchoolEnrollRequest,
+    SchoolEnrollResponse,
+)
+
+router = APIRouter(prefix="/api/v1/identities", tags=["identities"])
+
+
+def _get_approver_manager(request: Request) -> ApproverTicketManager:
+    return cast(ApproverTicketManager, request.app.state.approver_manager)
+
+
+def _get_identity_service(request: Request) -> IdentityService:
+    return cast(IdentityService, request.app.state.identity_service)
+
+
+async def _consume_pass_approver_ticket(
+    approver_manager: ApproverTicketManager,
+    ticket_header: str | None,
+) -> ApproverStampRecord:
+    if not ticket_header:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Missing X-Approver-Biometric-Ticket header for privileged pass operation",
+        )
+    try:
+        return await approver_manager.consume_ticket(
+            ticket_header,
+            expected_action=APPROVER_ACTION_PASS,
+        )
+    except TicketReplayError as exc:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+    except (TicketValidationError, ApproverBiometricError) as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
+def _translate_identity_error(exc: Exception) -> HTTPException:
+    if isinstance(exc, IdentityNotFoundError):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, IdentityConflictError):
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    if isinstance(exc, IdentityValidationError):
+        return HTTPException(status_code=422, detail=str(exc))
+    raise exc
+
+
+@router.post("", response_model=IdentityDetailResponse, status_code=status.HTTP_201_CREATED)
+async def enroll_identity(
+    payload: IdentityEnrollRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Enroll an identity across any of the 5 consolidated modules under biometric approval."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.enroll_identity(
+            session,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.post(
+    "/school-enroll",
+    response_model=SchoolEnrollResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def enroll_school_batch(
+    payload: SchoolEnrollRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> SchoolEnrollResponse:
+    """Enroll a dormant school student together with 1+ biometric guardian passes."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.enroll_school_batch(
+            session,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.post(
+    "/students/{student_id}/activate-biometrics",
+    response_model=IdentityDetailResponse,
+)
+async def activate_student_biometrics(
+    student_id: UUID,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    payload: ActivateStudentBiometricsRequest | None = None,
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Allocate a hardware device_pin to a previously dormant school student."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    resolved_payload = payload or ActivateStudentBiometricsRequest()
+    try:
+        return await identity_service.activate_student_biometrics(
+            session,
+            student_id=student_id,
+            payload=resolved_payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.get("", response_model=list[IdentityDetailResponse])
+async def search_identities(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    display_pass_code: str | None = None,
+    service_or_emp_no: str | None = None,
+    full_name: str | None = None,
+    unit_or_org: str | None = None,
+    category: StationCategory | None = None,
+    status_filter: Annotated[IdentityStatus | None, Query(alias="status")] = None,
+    presence_state: PresenceState | None = None,
+    enrollment_module: EnrollmentModule | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> list[IdentityDetailResponse]:
+    """Search enrolled identities with full ApprovalLineage and gate permissions."""
+    del principal
+    return await identity_service.search_identities(
+        session,
+        display_pass_code=display_pass_code,
+        service_or_emp_no=service_or_emp_no,
+        full_name=full_name,
+        unit_or_org=unit_or_org,
+        category=category,
+        status=status_filter,
+        presence_state=presence_state,
+        enrollment_module=enrollment_module,
+        limit=limit,
+        offset=offset,
+    )
+
+
+@router.get("/{identity_id}", response_model=IdentityDetailResponse)
+async def get_identity(
+    identity_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+) -> IdentityDetailResponse:
+    """Retrieve a single identity profile with permanent ApprovalLineage and gate permissions."""
+    del principal
+    try:
+        return await identity_service.get_identity(session, identity_id)
+    except IdentityNotFoundError as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.post("/{identity_id}/renew", response_model=IdentityDetailResponse)
+async def renew_identity(
+    identity_id: UUID,
+    payload: IdentityRenewRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Extend pass validity under fresh biometric approval while keeping created lineage."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.renew_identity(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.put("/{identity_id}/gate-permissions", response_model=GatePermissionsSyncPlanResponse)
+async def update_gate_permissions(
+    identity_id: UUID,
+    payload: GatePermissionsUpdateRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(require_roles(SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> GatePermissionsSyncPlanResponse:
+    """Update per-identity Gate x Time-Window rules and return ADMS USERINFO sync plan."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.update_gate_permissions(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.post("/{servant_id}/sponsors", response_model=IdentityDetailResponse)
+async def add_servant_sponsor(
+    servant_id: UUID,
+    payload: AddSponsorRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Attach an additional active quarter sponsor to an existing domestic servant."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.add_servant_sponsor(
+            session,
+            servant_id=servant_id,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (IdentityNotFoundError, IdentityConflictError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc

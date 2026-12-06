@@ -2,18 +2,25 @@
 
 import ipaddress
 import re
-from datetime import datetime, time
-from typing import Any, ClassVar
+from datetime import date, datetime, time
+from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shared_contracts.enums import (
+    MODULE_ALLOWED_CATEGORIES,
     DeviceDockState,
     DeviceOperationalMode,
+    EnrollmentModule,
+    IdentityStatus,
     LaneType,
+    PoliceVerificationStatus,
     PresenceState,
     PunchDecision,
+    ResidencyType,
+    SponsorType,
+    StationCategory,
     SystemRole,
     VerificationMethod,
 )
@@ -24,10 +31,67 @@ _MAC_RE = re.compile(
     r"([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$"
 )
 _ALLOWED_APPROVER_BIOMETRICS = frozenset({VerificationMethod.FACE, VerificationMethod.FINGERPRINT})
+_MAX_VALIDITY_SPAN_DAYS = 1827
+_SENSITIVE_KEY_TOKENS = frozenset({"aadhaar", "aadhar", "uidai", "rrn", "mynumber"})
+_SENSITIVE_KEY_SUBSTRINGS = ("aadhaar", "aadhar", "uidai", "mynumber")
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_KEY_SPLIT_RE = re.compile(r"[^a-z0-9]+")
+_AADHAAR_DIGITS_RE = re.compile(
+    r"(?<![A-Za-z0-9+\-])(?:\d{4}(?:[ -]\d{4}){2}|\d{12})(?![A-Za-z0-9-])"
+)
+_TAGGED_FORBIDDEN_ID_RE = re.compile(
+    r"(?:aadhaar|aadhar|uidai|rrn|my[-_ ]?number)\s*[:=\-]?\s*\d{4,}",
+    re.IGNORECASE,
+)
 
 APPROVER_ACTION_PASS = "PASS_APPROVAL"  # noqa: S105
 APPROVER_ACTION_DEVICE_MODE = "DEVICE_MODE_CHANGE"
 APPROVER_ACTION_ACCESS_WINDOW = "ACCESS_WINDOW_MUTATION"
+
+
+def _is_forbidden_dpdp_key(key: str) -> bool:
+    snake = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", key).lower()
+    if any(sub in snake for sub in _SENSITIVE_KEY_SUBSTRINGS):
+        return True
+    tokens = [tok for tok in _KEY_SPLIT_RE.split(snake) if tok]
+    if any(tok in _SENSITIVE_KEY_TOKENS for tok in tokens):
+        return True
+    return any(
+        tokens[idx] == "my" and tokens[idx + 1] == "number" for idx in range(len(tokens) - 1)
+    )
+
+
+def _assert_dpdp_safe_str(value: str, field_label: str) -> str:
+    if _AADHAAR_DIGITS_RE.search(value) or _TAGGED_FORBIDDEN_ID_RE.search(value):
+        raise ValueError(f"{field_label} violates DPDP-23: national ID digits are forbidden")
+    return value
+
+
+def _assert_dpdp_safe_value(value: Any, field_label: str) -> Any:
+    if isinstance(value, str):
+        return _assert_dpdp_safe_str(value, field_label)
+    if isinstance(value, dict):
+        sanitized: dict[str, Any] = {}
+        for k, v in value.items():
+            key_str = str(k)
+            if _is_forbidden_dpdp_key(key_str):
+                raise ValueError(
+                    f"{field_label}.{key_str} violates DPDP-23: forbidden national ID key"
+                )
+            sanitized[key_str] = _assert_dpdp_safe_value(v, f"{field_label}.{key_str}")
+        return sanitized
+    if isinstance(value, list):
+        return [
+            _assert_dpdp_safe_value(item, f"{field_label}[{idx}]") for idx, item in enumerate(value)
+        ]
+    return value
+
+
+def _validate_validity_dates(valid_from: date, valid_until: date, *, max_span_days: int) -> None:
+    if valid_until < valid_from:
+        raise ValueError("valid_until must be on or after valid_from")
+    if (valid_until - valid_from).days > max_span_days:
+        raise ValueError(f"Pass validity span cannot exceed {max_span_days} days (5 years)")
 
 
 def _normalize_serial(value: str) -> str:
@@ -188,6 +252,23 @@ class ApproverStampRecord(_ImmutableContract):
         return _normalize_required_text(value, "device_display_name")
 
 
+class SponsorSummaryView(_ImmutableContract):
+    """Active or historical sponsor link view surfaced in identity detail responses."""
+
+    link_id: UUID
+    sponsor_identity_id: UUID
+    sponsor_display_pass_code: str
+    sponsor_service_or_emp_no: str | None = None
+    sponsor_full_name: str
+    sponsor_rank_or_title: str | None = None
+    sponsor_type: SponsorType
+    relationship_label: str
+    quarter_no: str | None = None
+    is_primary_sponsor: bool
+    is_active: bool
+    linked_at: datetime
+
+
 class ApprovalLineageSummary(_ImmutableContract):
     """Complete approval and renewal provenance displayed on user detail views."""
 
@@ -195,6 +276,7 @@ class ApprovalLineageSummary(_ImmutableContract):
     last_renewal_approval: ApproverStampRecord | None = None
     sponsor_service_no: str | None = None
     sponsor_full_name: str | None = None
+    active_sponsors: list[SponsorSummaryView] = Field(default_factory=list)
 
     @field_validator("sponsor_service_no")
     @classmethod
@@ -453,6 +535,551 @@ class GateTransactionResponse(_ResponseContract):
     decision: PunchDecision
     resulting_presence: PresenceState | None
     approver_lineage_snapshot: dict[str, Any] | None
+
+
+class SponsorAssignmentInput(_ImmutableContract):
+    """Sponsor linkage descriptor used for dependents, servants, and guests."""
+
+    sponsor_identity_id: UUID
+    sponsor_type: SponsorType
+    relationship_label: str
+    quarter_no: str | None = None
+    is_primary_sponsor: bool = False
+
+    @field_validator("relationship_label")
+    @classmethod
+    def _validate_relationship_label(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "relationship_label"),
+            "relationship_label",
+        )
+
+    @field_validator("quarter_no")
+    @classmethod
+    def _validate_quarter_no(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "quarter_no")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "quarter_no")
+
+
+class GatePermissionInput(_ImmutableContract):
+    """Per-gate and optional time-window access grant for an identity."""
+
+    gate_id: str
+    window_code: str | None = None
+    is_allowed: bool = True
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("window_code")
+    @classmethod
+    def _validate_window_code(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value, "window_code")
+
+
+class GatePermissionsUpdateRequest(_ImmutableContract):
+    """Replace-semantics Gate x Time-Window permission matrix update."""
+
+    permissions: list[GatePermissionInput]
+
+    @model_validator(mode="after")
+    def _validate_unique_gates(self) -> "GatePermissionsUpdateRequest":
+        seen: set[str] = set()
+        for item in self.permissions:
+            if item.gate_id in seen:
+                raise ValueError(f"Duplicate gate_id in gate permissions: {item.gate_id}")
+            seen.add(item.gate_id)
+        return self
+
+
+class _BaseIdentityEnrollRequest(_ImmutableContract):
+    """Shared enrollment attributes, DPDP-23 guardrails, and validity bounds."""
+
+    full_name: str
+    rank_or_title: str | None = None
+    unit_or_org: str | None = None
+    trade_or_branch: str | None = None
+    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    quarter_or_address: str | None = None
+    phone: str | None = None
+    rfid_card_no: str | None = None
+    gov_id_verified_offline: bool = False
+    gov_id_type: str | None = None
+    valid_from: date
+    valid_until: date
+    gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "full_name"), "full_name")
+
+    @field_validator("rank_or_title", "unit_or_org", "trade_or_branch", "quarter_or_address")
+    @classmethod
+    def _validate_optional_safe_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("phone", "rfid_card_no", "gov_id_type")
+    @classmethod
+    def _validate_optional_cred_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_custom_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover - guarded by field annotation
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
+
+    @model_validator(mode="after")
+    def _validate_common_invariants(self) -> "_BaseIdentityEnrollRequest":
+        _validate_validity_dates(
+            self.valid_from,
+            self.valid_until,
+            max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+        )
+        seen_gates: set[str] = set()
+        for perm in self.gate_permissions:
+            if perm.gate_id in seen_gates:
+                raise ValueError(f"Duplicate gate_id in gate_permissions: {perm.gate_id}")
+            seen_gates.add(perm.gate_id)
+        return self
+
+
+def _check_module_category(module: EnrollmentModule, category: StationCategory) -> None:
+    allowed = MODULE_ALLOWED_CATEGORIES[module]
+    if category not in allowed:
+        allowed_labels = ", ".join(sorted(item.value for item in allowed))
+        raise ValueError(
+            f"category {category.value} is invalid for module {module.value}; "
+            f"expected one of: {allowed_labels}"
+        )
+
+
+class MasterPersonnelEnrollRequest(_BaseIdentityEnrollRequest):
+    """Module 1: IAF Serving, Defence Civilian, Allied/DRDO, and DSC personnel."""
+
+    enrollment_module: Literal[EnrollmentModule.MASTER_PERSONNEL] = (
+        EnrollmentModule.MASTER_PERSONNEL
+    )
+    category: StationCategory
+    service_or_emp_no: str
+    residency_type: ResidencyType = ResidencyType.INSIDE_QUARTER
+
+    @field_validator("service_or_emp_no")
+    @classmethod
+    def _validate_service_no(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "service_or_emp_no").upper()
+        return _assert_dpdp_safe_str(normalized, "service_or_emp_no")
+
+    @model_validator(mode="after")
+    def _validate_module_category(self) -> "MasterPersonnelEnrollRequest":
+        _check_module_category(self.enrollment_module, self.category)
+        return self
+
+
+class DependentFamilyEnrollRequest(_BaseIdentityEnrollRequest):
+    """Module 2: Sponsored family dependents (.F1, .F2) including govt-employed spouses."""
+
+    enrollment_module: Literal[EnrollmentModule.DEPENDENT_FAMILY] = (
+        EnrollmentModule.DEPENDENT_FAMILY
+    )
+    category: StationCategory = StationCategory.FAMILY_DEPENDENT
+    sponsor_identity_id: UUID
+    sponsor_type: SponsorType = SponsorType.AF_PERSONNEL
+    relationship_label: str
+    quarter_no: str | None = None
+    service_or_emp_no: str | None = None
+    is_govt_employee: bool = False
+    residency_type: ResidencyType = ResidencyType.INSIDE_QUARTER
+
+    @field_validator("relationship_label")
+    @classmethod
+    def _validate_rel(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "relationship_label"),
+            "relationship_label",
+        )
+
+    @field_validator("quarter_no", "service_or_emp_no")
+    @classmethod
+    def _validate_opt(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_module_category(self) -> "DependentFamilyEnrollRequest":
+        _check_module_category(self.enrollment_module, self.category)
+        return self
+
+
+class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
+    """Module 3: Multi-employer domestic servants (.S1) and quarter guests (.G1)."""
+
+    enrollment_module: Literal[EnrollmentModule.DOMESTIC_AND_GUEST] = (
+        EnrollmentModule.DOMESTIC_AND_GUEST
+    )
+    category: StationCategory
+    sponsors: list[SponsorAssignmentInput] = Field(min_length=1)
+    service_or_emp_no: str | None = None
+    pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
+    pv_reference_no: str | None = None
+    pv_valid_until: date | None = None
+
+    @field_validator("service_or_emp_no", "pv_reference_no")
+    @classmethod
+    def _validate_opt(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_domestic_guest(self) -> "DomesticGuestEnrollRequest":
+        _check_module_category(self.enrollment_module, self.category)
+        sponsor_ids = [item.sponsor_identity_id for item in self.sponsors]
+        if len(set(sponsor_ids)) != len(sponsor_ids):
+            raise ValueError("Duplicate sponsor_identity_id entries are forbidden")
+        primary_count = sum(1 for item in self.sponsors if item.is_primary_sponsor)
+        if primary_count > 1:
+            raise ValueError("At most one sponsor may be marked is_primary_sponsor=True")
+        if self.category is StationCategory.QUARTER_GUEST and len(self.sponsors) != 1:
+            raise ValueError("QUARTER_GUEST requires exactly one sponsoring identity")
+        return self
+
+
+class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
+    """Module 4: 2-tier contractors, MES, partner agencies, shops, dhabas, and mess staff."""
+
+    enrollment_module: Literal[EnrollmentModule.CONTRACTOR_INSTITUTIONAL] = (
+        EnrollmentModule.CONTRACTOR_INSTITUTIONAL
+    )
+    category: StationCategory
+    org_prefix: str | None = None
+    service_or_emp_no: str | None = None
+    parent_contractor_id: UUID | None = None
+    sponsor_type: SponsorType = SponsorType.LABOUR_SUPERVISOR
+    relationship_label: str = "CONTRACT_WORKER"
+    pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
+    pv_reference_no: str | None = None
+    pv_valid_until: date | None = None
+
+    @field_validator("org_prefix", "service_or_emp_no", "pv_reference_no")
+    @classmethod
+    def _validate_opt_upper(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("relationship_label")
+    @classmethod
+    def _validate_rel(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "relationship_label"),
+            "relationship_label",
+        )
+
+    @model_validator(mode="after")
+    def _validate_contractor_tree(self) -> "ContractorInstitutionalEnrollRequest":
+        _check_module_category(self.enrollment_module, self.category)
+        if self.parent_contractor_id is None and self.service_or_emp_no is None:
+            raise ValueError(
+                "Top-level contractor requires service_or_emp_no (or parent_contractor_id "
+                "for tier-2 workers)"
+            )
+        return self
+
+
+class SchoolVeteranEnrollRequest(_BaseIdentityEnrollRequest):
+    """Module 5: Ex-Servicemen (ESM) and school students/guardians."""
+
+    enrollment_module: Literal[EnrollmentModule.SCHOOL_AND_VETERAN] = (
+        EnrollmentModule.SCHOOL_AND_VETERAN
+    )
+    category: StationCategory
+    echs_or_ppo_no: str | None = None
+    service_or_emp_no: str | None = None
+    school_code: str | None = None
+    student_roll: str | None = None
+    dormant_student: bool = False
+    student_identity_id: UUID | None = None
+    relation_to_student: str | None = None
+    student_class_section: str | None = None
+
+    @field_validator(
+        "echs_or_ppo_no",
+        "service_or_emp_no",
+        "school_code",
+        "student_roll",
+        "relation_to_student",
+        "student_class_section",
+    )
+    @classmethod
+    def _validate_opt_fields(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_school_or_esm(self) -> "SchoolVeteranEnrollRequest":
+        _check_module_category(self.enrollment_module, self.category)
+        if self.category is StationCategory.EX_SERVICEMAN:
+            if not (self.echs_or_ppo_no or self.service_or_emp_no):
+                raise ValueError("EX_SERVICEMAN requires echs_or_ppo_no or service_or_emp_no")
+            if self.dormant_student:
+                raise ValueError("dormant_student is only valid for SCHOOL_GUARDIAN_STUDENT")
+            return self
+        if self.dormant_student:
+            if not (self.school_code and self.student_roll):
+                raise ValueError("Dormant student enrollment requires school_code and student_roll")
+        elif self.student_identity_id is None and not (self.school_code and self.student_roll):
+            raise ValueError(
+                "SCHOOL_GUARDIAN_STUDENT guardian requires student_identity_id or "
+                "(school_code and student_roll)"
+            )
+        return self
+
+
+IdentityEnrollRequest = Annotated[
+    MasterPersonnelEnrollRequest
+    | DependentFamilyEnrollRequest
+    | DomesticGuestEnrollRequest
+    | ContractorInstitutionalEnrollRequest
+    | SchoolVeteranEnrollRequest,
+    Field(discriminator="enrollment_module"),
+]
+
+
+class IdentityRenewRequest(_ImmutableContract):
+    """Extend pass validity and optional police verification under fresh biometric approval."""
+
+    valid_until: date
+    pv_status: PoliceVerificationStatus | None = None
+    pv_reference_no: str | None = None
+    pv_valid_until: date | None = None
+
+    @field_validator("pv_reference_no")
+    @classmethod
+    def _validate_pv_ref(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "pv_reference_no")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "pv_reference_no")
+
+
+class AddSponsorRequest(_ImmutableContract):
+    """Attach an additional active quarter sponsor to an existing domestic servant."""
+
+    sponsor_identity_id: UUID
+    sponsor_type: SponsorType
+    relationship_label: str = "DOMESTIC_HELPER"
+    quarter_no: str | None = None
+    is_primary_sponsor: bool = False
+
+    @field_validator("relationship_label")
+    @classmethod
+    def _validate_rel(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "relationship_label"),
+            "relationship_label",
+        )
+
+    @field_validator("quarter_no")
+    @classmethod
+    def _validate_quarter(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "quarter_no")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "quarter_no")
+
+
+class SchoolGuardianInput(_ImmutableContract):
+    """Active school parent/guardian enrolled concurrently with a dormant student."""
+
+    full_name: str
+    relation_to_student: Literal["FATHER", "MOTHER", "GRANDFATHER", "GRANDMOTHER", "GUARDIAN"]
+    phone: str | None = None
+    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    quarter_or_address: str | None = None
+    rfid_card_no: str | None = None
+    gov_id_verified_offline: bool = False
+    gov_id_type: str | None = None
+    valid_from: date | None = None
+    valid_until: date | None = None
+    gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "full_name"), "full_name")
+
+    @field_validator("phone", "quarter_or_address", "rfid_card_no", "gov_id_type")
+    @classmethod
+    def _validate_opt(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class SchoolEnrollRequest(_ImmutableContract):
+    """Enroll a dormant school student plus one or more active biometric guardians."""
+
+    school_name: Literal["AF_SCHOOL", "KV", "NIOH_ISL"]
+    school_code: str | None = None
+    student_roll: str
+    student_full_name: str
+    student_class_section: str
+    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    quarter_or_address: str | None = None
+    valid_from: date
+    valid_until: date
+    guardians: list[SchoolGuardianInput] = Field(min_length=1)
+    student_biometric_verification_enabled: bool = False
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("student_roll", "student_full_name", "student_class_section")
+    @classmethod
+    def _validate_req(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+    @field_validator("school_code", "quarter_or_address")
+    @classmethod
+    def _validate_opt(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_meta(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover - guarded by field annotation
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
+
+    @model_validator(mode="after")
+    def _validate_dates(self) -> "SchoolEnrollRequest":
+        _validate_validity_dates(
+            self.valid_from,
+            self.valid_until,
+            max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+        )
+        for guardian in self.guardians:
+            g_from = guardian.valid_from or self.valid_from
+            g_until = guardian.valid_until or self.valid_until
+            _validate_validity_dates(g_from, g_until, max_span_days=_MAX_VALIDITY_SPAN_DAYS)
+        return self
+
+
+class ActivateStudentBiometricsRequest(_ImmutableContract):
+    """Optional gate permissions applied when activating biometrics on a dormant student."""
+
+    gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+
+
+class GatePermissionView(_ResponseContract):
+    """Persisted server-controlled Gate x Time-Window assignment."""
+
+    id: UUID
+    identity_id: UUID
+    gate_id: str
+    window_code: str | None
+    is_allowed: bool
+    updated_by_service_no: str
+    updated_at: datetime
+
+
+class SchoolStudentGuardianView(_ResponseContract):
+    """Link metadata between a school student and guardian."""
+
+    id: UUID
+    student_identity_id: UUID
+    guardian_identity_id: UUID
+    school_name: str
+    student_class_section: str
+    relation_to_student: str
+    student_biometric_verification_enabled: bool
+    created_at: datetime
+
+
+class GatePermissionsSyncPlanResponse(_ImmutableContract):
+    """Updated gate permissions paired with per-gate ADMS USERINFO sync directives."""
+
+    identity_id: UUID
+    device_pin: int | None
+    display_pass_code: str
+    gate_permissions: list[GatePermissionView]
+    gates_to_upsert_userinfo: list[str]
+    gates_to_delete_userinfo: list[str]
+    adms_commands_by_gate: dict[str, list[str]]
+
+
+class IdentityDetailResponse(_ResponseContract):
+    """Complete identity profile with mandatory ApprovalLineage, sponsors, and gate rules."""
+
+    id: UUID
+    device_pin: int | None
+    display_pass_code: str
+    enrollment_module: EnrollmentModule
+    category: StationCategory
+    status: IdentityStatus
+    service_or_emp_no: str | None
+    rank_or_title: str | None
+    full_name: str
+    unit_or_org: str | None
+    trade_or_branch: str | None
+    residency_type: ResidencyType
+    quarter_or_address: str | None
+    phone: str | None
+    rfid_card_no: str | None
+    is_govt_employee: bool
+    pv_status: PoliceVerificationStatus
+    pv_reference_no: str | None
+    pv_valid_until: date | None
+    gov_id_verified_offline: bool
+    gov_id_type: str | None
+    valid_from: date
+    valid_until: date
+    presence_state: PresenceState
+    last_accepted_punch_at: datetime | None
+    last_gate_id: str | None
+    last_device_serial: str | None
+    enrolled_at_device_serial: str
+    enrolled_at_device_name: str
+    custom_metadata: dict[str, Any]
+    approval_lineage: ApprovalLineageSummary
+    gate_permissions: list[GatePermissionView]
+    school_links: list[SchoolStudentGuardianView] = Field(default_factory=list)
+    created_at: datetime
+    updated_at: datetime
+
+
+class SchoolEnrollResponse(_ImmutableContract):
+    """Result of atomic school student + guardians enrollment."""
+
+    student: IdentityDetailResponse
+    guardians: list[IdentityDetailResponse]
 
 
 def evaluate_bidirectional_direction(

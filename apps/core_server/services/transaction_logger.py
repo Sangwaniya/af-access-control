@@ -101,6 +101,47 @@ class TransactionLogger:
         await session.flush()
         return (tx, True)
 
+    async def record_gate_transaction(
+        self,
+        session: AsyncSession,
+        *,
+        event_time: datetime,
+        device_serial: str,
+        device_display_name: str,
+        gate_id: str,
+        device_pin: int,
+        verify_method: VerificationMethod,
+        decision: PunchDecision,
+        resulting_presence: PresenceState | None = None,
+        identity_id: UUID | None = None,
+        service_no_snapshot: str | None = None,
+        full_name_snapshot: str | None = None,
+        category_snapshot: str | None = None,
+        approver_lineage: ApprovalLineageSummary
+        | ApproverStampRecord
+        | Mapping[str, Any]
+        | None = None,
+        raw_payload: Mapping[str, Any] | str | None = None,
+    ) -> tuple[GateTransaction, bool]:
+        """Record a gate transaction or Pass Gate initial ACCEPTED_IN idempotently."""
+        return await self.log_transaction(
+            session,
+            event_time=event_time,
+            device_serial=device_serial,
+            device_display_name=device_display_name,
+            gate_id=gate_id,
+            device_pin=device_pin,
+            verify_method=verify_method,
+            decision=decision,
+            resulting_presence=resulting_presence,
+            identity_id=identity_id,
+            service_no_snapshot=service_no_snapshot,
+            full_name_snapshot=full_name_snapshot,
+            category_snapshot=category_snapshot,
+            approver_lineage=approver_lineage,
+            raw_payload=raw_payload,
+        )
+
     async def query_transactions(
         self,
         session: AsyncSession,

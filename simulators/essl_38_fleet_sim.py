@@ -20,7 +20,9 @@ from simulators.station_topology import build_afs_sulur_38_topology
 
 ADMS_MAX_RESPONSE_BYTES = 4 * 1024 * 1024
 MAX_ADMS_CMD_ID = 2_147_483_647
-ALLOWED_ADMS_TABLES = frozenset({"user", "timezone", "userauthorize", "biodata", "biophoto"})
+ALLOWED_ADMS_TABLES = frozenset(
+    {"user", "USERINFO", "timezone", "userauthorize", "biodata", "biophoto"}
+)
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
 _EMBEDDED_KV_RE = re.compile(r"\s+\S+=")
@@ -115,6 +117,8 @@ class SimulatedEarthFaceTerminal:
         dock_state: DeviceDockState | None = None,
         duplicate_punch_interval_min: int = 1,
         pushver: str = "3.1.2",
+        use_aspx: bool = False,
+        device_type: str | None = None,
     ) -> None:
         self.spec = spec
         self.client = client
@@ -133,6 +137,8 @@ class SimulatedEarthFaceTerminal:
         )
         self.duplicate_punch_interval_min = duplicate_punch_interval_min
         self.pushver = pushver
+        self.use_aspx = use_aspx
+        self.device_type = device_type
 
         self.users: dict[int, dict[str, Any]] = {}
         self.timezones: dict[int, dict[int, int]] = {}
@@ -159,9 +165,13 @@ class SimulatedEarthFaceTerminal:
         self._stamp_seq += 1
         return stamp
 
+    def _route(self, name: str) -> str:
+        suffix = ".aspx" if self.use_aspx else ""
+        return f"/iclock/{name}{suffix}"
+
     async def _push_cdata(self, table: str, body: str) -> httpx.Response:
         resp = await self.client.post(
-            "/iclock/cdata",
+            self._route("cdata"),
             params={"SN": self.serial_number, "table": table, "Stamp": self._next_stamp()},
             content=body,
             headers=self._request_headers(),
@@ -178,7 +188,7 @@ class SimulatedEarthFaceTerminal:
     ) -> None:
         ack_payload = f"ID={cmd_id}&Return={return_code}&CMD={cmd_name}"
         resp = await self.client.post(
-            "/iclock/devicecmd",
+            self._route("devicecmd"),
             params={"SN": self.serial_number},
             content=ack_payload,
             headers=self._request_headers(),
@@ -192,16 +202,29 @@ class SimulatedEarthFaceTerminal:
             }
         )
 
-    async def handshake(self) -> dict[str, str]:
-        """Perform GET /iclock/cdata handshake and apply server-pushed options."""
+    async def ping(self) -> httpx.Response:
+        """Send keepalive GET /iclock/ping(.aspx) request."""
         resp = await self.client.get(
-            "/iclock/cdata",
-            params={
-                "SN": self.serial_number,
-                "options": "all",
-                "pushver": self.pushver,
-                "language": "69",
-            },
+            self._route("ping"),
+            params={"SN": self.serial_number},
+            headers=self._request_headers(),
+        )
+        resp.raise_for_status()
+        return resp
+
+    async def handshake(self) -> dict[str, str]:
+        """Perform GET /iclock/cdata(.aspx) handshake and apply server-pushed options."""
+        params: dict[str, str] = {
+            "SN": self.serial_number,
+            "options": "all",
+            "pushver": self.pushver,
+            "language": "69",
+        }
+        if self.device_type is not None:
+            params["DeviceType"] = self.device_type
+        resp = await self.client.get(
+            self._route("cdata"),
+            params=params,
             headers=self._request_headers(),
         )
         resp.raise_for_status()
@@ -290,8 +313,9 @@ class SimulatedEarthFaceTerminal:
         table: str,
         fields: dict[str, str],
     ) -> int:
-        if table == "user":
-            pin = _parse_strict_int(fields.get("Pin", ""))
+        if table in {"user", "USERINFO"}:
+            pin_raw = fields["Pin"] if "Pin" in fields else fields.get("PIN", "")
+            pin = _parse_strict_int(pin_raw)
             if pin is None or pin <= 0:
                 return -1
             if op == "DELETE":
@@ -300,9 +324,17 @@ class SimulatedEarthFaceTerminal:
                 for key in [k for k in self.bio_templates if k[0] == pin]:
                     del self.bio_templates[key]
                 return 0
+            start_raw = (
+                fields.get("StartDatetime")
+                if "StartDatetime" in fields
+                else fields.get("StartTime")
+            )
+            end_raw = (
+                fields.get("EndDatetime") if "EndDatetime" in fields else fields.get("EndTime")
+            )
             try:
-                start_date = _parse_adms_date(fields.get("StartTime"))
-                end_date = _parse_adms_date(fields.get("EndTime"))
+                start_date = _parse_adms_date(start_raw)
+                end_date = _parse_adms_date(end_raw)
             except ValueError:
                 return -1
             self.users[pin] = {
@@ -310,10 +342,15 @@ class SimulatedEarthFaceTerminal:
                 "start_date": start_date,
                 "end_date": end_date,
                 "group": fields.get("Grp", "1"),
+                "card": fields.get("Card", ""),
+                "pri": fields.get("Pri", "0"),
+                "tz": fields.get("TZ", ""),
             }
             return 0
 
         if table == "timezone":
+            if self.device_type == "att":
+                return -1004
             tz_id = _parse_strict_int(fields.get("TimezoneId", ""))
             if tz_id is None or tz_id < 1 or tz_id > 50:
                 return -1
@@ -411,7 +448,7 @@ class SimulatedEarthFaceTerminal:
             return {"cmd_id": cmd_id, "return_code": -2, "cmd": "UNKNOWN"}
 
         segments = cmd_body.split("\t")
-        header_tokens = segments[0].split()
+        header_tokens = segments[0].split(None, 3)
         if not header_tokens:
             await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name="UNKNOWN")
             return {"cmd_id": cmd_id, "return_code": -1, "cmd": "UNKNOWN"}
@@ -422,16 +459,28 @@ class SimulatedEarthFaceTerminal:
             return {"cmd_id": cmd_id, "return_code": 0, "cmd": "INFO"}
 
         if verb == "DATA":
+            has_inline_userinfo_field = (
+                len(header_tokens) == 4
+                and header_tokens[2] == "USERINFO"
+                and "=" in header_tokens[3]
+            )
             if (
-                len(header_tokens) != 3
+                len(header_tokens) not in {3, 4}
+                or (len(header_tokens) == 4 and not has_inline_userinfo_field)
                 or header_tokens[1] not in {"UPDATE", "DELETE"}
                 or header_tokens[2] not in ALLOWED_ADMS_TABLES
-                or len(segments) < 2
             ):
                 await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name="DATA")
                 return {"cmd_id": cmd_id, "return_code": -1, "cmd": "DATA"}
 
-            fields = _parse_tab_kv_fields(segments[1:])
+            raw_fields = (
+                [header_tokens[3], *segments[1:]] if has_inline_userinfo_field else segments[1:]
+            )
+            if not raw_fields:
+                await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name="DATA")
+                return {"cmd_id": cmd_id, "return_code": -1, "cmd": "DATA"}
+
+            fields = _parse_tab_kv_fields(raw_fields)
             if fields is None:
                 await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name="DATA")
                 return {"cmd_id": cmd_id, "return_code": -1, "cmd": "DATA"}
@@ -453,9 +502,9 @@ class SimulatedEarthFaceTerminal:
         return {"cmd_id": cmd_id, "return_code": -1, "cmd": verb}
 
     async def poll_commands_once(self) -> list[dict[str, Any]]:
-        """Poll GET /iclock/getrequest once, enforce 4MB ceiling, and execute commands."""
+        """Poll GET /iclock/getrequest(.aspx) once, enforce 4MB ceiling, and execute commands."""
         resp = await self.client.get(
-            "/iclock/getrequest",
+            self._route("getrequest"),
             params={"SN": self.serial_number},
             headers=self._request_headers(),
         )

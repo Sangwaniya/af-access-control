@@ -10,6 +10,7 @@ from core_server.api.audit import router as audit_router
 from core_server.api.auth import router as auth_router
 from core_server.api.devices import router as devices_router
 from core_server.api.health import router as health_router
+from core_server.api.identities import router as identities_router
 from core_server.config import Settings, get_settings
 from core_server.db import InfraManager
 from core_server.logging_guard import configure_logging
@@ -17,6 +18,8 @@ from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import TokenService
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
+from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.identity_service import IdentityService
 from core_server.services.transaction_logger import TransactionLogger
 
 
@@ -40,6 +43,12 @@ def create_app(
     )
     audit_service = AuditService(vault)
     tx_logger = TransactionLogger(vault)
+    dual_id_allocator = DualIdAllocator()
+    identity_service = IdentityService(
+        allocator=dual_id_allocator,
+        audit_service=audit_service,
+        tx_logger=tx_logger,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -50,6 +59,8 @@ def create_app(
         application.state.approver_manager = approver_manager
         application.state.audit_service = audit_service
         application.state.tx_logger = tx_logger
+        application.state.dual_id_allocator = dual_id_allocator
+        application.state.identity_service = identity_service
         try:
             yield
         finally:
@@ -68,6 +79,8 @@ def create_app(
     application.state.approver_manager = approver_manager
     application.state.audit_service = audit_service
     application.state.tx_logger = tx_logger
+    application.state.dual_id_allocator = dual_id_allocator
+    application.state.identity_service = identity_service
 
     @application.middleware("http")
     async def enforce_offline_security_headers(
@@ -84,6 +97,7 @@ def create_app(
     application.include_router(auth_router)
     application.include_router(devices_router)
     application.include_router(access_windows_router)
+    application.include_router(identities_router)
     application.include_router(audit_router)
     return application
 

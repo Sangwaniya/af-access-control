@@ -1,6 +1,7 @@
 """Domain enumerations shared across afs-sulur services and simulators."""
 
 from enum import StrEnum
+from typing import Final
 
 
 class DeviceOperationalMode(StrEnum):
@@ -69,3 +70,118 @@ class SystemRole(StrEnum):
     DATA_FEEDER = "DATA_FEEDER"
     GATE_SENTRY = "GATE_SENTRY"
     COMMAND_VIEWER = "COMMAND_VIEWER"
+
+
+class EnrollmentModule(StrEnum):
+    """Consolidated 5-module enrollment engine routing all 12 station categories."""
+
+    MASTER_PERSONNEL = "MASTER_PERSONNEL"
+    DEPENDENT_FAMILY = "DEPENDENT_FAMILY"
+    DOMESTIC_AND_GUEST = "DOMESTIC_AND_GUEST"
+    CONTRACTOR_INSTITUTIONAL = "CONTRACTOR_INSTITUTIONAL"
+    SCHOOL_AND_VETERAN = "SCHOOL_AND_VETERAN"
+
+
+class StationCategory(StrEnum):
+    """Granular 12 station access categories tracked by AFS Sulur."""
+
+    IAF_SERVING = "IAF_SERVING"
+    DEFENCE_CIVILIAN = "DEFENCE_CIVILIAN"
+    ALLIED_FORCE_DRDO = "ALLIED_FORCE_DRDO"
+    DSC_PERSONNEL = "DSC_PERSONNEL"
+    FAMILY_DEPENDENT = "FAMILY_DEPENDENT"
+    DOMESTIC_SERVANT = "DOMESTIC_SERVANT"
+    QUARTER_GUEST = "QUARTER_GUEST"
+    MES_WORKER = "MES_WORKER"
+    PARTNER_AGENCY = "PARTNER_AGENCY"
+    COMMERCIAL_SHOP_MESS = "COMMERCIAL_SHOP_MESS"
+    SCHOOL_GUARDIAN_STUDENT = "SCHOOL_GUARDIAN_STUDENT"
+    EX_SERVICEMAN = "EX_SERVICEMAN"
+
+
+class SponsorType(StrEnum):
+    """Authorized sponsor or employer hierarchy types."""
+
+    AF_PERSONNEL = "AF_PERSONNEL"
+    ALLIED_DRDO = "ALLIED_DRDO"
+    DSC_MES = "DSC_MES"
+    SHOPKEEPER = "SHOPKEEPER"
+    DHABA_OWNER = "DHABA_OWNER"
+    LABOUR_SUPERVISOR = "LABOUR_SUPERVISOR"
+    MESS_ADMIN = "MESS_ADMIN"
+    PARTNER_ORG = "PARTNER_ORG"
+    SCHOOL_ADMIN = "SCHOOL_ADMIN"
+
+
+class IdentityStatus(StrEnum):
+    """Lifecycle status of an enrolled station identity."""
+
+    ACTIVE = "ACTIVE"
+    PENDING_APPROVAL = "PENDING_APPROVAL"
+    SUSPENDED = "SUSPENDED"
+    POSTED_OUT = "POSTED_OUT"
+    EXPIRED = "EXPIRED"
+    SOFT_DELETED = "SOFT_DELETED"
+
+
+class ResidencyType(StrEnum):
+    """Station housing or enclave residency classification."""
+
+    INSIDE_QUARTER = "INSIDE_QUARTER"
+    OUTSIDE_CIVIL = "OUTSIDE_CIVIL"
+    INSTITUTIONAL_ENCLAVE = "INSTITUTIONAL_ENCLAVE"
+
+
+class PoliceVerificationStatus(StrEnum):
+    """Police verification tracking status for domestic staff and contractors."""
+
+    NOT_REQUIRED = "NOT_REQUIRED"
+    VERIFIED = "VERIFIED"
+    PROVISIONAL_ONLINE = "PROVISIONAL_ONLINE"
+    EXPIRED = "EXPIRED"
+
+
+MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
+    EnrollmentModule.MASTER_PERSONNEL: frozenset(
+        {
+            StationCategory.IAF_SERVING,
+            StationCategory.DEFENCE_CIVILIAN,
+            StationCategory.ALLIED_FORCE_DRDO,
+            StationCategory.DSC_PERSONNEL,
+        }
+    ),
+    EnrollmentModule.DEPENDENT_FAMILY: frozenset({StationCategory.FAMILY_DEPENDENT}),
+    EnrollmentModule.DOMESTIC_AND_GUEST: frozenset(
+        {
+            StationCategory.DOMESTIC_SERVANT,
+            StationCategory.QUARTER_GUEST,
+        }
+    ),
+    EnrollmentModule.CONTRACTOR_INSTITUTIONAL: frozenset(
+        {
+            StationCategory.MES_WORKER,
+            StationCategory.PARTNER_AGENCY,
+            StationCategory.COMMERCIAL_SHOP_MESS,
+        }
+    ),
+    EnrollmentModule.SCHOOL_AND_VETERAN: frozenset(
+        {
+            StationCategory.SCHOOL_GUARDIAN_STUDENT,
+            StationCategory.EX_SERVICEMAN,
+        }
+    ),
+}
+
+ADMS_VERIFY_MODE_MAP: Final[dict[int, VerificationMethod]] = {
+    1: VerificationMethod.FINGERPRINT,
+    4: VerificationMethod.RFID_CARD,
+    15: VerificationMethod.FACE,
+}
+
+
+def parse_adms_verify_mode(code: int) -> VerificationMethod:
+    """Translate a hardware ATTLOG integer VerifyMode into VerificationMethod."""
+    method = ADMS_VERIFY_MODE_MAP.get(code)
+    if method is None:
+        raise ValueError(f"Unsupported ADMS VerifyMode code: {code}")
+    return method
