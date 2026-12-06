@@ -1,15 +1,20 @@
 """Immutable domain contract models, API DTOs, and bidirectional gate physics helpers."""
 
+import base64
+import binascii
 import ipaddress
 import re
-from datetime import date, datetime, time
+from datetime import date, datetime, time, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from shared_contracts.enums import (
     MODULE_ALLOWED_CATEGORIES,
+    BiometricCredentialKind,
+    BreathalyzerResult,
     DeviceDockState,
     DeviceOperationalMode,
     EdgeSyncAction,
@@ -20,10 +25,14 @@ from shared_contracts.enums import (
     PresenceState,
     PunchDecision,
     ResidencyType,
+    RfidCardColorBatch,
+    RfidCardStatus,
+    SecurityZone,
     SponsorType,
     StationCategory,
     SystemRole,
     VerificationMethod,
+    VisitorPassStatus,
 )
 
 _SERIAL_RE = re.compile(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*$")
@@ -33,6 +42,9 @@ _MAC_RE = re.compile(
 )
 _ALLOWED_APPROVER_BIOMETRICS = frozenset({VerificationMethod.FACE, VerificationMethod.FINGERPRINT})
 _MAX_VALIDITY_SPAN_DAYS = 1827
+_MAX_BIOMETRIC_PAYLOAD_BYTES = 900_000
+_ALLOWED_VISITOR_SUBZONES = frozenset({"COE", "COM", "V2M", "HT"})
+_IST_ZONE = ZoneInfo("Asia/Kolkata")
 _SENSITIVE_KEY_TOKENS = frozenset({"aadhaar", "aadhar", "uidai", "rrn", "mynumber"})
 _SENSITIVE_KEY_SUBSTRINGS = ("aadhaar", "aadhar", "uidai", "mynumber")
 _CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
@@ -1215,6 +1227,418 @@ class BatchQrRenewResponse(_ImmutableContract):
     renewed_pass_codes: list[str]
     approver_stamp: ApproverStampRecord
     edge_directives: list[EdgeDeviceSyncDirective]
+
+
+def _normalize_b64_payload(raw_value: str, field_label: str) -> str:
+    compact = "".join(raw_value.split())
+    if not compact:
+        raise ValueError(f"{field_label} must not be empty")
+    try:
+        decoded = base64.b64decode(compact.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+        raise ValueError(f"{field_label} must be valid ASCII base64") from exc
+    if len(decoded) < 1 or len(decoded) > _MAX_BIOMETRIC_PAYLOAD_BYTES:
+        raise ValueError(
+            f"{field_label} decoded size must be between 1 and {_MAX_BIOMETRIC_PAYLOAD_BYTES} bytes"
+        )
+    return base64.b64encode(decoded).decode("ascii")
+
+
+def _ensure_ist_aware(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_IST_ZONE)
+    return dt
+
+
+class BiometricCredentialUpsertRequest(_ImmutableContract):
+    """Enroll or replace an AES-256-GCM encrypted biometric template or reference photo."""
+
+    credential_kind: BiometricCredentialKind
+    slot_no: int = Field(default=0, ge=0, le=9)
+    bio_type_code: int | None = Field(default=None, ge=0, le=99)
+    major_ver: int = Field(default=37, ge=1, le=999)
+    minor_ver: int = Field(default=1, ge=0, le=999)
+    is_duress: bool = False
+    template_b64: str = Field(min_length=1)
+    captured_by_device_serial: str
+    captured_at: datetime | None = None
+
+    @field_validator("template_b64")
+    @classmethod
+    def _validate_template_b64(cls, value: str) -> str:
+        return _normalize_b64_payload(value, "template_b64")
+
+    @field_validator("captured_by_device_serial")
+    @classmethod
+    def _validate_device_serial(cls, value: str) -> str:
+        return _normalize_serial(value)
+
+    @model_validator(mode="after")
+    def _validate_slot_and_duress(self) -> "BiometricCredentialUpsertRequest":
+        if (
+            self.credential_kind is not BiometricCredentialKind.FINGERPRINT_TMP
+            and self.slot_no != 0
+        ):
+            raise ValueError(
+                f"slot_no must be 0 for {self.credential_kind.value}; got {self.slot_no}"
+            )
+        if self.is_duress and self.credential_kind is not BiometricCredentialKind.FINGERPRINT_TMP:
+            raise ValueError("is_duress is only valid for FINGERPRINT_TMP credentials")
+        return self
+
+
+class BiometricCredentialSummary(_ResponseContract):
+    """Safe metadata summary of an encrypted biometric credential (never exposes templates)."""
+
+    id: UUID
+    identity_id: UUID
+    credential_kind: BiometricCredentialKind
+    slot_no: int
+    bio_type_code: int
+    major_ver: int
+    minor_ver: int
+    is_duress: bool
+    payload_sha256: str
+    byte_size: int
+    captured_by_device_serial: str
+    captured_at: datetime
+    updated_at: datetime
+
+
+class AdmsBiometricSyncBatchesResponse(_ImmutableContract):
+    """Paginated <4MB ZAM70-NF70VA-3.4.13 ADMS biometric upload command batches."""
+
+    identity_id: UUID
+    display_pass_code: str
+    device_pin: int
+    starting_cmd_id: int
+    max_batch_bytes: int
+    total_commands: int
+    batch_count: int
+    batches: list[list[str]]
+
+
+class OfflineQrParseRequest(_ImmutableContract):
+    """Raw offline compressed/XML/JSON QR scanner string parsed strictly in RAM."""
+
+    raw_qr_payload: str = Field(min_length=1, max_length=2_000_000)
+
+    @field_validator("raw_qr_payload")
+    @classmethod
+    def _validate_raw_qr_payload(cls, value: str) -> str:
+        return _normalize_required_text(value, "raw_qr_payload")
+
+
+class ParsedOfflineVisitorDemographics(_ImmutableContract):
+    """Benign RAM-only visitor demographics with zero national ID digits preserved."""
+
+    full_name: str
+    year_of_birth: int | None = None
+    gender: str | None = None
+    locality_city_state: str | None = None
+    embedded_photo_b64: str | None = None
+    id_redaction_marker: Literal["[Aadhaar Redacted]"] = "[Aadhaar Redacted]"
+    verified_offline_qr: bool = True
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "full_name"), "full_name")
+
+    @field_validator("gender", "locality_city_state")
+    @classmethod
+    def _validate_optional_demographics(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class RfidCardResponse(_ResponseContract):
+    """Physical serialized visitor RFID card state from the 001..200 pool."""
+
+    card_number: int
+    card_label: str
+    hardware_rfid_uid: str
+    color_batch: RfidCardColorBatch
+    allowed_zone: SecurityZone
+    status: RfidCardStatus
+    current_visitor_pass_id: UUID | None
+    updated_at: datetime
+
+
+class RfidPoolSeedResponse(_ImmutableContract):
+    """Result of idempotent seeding of the 200 color-coded station RFID cards."""
+
+    total_cards: int
+    newly_seeded_count: int
+    already_existing_count: int
+
+
+class RfidCardStatusUpdateRequest(_ImmutableContract):
+    """Privileged status update for lost-blacklisting, retirement, or manual restoration."""
+
+    new_status: Literal[
+        RfidCardStatus.LOST_BLACKLISTED,
+        RfidCardStatus.DAMAGED_RETIRED,
+        RfidCardStatus.AVAILABLE,
+    ]
+    reason_note: str = Field(min_length=3, max_length=240)
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_reason_note(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason_note")
+        if len(normalized) < 3:
+            raise ValueError("reason_note must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason_note")
+
+
+class VisitorPassCreateRequest(_ImmutableContract):
+    """Issue a short-term visitor pass with optional RAM-only QR scan and 001-200 RFID card."""
+
+    offline_qr_payload: str | None = Field(default=None, max_length=2_000_000)
+    visitor_full_name: str | None = None
+    visitor_phone: str | None = None
+    locality_summary: str | None = None
+    id_verification_source: Literal["OFFLINE_QR_SCAN", "MANUAL_GOVT_ID"] | None = None
+    visitor_photo_b64: str | None = None
+    assigned_zone: SecurityZone
+    granular_subzones: list[str] = Field(default_factory=list)
+    host_identity_id: UUID
+    host_quarter_or_unit: str
+    escort_identity_id: UUID | None = None
+    rfid_card_number: int | None = Field(default=None, ge=1, le=200)
+    purpose_of_visit: str
+    checked_in_gate_id: str
+    valid_from: datetime | None = None
+    valid_until: datetime | None = None
+
+    @field_validator("offline_qr_payload")
+    @classmethod
+    def _validate_qr_payload(cls, value: str | None) -> str | None:
+        return _normalize_optional_text(value, "offline_qr_payload")
+
+    @field_validator(
+        "visitor_full_name",
+        "visitor_phone",
+        "locality_summary",
+    )
+    @classmethod
+    def _validate_opt_visitor_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("host_quarter_or_unit", "purpose_of_visit", "checked_in_gate_id")
+    @classmethod
+    def _validate_req_visitor_text(cls, value: str, info: Any) -> str:
+        normalized = _normalize_required_text(value, str(info.field_name))
+        if str(info.field_name) == "checked_in_gate_id":
+            normalized = normalized.upper()
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("visitor_photo_b64")
+    @classmethod
+    def _validate_visitor_photo(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_b64_payload(value, "visitor_photo_b64")
+
+    @field_validator("granular_subzones")
+    @classmethod
+    def _validate_subzones(cls, value: list[str]) -> list[str]:
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            code = _normalize_required_text(item, "granular_subzones").upper()
+            if code not in _ALLOWED_VISITOR_SUBZONES:
+                allowed = ", ".join(sorted(_ALLOWED_VISITOR_SUBZONES))
+                raise ValueError(f"Unsupported granular_subzone {code!r}; allowed: {allowed}")
+            if code not in seen:
+                seen.add(code)
+                normalized.append(code)
+        return normalized
+
+    @model_validator(mode="after")
+    def _validate_visitor_rules(self) -> "VisitorPassCreateRequest":
+        if self.offline_qr_payload is None and self.visitor_full_name is None:
+            raise ValueError(
+                "visitor_full_name is required when offline_qr_payload is not provided"
+            )
+        if self.assigned_zone is SecurityZone.TECHNICAL_RED and self.escort_identity_id is None:
+            raise ValueError("TECHNICAL_RED visitor passes require an active escort_identity_id")
+        if self.valid_from is not None and self.valid_until is not None:
+            start = _ensure_ist_aware(self.valid_from)
+            end = _ensure_ist_aware(self.valid_until)
+            if end <= start:
+                raise ValueError("valid_until must be strictly after valid_from")
+            if (end - start) > timedelta(hours=24):
+                raise ValueError("Daily visitor pass validity cannot exceed 24 hours")
+        return self
+
+
+class VisitorPassCheckoutRequest(_ImmutableContract):
+    """Optional checkout gate and remark details when closing a visitor pass."""
+
+    checked_out_gate_id: str | None = None
+    device_serial: str | None = None
+    notes: str | None = None
+
+    @field_validator("checked_out_gate_id")
+    @classmethod
+    def _validate_gate(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "checked_out_gate_id")
+        return normalized.upper() if normalized is not None else None
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_serial(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_serial(value)
+
+    @field_validator("notes")
+    @classmethod
+    def _validate_notes(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "notes")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "notes")
+
+
+class VisitorPrintableSummary(_ImmutableContract):
+    """Printable visitor pass slip summary with host, escort, RFID, and redaction stamp."""
+
+    pass_number: str
+    visitor_full_name: str
+    assigned_zone: SecurityZone
+    granular_subzones: list[str]
+    host_summary: str
+    escort_summary: str | None = None
+    rfid_card_label: str | None = None
+    valid_from_ist: str
+    valid_until_ist: str
+    id_redaction_status: str
+    approved_by: str
+
+
+class VisitorPassResponse(_ResponseContract):
+    """Full visitor pass detail including ApprovalLineage, host, escort, and RFID badge."""
+
+    id: UUID
+    pass_number: str
+    visitor_full_name: str
+    visitor_phone: str | None
+    locality_summary: str | None
+    id_verification_source: str
+    id_redaction_status: str
+    has_visitor_photo: bool
+    assigned_zone: SecurityZone
+    granular_subzones: list[str]
+    host_identity_id: UUID
+    host_display_pass_code: str
+    host_service_or_emp_no: str | None
+    host_full_name: str
+    host_rank_or_title: str | None
+    host_quarter_or_unit: str
+    escort_identity_id: UUID | None
+    escort_display_pass_code: str | None
+    escort_service_or_emp_no: str | None
+    escort_full_name: str | None
+    escort_rank_or_title: str | None
+    rfid_card_number: int | None
+    rfid_card_label: str | None
+    rfid_card_color_batch: RfidCardColorBatch | None
+    purpose_of_visit: str
+    checked_in_gate_id: str
+    valid_from: datetime
+    valid_until: datetime
+    checked_out_at: datetime | None
+    checked_out_gate_id: str | None
+    status: VisitorPassStatus
+    approval_lineage: ApprovalLineageSummary
+    printable_pass_summary: VisitorPrintableSummary
+    created_at: datetime
+    updated_at: datetime
+
+
+class BreathalyzerCheckCreateRequest(_ImmutableContract):
+    """Sentry Breathalyzer (BA Check) submission triggering auto-lock on positive/refused BAC."""
+
+    gate_id: str
+    device_serial: str | None = None
+    analyzer_serial_no: str
+    subject_identity_id: UUID | None = None
+    subject_visitor_pass_id: UUID | None = None
+    bac_mg_per_100ml: float = Field(ge=0.0, le=500.0)
+    result: BreathalyzerResult
+    conducted_by_service_no: str | None = None
+    notes: str | None = None
+    checked_at: datetime | None = None
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_device_serial(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _normalize_serial(value)
+
+    @field_validator("analyzer_serial_no")
+    @classmethod
+    def _validate_analyzer_serial(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "analyzer_serial_no").upper(),
+            "analyzer_serial_no",
+        )
+
+    @field_validator("conducted_by_service_no", "notes")
+    @classmethod
+    def _validate_opt_safe(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_ba_rules(self) -> "BreathalyzerCheckCreateRequest":
+        has_identity = self.subject_identity_id is not None
+        has_visitor = self.subject_visitor_pass_id is not None
+        if has_identity == has_visitor:
+            raise ValueError(
+                "Exactly one of subject_identity_id or subject_visitor_pass_id is required"
+            )
+        if self.result is BreathalyzerResult.PASS_ZERO_BAC and self.bac_mg_per_100ml != 0.0:
+            raise ValueError("PASS_ZERO_BAC requires bac_mg_per_100ml == 0.0")
+        if self.result is BreathalyzerResult.FAIL_POSITIVE_BAC and self.bac_mg_per_100ml <= 0.0:
+            raise ValueError("FAIL_POSITIVE_BAC requires bac_mg_per_100ml > 0.0")
+        return self
+
+
+class BreathalyzerCheckResponse(_ResponseContract):
+    """Persisted Breathalyzer check result with automatic gate suspension directives."""
+
+    id: UUID
+    checked_at: datetime
+    gate_id: str
+    device_serial: str | None
+    analyzer_serial_no: str
+    subject_identity_id: UUID | None
+    subject_visitor_pass_id: UUID | None
+    bac_mg_per_100ml: float
+    result: BreathalyzerResult
+    auto_suspended_access: bool
+    conducted_by_service_no: str
+    notes: str | None
+    subject_new_status: str | None = None
+    subject_status_reason: str | None = None
+    edge_directives: list[EdgeDeviceSyncDirective] = Field(default_factory=list)
 
 
 def evaluate_bidirectional_direction(

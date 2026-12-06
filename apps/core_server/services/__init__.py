@@ -1,6 +1,10 @@
 """Business and forensic services for afs-sulur."""
 
 from core_server.services.audit_service import AuditChainVerification, AuditService
+from core_server.services.biometric_vault_service import (
+    BiometricVaultService,
+    build_biometric_aad_context,
+)
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.identity_service import (
     IdentityConflictError,
@@ -9,16 +13,31 @@ from core_server.services.identity_service import (
     IdentityValidationError,
 )
 from core_server.services.lifecycle_service import LifecycleService
+from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.visitor_service import (
+    VisitorConflictError,
+    VisitorNotFoundError,
+    VisitorService,
+    VisitorValidationError,
+)
 
 __all__ = [
     "AuditChainVerification",
     "AuditService",
+    "BiometricVaultService",
     "DualIdAllocator",
     "IdentityConflictError",
     "IdentityNotFoundError",
     "IdentityService",
     "IdentityValidationError",
     "LifecycleService",
+    "OfflineQrParseError",
     "TransactionLogger",
+    "VisitorConflictError",
+    "VisitorNotFoundError",
+    "VisitorService",
+    "VisitorValidationError",
+    "build_biometric_aad_context",
+    "parse_offline_visitor_qr",
 ]

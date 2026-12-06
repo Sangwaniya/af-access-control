@@ -1,0 +1,917 @@
+"""Visitor pass lifecycle, serialized 001-200 RFID pool, and Breathalyzer engine."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime, timedelta
+from typing import Any
+from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
+
+from sqlalchemy import select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from core_server.logging_guard import REDACTED_MARKER, scrub_value
+from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.visitor_rfid import (
+    BreathalyzerCheck,
+    RfidCardInventory,
+    VisitorPass,
+)
+from core_server.security.auth_rbac import OperatorPrincipal
+from core_server.security.crypto_vault import CryptoVault
+from core_server.services.audit_service import AuditService
+from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
+from core_server.services.transaction_logger import TransactionLogger
+from shared_contracts.enums import (
+    BreathalyzerResult,
+    EdgeSyncAction,
+    IdentityStatus,
+    PresenceState,
+    PunchDecision,
+    RfidCardColorBatch,
+    RfidCardStatus,
+    SecurityZone,
+    StatusTransitionReason,
+    VerificationMethod,
+    VisitorPassStatus,
+)
+from shared_contracts.schemas import (
+    ApprovalLineageSummary,
+    ApproverStampRecord,
+    BreathalyzerCheckCreateRequest,
+    BreathalyzerCheckResponse,
+    EdgeDeviceSyncDirective,
+    RfidCardResponse,
+    RfidCardStatusUpdateRequest,
+    RfidPoolSeedResponse,
+    VisitorPassCheckoutRequest,
+    VisitorPassCreateRequest,
+    VisitorPassResponse,
+    VisitorPrintableSummary,
+)
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+_TOTAL_STATION_RFID_CARDS = 200
+_ZONE_RANK: dict[SecurityZone, int] = {
+    SecurityZone.DOMESTIC_GREEN: 1,
+    SecurityZone.SCHOOL_AMBER: 2,
+    SecurityZone.TECHNICAL_RED: 3,
+}
+
+
+class VisitorNotFoundError(LookupError):
+    """Raised when a visitor pass, RFID card, host, escort, or BA subject does not exist."""
+
+
+class VisitorConflictError(ValueError):
+    """Raised when an RFID card is unavailable or pass/host/escort state conflicts."""
+
+
+class VisitorValidationError(ValueError):
+    """Raised when zone escort, RFID zone match, or pass validity rules are violated."""
+
+
+def _ensure_aware_utc(dt: datetime) -> datetime:
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=_IST_TZ).astimezone(UTC)
+    return dt.astimezone(UTC)
+
+
+def _ensure_aware_utc_opt(dt: datetime | None) -> datetime | None:
+    if dt is None:
+        return None
+    return _ensure_aware_utc(dt)
+
+
+def _rfid_batch_and_zone_for_number(card_number: int) -> tuple[RfidCardColorBatch, SecurityZone]:
+    if 1 <= card_number <= 120:
+        return (RfidCardColorBatch.PINK_DOMESTIC, SecurityZone.DOMESTIC_GREEN)
+    if 121 <= card_number <= 160:
+        return (RfidCardColorBatch.AMBER_SCHOOL, SecurityZone.SCHOOL_AMBER)
+    return (RfidCardColorBatch.RED_TECHNICAL, SecurityZone.TECHNICAL_RED)
+
+
+def _card_covers_zone(card: RfidCardInventory, assigned_zone: SecurityZone) -> bool:
+    if card.color_batch is RfidCardColorBatch.BLUE_SPECIAL:
+        return True
+    return _ZONE_RANK[card.allowed_zone] >= _ZONE_RANK[assigned_zone]
+
+
+def _visitor_audit_snapshot(visitor_pass: VisitorPass) -> dict[str, Any]:
+    return {
+        "pass_number": visitor_pass.pass_number,
+        "visitor_full_name": visitor_pass.visitor_full_name,
+        "id_verification_source": visitor_pass.id_verification_source,
+        "id_redaction_status": visitor_pass.id_redaction_status,
+        "assigned_zone": visitor_pass.assigned_zone.value,
+        "granular_subzones": list(visitor_pass.granular_subzones),
+        "host_identity_id": str(visitor_pass.host_identity_id),
+        "escort_identity_id": (
+            str(visitor_pass.escort_identity_id)
+            if visitor_pass.escort_identity_id is not None
+            else None
+        ),
+        "rfid_card_number": visitor_pass.rfid_card_number,
+        "status": visitor_pass.status.value,
+    }
+
+
+class VisitorService:
+    """Manages visitor passes, 001-200 color-coded RFID cards, and gate Breathalyzer checks."""
+
+    def __init__(
+        self,
+        *,
+        vault: CryptoVault,
+        audit_service: AuditService,
+        tx_logger: TransactionLogger,
+    ) -> None:
+        self._vault = vault
+        self._audit_service = audit_service
+        self._tx_logger = tx_logger
+
+    async def _get_identity_or_404(
+        self,
+        session: AsyncSession,
+        identity_id: UUID,
+        label: str,
+    ) -> IdentityProfile:
+        stmt = select(IdentityProfile).where(IdentityProfile.id == identity_id).limit(1)
+        profile = (await session.execute(stmt)).scalar_one_or_none()
+        if profile is None:
+            raise VisitorNotFoundError(f"{label} identity {identity_id} not found")
+        return profile
+
+    def _assert_identity_active(
+        self,
+        profile: IdentityProfile,
+        *,
+        label: str,
+        today_ist: datetime,
+    ) -> None:
+        if profile.status is not IdentityStatus.ACTIVE:
+            raise VisitorConflictError(
+                f"{label} {profile.display_pass_code} is {profile.status.value}, not ACTIVE"
+            )
+        if profile.valid_until < today_ist.date():
+            raise VisitorConflictError(
+                f"{label} {profile.display_pass_code} expired on {profile.valid_until.isoformat()}"
+            )
+
+    async def _allocate_pass_number(
+        self,
+        session: AsyncSession,
+        now_ist: datetime,
+    ) -> str:
+        prefix = f"VIS-{now_ist:%Y%m%d}-"
+        stmt = select(VisitorPass.pass_number).where(VisitorPass.pass_number.like(f"{prefix}%"))
+        existing_numbers = (await session.execute(stmt)).scalars().all()
+        max_seq = 0
+        for code in existing_numbers:
+            suffix = code.removeprefix(prefix)
+            if suffix.isdigit():
+                max_seq = max(max_seq, int(suffix))
+        return f"{prefix}{max_seq + 1:04d}"
+
+    async def _build_delete_directives_for_identity(
+        self,
+        session: AsyncSession,
+        identity: IdentityProfile,
+    ) -> list[EdgeDeviceSyncDirective]:
+        if identity.device_pin is None:
+            return []
+        stmt = (
+            select(IdentityGatePermission)
+            .where(
+                IdentityGatePermission.identity_id == identity.id,
+                IdentityGatePermission.is_allowed.is_(True),
+            )
+            .order_by(IdentityGatePermission.gate_id.asc())
+        )
+        perms = (await session.execute(stmt)).scalars().all()
+        return [
+            EdgeDeviceSyncDirective(
+                identity_id=identity.id,
+                display_pass_code=identity.display_pass_code,
+                device_pin=identity.device_pin,
+                gate_id=perm.gate_id,
+                action=EdgeSyncAction.DELETE_USERINFO,
+                adms_command_preview=identity.to_adms_delete_userinfo_command(1),
+            )
+            for perm in perms
+        ]
+
+    async def _build_visitor_response(
+        self,
+        session: AsyncSession,
+        visitor_pass: VisitorPass,
+        *,
+        host: IdentityProfile | None = None,
+        escort: IdentityProfile | None = None,
+        card: RfidCardInventory | None = None,
+    ) -> VisitorPassResponse:
+        resolved_host = host or await self._get_identity_or_404(
+            session,
+            visitor_pass.host_identity_id,
+            "Host",
+        )
+        resolved_escort = escort
+        if resolved_escort is None and visitor_pass.escort_identity_id is not None:
+            resolved_escort = await self._get_identity_or_404(
+                session,
+                visitor_pass.escort_identity_id,
+                "Escort",
+            )
+        resolved_card = card
+        if resolved_card is None and visitor_pass.rfid_card_number is not None:
+            resolved_card = (
+                await session.execute(
+                    select(RfidCardInventory)
+                    .where(RfidCardInventory.card_number == visitor_pass.rfid_card_number)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
+        created_stamp = ApproverStampRecord.model_validate(visitor_pass.created_approver_stamp)
+        approval_lineage = ApprovalLineageSummary(
+            created_approval=created_stamp,
+            last_renewal_approval=None,
+            sponsor_service_no=resolved_host.service_or_emp_no or resolved_host.display_pass_code,
+            sponsor_full_name=resolved_host.full_name,
+            active_sponsors=[],
+        )
+
+        valid_from_utc = _ensure_aware_utc(visitor_pass.valid_from)
+        valid_until_utc = _ensure_aware_utc(visitor_pass.valid_until)
+        host_summary = (
+            f"{resolved_host.rank_or_title + ' ' if resolved_host.rank_or_title else ''}"
+            f"{resolved_host.full_name} ({resolved_host.display_pass_code})"
+        )
+        escort_summary = (
+            f"{resolved_escort.rank_or_title + ' ' if resolved_escort.rank_or_title else ''}"
+            f"{resolved_escort.full_name} ({resolved_escort.display_pass_code})"
+            if resolved_escort is not None
+            else None
+        )
+        card_label = resolved_card.card_label if resolved_card is not None else None
+        printable_summary = VisitorPrintableSummary(
+            pass_number=visitor_pass.pass_number,
+            visitor_full_name=visitor_pass.visitor_full_name,
+            assigned_zone=visitor_pass.assigned_zone,
+            granular_subzones=list(visitor_pass.granular_subzones),
+            host_summary=host_summary,
+            escort_summary=escort_summary,
+            rfid_card_label=card_label,
+            valid_from_ist=valid_from_utc.astimezone(_IST_TZ).isoformat(),
+            valid_until_ist=valid_until_utc.astimezone(_IST_TZ).isoformat(),
+            id_redaction_status=visitor_pass.id_redaction_status,
+            approved_by=(
+                f"{created_stamp.approver_rank} {created_stamp.approver_full_name} "
+                f"({created_stamp.approver_service_no})"
+            ),
+        )
+
+        return VisitorPassResponse(
+            id=visitor_pass.id,
+            pass_number=visitor_pass.pass_number,
+            visitor_full_name=visitor_pass.visitor_full_name,
+            visitor_phone=visitor_pass.visitor_phone,
+            locality_summary=visitor_pass.locality_summary,
+            id_verification_source=visitor_pass.id_verification_source,
+            id_redaction_status=visitor_pass.id_redaction_status,
+            has_visitor_photo=(visitor_pass.visitor_photo_encrypted is not None),
+            assigned_zone=visitor_pass.assigned_zone,
+            granular_subzones=list(visitor_pass.granular_subzones),
+            host_identity_id=resolved_host.id,
+            host_display_pass_code=resolved_host.display_pass_code,
+            host_service_or_emp_no=resolved_host.service_or_emp_no,
+            host_full_name=resolved_host.full_name,
+            host_rank_or_title=resolved_host.rank_or_title,
+            host_quarter_or_unit=visitor_pass.host_quarter_or_unit,
+            escort_identity_id=resolved_escort.id if resolved_escort is not None else None,
+            escort_display_pass_code=(
+                resolved_escort.display_pass_code if resolved_escort is not None else None
+            ),
+            escort_service_or_emp_no=(
+                resolved_escort.service_or_emp_no if resolved_escort is not None else None
+            ),
+            escort_full_name=resolved_escort.full_name if resolved_escort is not None else None,
+            escort_rank_or_title=(
+                resolved_escort.rank_or_title if resolved_escort is not None else None
+            ),
+            rfid_card_number=visitor_pass.rfid_card_number,
+            rfid_card_label=card_label,
+            rfid_card_color_batch=(
+                resolved_card.color_batch if resolved_card is not None else None
+            ),
+            purpose_of_visit=visitor_pass.purpose_of_visit,
+            checked_in_gate_id=visitor_pass.checked_in_gate_id,
+            valid_from=valid_from_utc,
+            valid_until=valid_until_utc,
+            checked_out_at=_ensure_aware_utc_opt(visitor_pass.checked_out_at),
+            checked_out_gate_id=visitor_pass.checked_out_gate_id,
+            status=visitor_pass.status,
+            approval_lineage=approval_lineage,
+            printable_pass_summary=printable_summary,
+            created_at=_ensure_aware_utc(visitor_pass.created_at),
+            updated_at=_ensure_aware_utc(visitor_pass.updated_at),
+        )
+
+    async def seed_200_station_rfid_cards(
+        self,
+        session: AsyncSession,
+        *,
+        principal: OperatorPrincipal,
+    ) -> RfidPoolSeedResponse:
+        """Idempotently seed serialized 001..200 color-coded station RFID cards."""
+        existing_nums = set(
+            (await session.execute(select(RfidCardInventory.card_number))).scalars().all()
+        )
+        now_utc = datetime.now(UTC)
+        newly_seeded = 0
+
+        for num in range(1, _TOTAL_STATION_RFID_CARDS + 1):
+            if num in existing_nums:
+                continue
+            color_batch, allowed_zone = _rfid_batch_and_zone_for_number(num)
+            session.add(
+                RfidCardInventory(
+                    card_number=num,
+                    card_label=f"RFID-{num:03d}",
+                    hardware_rfid_uid=f"A5F0{num:04X}",
+                    color_batch=color_batch,
+                    allowed_zone=allowed_zone,
+                    status=RfidCardStatus.AVAILABLE,
+                    current_visitor_pass_id=None,
+                    updated_at=now_utc,
+                )
+            )
+            newly_seeded += 1
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="RFID_CARD_POOL_SEEDED",
+            target_type="rfid_cards_inventory",
+            target_id="POOL-001-200",
+            after_state={
+                "total_cards": _TOTAL_STATION_RFID_CARDS,
+                "newly_seeded_count": newly_seeded,
+                "already_existing_count": len(existing_nums),
+            },
+        )
+        await session.commit()
+        return RfidPoolSeedResponse(
+            total_cards=_TOTAL_STATION_RFID_CARDS,
+            newly_seeded_count=newly_seeded,
+            already_existing_count=len(existing_nums),
+        )
+
+    async def list_rfid_cards(
+        self,
+        session: AsyncSession,
+        *,
+        status: RfidCardStatus | None = None,
+        color_batch: RfidCardColorBatch | None = None,
+        allowed_zone: SecurityZone | None = None,
+    ) -> list[RfidCardResponse]:
+        """List physical visitor RFID cards with optional status, batch, and zone filters."""
+        stmt = select(RfidCardInventory)
+        if status is not None:
+            stmt = stmt.where(RfidCardInventory.status == status)
+        if color_batch is not None:
+            stmt = stmt.where(RfidCardInventory.color_batch == color_batch)
+        if allowed_zone is not None:
+            stmt = stmt.where(RfidCardInventory.allowed_zone == allowed_zone)
+        stmt = stmt.order_by(RfidCardInventory.card_number.asc())
+        rows = (await session.execute(stmt)).scalars().all()
+        return [RfidCardResponse.model_validate(row) for row in rows]
+
+    async def update_rfid_card_status(
+        self,
+        session: AsyncSession,
+        *,
+        card_number: int,
+        payload: RfidCardStatusUpdateRequest,
+        principal: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord,
+    ) -> RfidCardResponse:
+        """Mark a serialized RFID card LOST_BLACKLISTED, DAMAGED_RETIRED, or AVAILABLE."""
+        if card_number < 1 or card_number > _TOTAL_STATION_RFID_CARDS:
+            raise VisitorValidationError("card_number must be between 1 and 200")
+        card = (
+            await session.execute(
+                select(RfidCardInventory)
+                .where(RfidCardInventory.card_number == card_number)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if card is None:
+            raise VisitorNotFoundError(f"RFID card #{card_number:03d} is not seeded")
+
+        if payload.new_status is RfidCardStatus.AVAILABLE and card.status is RfidCardStatus.ISSUED:
+            raise VisitorConflictError(
+                f"RFID card {card.card_label} is currently ISSUED to an active visitor pass; "
+                "use pass checkout to return it"
+            )
+
+        before_state = {
+            "card_label": card.card_label,
+            "status": card.status.value,
+            "current_visitor_pass_id": (
+                str(card.current_visitor_pass_id) if card.current_visitor_pass_id else None
+            ),
+        }
+        card.status = payload.new_status
+        card.current_visitor_pass_id = None
+        card.updated_at = datetime.now(UTC)
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="RFID_CARD_STATUS_CHANGED",
+            target_type="rfid_cards_inventory",
+            target_id=card.card_label,
+            before_state=before_state,
+            after_state={
+                "card_label": card.card_label,
+                "status": card.status.value,
+                "reason_note": payload.reason_note,
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.commit()
+        return RfidCardResponse.model_validate(card)
+
+    async def issue_visitor_pass(
+        self,
+        session: AsyncSession,
+        *,
+        payload: VisitorPassCreateRequest,
+        principal: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord,
+    ) -> VisitorPassResponse:
+        """Issue a short-term visitor pass enforcing RAM-only QR redaction, escort, and RFID."""
+        now_utc = datetime.now(UTC)
+        now_ist = now_utc.astimezone(_IST_TZ)
+
+        visitor_full_name = payload.visitor_full_name
+        locality_summary = payload.locality_summary
+        photo_b64 = payload.visitor_photo_b64
+        verification_source = payload.id_verification_source or "MANUAL_GOVT_ID"
+
+        if payload.offline_qr_payload is not None:
+            try:
+                parsed = parse_offline_visitor_qr(payload.offline_qr_payload)
+            except OfflineQrParseError as exc:
+                raise VisitorValidationError(str(exc)) from exc
+            visitor_full_name = visitor_full_name or parsed.full_name
+            locality_summary = locality_summary or parsed.locality_city_state
+            photo_b64 = photo_b64 or parsed.embedded_photo_b64
+            verification_source = "OFFLINE_QR_SCAN"
+
+        if not visitor_full_name:
+            raise VisitorValidationError("visitor_full_name is required")
+
+        valid_from_utc = (
+            _ensure_aware_utc(payload.valid_from) if payload.valid_from is not None else now_utc
+        )
+        valid_until_utc = (
+            _ensure_aware_utc(payload.valid_until)
+            if payload.valid_until is not None
+            else valid_from_utc + timedelta(hours=12)
+        )
+        if valid_until_utc <= valid_from_utc:
+            raise VisitorValidationError("valid_until must be strictly after valid_from")
+        if (valid_until_utc - valid_from_utc) > timedelta(hours=24):
+            raise VisitorValidationError("Daily visitor pass validity cannot exceed 24 hours")
+
+        host = await self._get_identity_or_404(session, payload.host_identity_id, "Host")
+        self._assert_identity_active(host, label="Host", today_ist=now_ist)
+
+        escort: IdentityProfile | None = None
+        if (
+            payload.assigned_zone is SecurityZone.TECHNICAL_RED
+            and payload.escort_identity_id is None
+        ):
+            raise VisitorValidationError(
+                "TECHNICAL_RED visitor passes require an active escort_identity_id"
+            )
+        if payload.escort_identity_id is not None:
+            escort = await self._get_identity_or_404(
+                session,
+                payload.escort_identity_id,
+                "Escort",
+            )
+            self._assert_identity_active(escort, label="Escort", today_ist=now_ist)
+
+        pass_id = uuid4()
+        assigned_card: RfidCardInventory | None = None
+        if payload.rfid_card_number is not None:
+            card = (
+                await session.execute(
+                    select(RfidCardInventory)
+                    .where(RfidCardInventory.card_number == payload.rfid_card_number)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if card is None:
+                raise VisitorNotFoundError(
+                    f"RFID card #{payload.rfid_card_number:03d} is not seeded"
+                )
+            if card.status is not RfidCardStatus.AVAILABLE:
+                raise VisitorConflictError(
+                    f"RFID card {card.card_label} is {card.status.value} and cannot be issued"
+                )
+            if not _card_covers_zone(card, payload.assigned_zone):
+                raise VisitorValidationError(
+                    f"RFID card {card.card_label} ({card.allowed_zone.value}) is not authorized "
+                    f"for zone {payload.assigned_zone.value}"
+                )
+            claim_stmt = (
+                update(RfidCardInventory)
+                .where(
+                    RfidCardInventory.card_number == card.card_number,
+                    RfidCardInventory.status == RfidCardStatus.AVAILABLE,
+                )
+                .values(
+                    status=RfidCardStatus.ISSUED,
+                    current_visitor_pass_id=pass_id,
+                    updated_at=now_utc,
+                )
+                .returning(RfidCardInventory.card_number)
+            )
+            claimed_card_num = (await session.execute(claim_stmt)).scalar_one_or_none()
+            if claimed_card_num is None:
+                raise VisitorConflictError(f"RFID card {card.card_label} was claimed concurrently")
+            await session.refresh(card)
+            assigned_card = card
+
+        visitor_photo_encrypted = (
+            self._vault.encrypt_str(photo_b64, aad_context=f"visitor_photo:{pass_id}")
+            if photo_b64 is not None
+            else None
+        )
+        pass_number = await self._allocate_pass_number(session, now_ist)
+        stamp_dict = scrub_value(approver_stamp.model_dump(mode="json"))
+
+        visitor_pass = VisitorPass(
+            id=pass_id,
+            pass_number=pass_number,
+            visitor_full_name=visitor_full_name,
+            visitor_phone=payload.visitor_phone,
+            locality_summary=locality_summary,
+            id_verification_source=verification_source,
+            id_redaction_status=REDACTED_MARKER,
+            visitor_photo_encrypted=visitor_photo_encrypted,
+            assigned_zone=payload.assigned_zone,
+            granular_subzones=list(payload.granular_subzones),
+            host_identity_id=host.id,
+            host_quarter_or_unit=payload.host_quarter_or_unit,
+            escort_identity_id=escort.id if escort is not None else None,
+            rfid_card_number=assigned_card.card_number if assigned_card is not None else None,
+            purpose_of_visit=payload.purpose_of_visit,
+            checked_in_gate_id=payload.checked_in_gate_id,
+            valid_from=valid_from_utc,
+            valid_until=valid_until_utc,
+            status=VisitorPassStatus.CHECKED_IN_ACTIVE,
+            created_approver_stamp=stamp_dict,
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        session.add(visitor_pass)
+        await session.flush()
+
+        lineage = ApprovalLineageSummary(
+            created_approval=approver_stamp,
+            sponsor_service_no=host.service_or_emp_no or host.display_pass_code,
+            sponsor_full_name=host.full_name,
+        )
+        await self._tx_logger.record_gate_transaction(
+            session,
+            event_time=now_utc,
+            device_serial=approver_stamp.device_serial,
+            device_display_name=approver_stamp.device_display_name,
+            gate_id=payload.checked_in_gate_id,
+            device_pin=assigned_card.card_number if assigned_card is not None else 0,
+            verify_method=(
+                VerificationMethod.RFID_CARD
+                if assigned_card is not None
+                else approver_stamp.verify_method
+            ),
+            decision=PunchDecision.ACCEPTED_IN,
+            resulting_presence=PresenceState.INSIDE,
+            identity_id=None,
+            service_no_snapshot=visitor_pass.pass_number,
+            full_name_snapshot=visitor_pass.visitor_full_name,
+            category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
+            approver_lineage=lineage,
+        )
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="VISITOR_PASS_ISSUED",
+            target_type="visitor_passes",
+            target_id=visitor_pass.pass_number,
+            after_state=_visitor_audit_snapshot(visitor_pass),
+            approver_stamp=approver_stamp,
+        )
+        await session.commit()
+        return await self._build_visitor_response(
+            session,
+            visitor_pass,
+            host=host,
+            escort=escort,
+            card=assigned_card,
+        )
+
+    async def list_visitor_passes(
+        self,
+        session: AsyncSession,
+        *,
+        status: VisitorPassStatus | None = None,
+        assigned_zone: SecurityZone | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> list[VisitorPassResponse]:
+        """List visitor passes with ApprovalLineage, host, escort, and RFID details."""
+        stmt = select(VisitorPass)
+        if status is not None:
+            stmt = stmt.where(VisitorPass.status == status)
+        if assigned_zone is not None:
+            stmt = stmt.where(VisitorPass.assigned_zone == assigned_zone)
+        stmt = (
+            stmt.order_by(VisitorPass.created_at.desc(), VisitorPass.pass_number.desc())
+            .limit(limit)
+            .offset(offset)
+        )
+        rows = (await session.execute(stmt)).scalars().all()
+        return [await self._build_visitor_response(session, row) for row in rows]
+
+    async def get_visitor_pass(
+        self,
+        session: AsyncSession,
+        pass_id: UUID,
+    ) -> VisitorPassResponse:
+        """Fetch a single visitor pass with ApprovalLineage, host, escort, and print summary."""
+        visitor_pass = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == pass_id).limit(1))
+        ).scalar_one_or_none()
+        if visitor_pass is None:
+            raise VisitorNotFoundError(f"Visitor pass {pass_id} not found")
+        return await self._build_visitor_response(session, visitor_pass)
+
+    async def checkout_visitor_pass(
+        self,
+        session: AsyncSession,
+        *,
+        pass_id: UUID,
+        payload: VisitorPassCheckoutRequest,
+        principal: OperatorPrincipal,
+    ) -> VisitorPassResponse:
+        """Close an active visitor pass, log ACCEPTED_OUT, and atomically return RFID card."""
+        visitor_pass = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == pass_id).limit(1))
+        ).scalar_one_or_none()
+        if visitor_pass is None:
+            raise VisitorNotFoundError(f"Visitor pass {pass_id} not found")
+        if visitor_pass.status not in {
+            VisitorPassStatus.CHECKED_IN_ACTIVE,
+            VisitorPassStatus.OVERSTAY_ALERT,
+        }:
+            raise VisitorConflictError(
+                f"Visitor pass {visitor_pass.pass_number} is {visitor_pass.status.value} "
+                "and cannot be checked out"
+            )
+
+        now_utc = datetime.now(UTC)
+        before_state = _visitor_audit_snapshot(visitor_pass)
+        checkout_gate = payload.checked_out_gate_id or visitor_pass.checked_in_gate_id
+        device_serial = payload.device_serial or "GATE-SENTRY-DESK"
+
+        visitor_pass.status = VisitorPassStatus.CHECKED_OUT_CLOSED
+        visitor_pass.checked_out_at = now_utc
+        visitor_pass.checked_out_gate_id = checkout_gate
+        visitor_pass.updated_at = now_utc
+
+        if visitor_pass.rfid_card_number is not None:
+            await session.execute(
+                update(RfidCardInventory)
+                .where(
+                    RfidCardInventory.card_number == visitor_pass.rfid_card_number,
+                    RfidCardInventory.status == RfidCardStatus.ISSUED,
+                    RfidCardInventory.current_visitor_pass_id == visitor_pass.id,
+                )
+                .values(
+                    status=RfidCardStatus.AVAILABLE,
+                    current_visitor_pass_id=None,
+                    updated_at=now_utc,
+                )
+            )
+
+        await self._tx_logger.record_gate_transaction(
+            session,
+            event_time=now_utc,
+            device_serial=device_serial,
+            device_display_name=f"Sentry Checkout ({checkout_gate})",
+            gate_id=checkout_gate,
+            device_pin=visitor_pass.rfid_card_number or 0,
+            verify_method=(
+                VerificationMethod.RFID_CARD
+                if visitor_pass.rfid_card_number is not None
+                else VerificationMethod.SENTRY_OVERRIDE_BIO
+            ),
+            decision=PunchDecision.ACCEPTED_OUT,
+            resulting_presence=PresenceState.OUTSIDE,
+            identity_id=None,
+            service_no_snapshot=visitor_pass.pass_number,
+            full_name_snapshot=visitor_pass.visitor_full_name,
+            category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
+        )
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="VISITOR_PASS_CHECKED_OUT",
+            target_type="visitor_passes",
+            target_id=visitor_pass.pass_number,
+            before_state=before_state,
+            after_state={
+                **_visitor_audit_snapshot(visitor_pass),
+                "checked_out_gate_id": checkout_gate,
+                "notes": payload.notes,
+            },
+        )
+        await session.commit()
+        return await self._build_visitor_response(session, visitor_pass)
+
+    async def record_breathalyzer_check(
+        self,
+        session: AsyncSession,
+        *,
+        payload: BreathalyzerCheckCreateRequest,
+        principal: OperatorPrincipal,
+    ) -> BreathalyzerCheckResponse:
+        """Record a Breathalyzer test and auto-suspend gate clearance on fail/refusal."""
+        now_utc = datetime.now(UTC)
+        now_ist = now_utc.astimezone(_IST_TZ)
+        checked_at = _ensure_aware_utc(payload.checked_at) if payload.checked_at else now_utc
+        conducted_by = payload.conducted_by_service_no or principal.service_no
+
+        identity: IdentityProfile | None = None
+        visitor_pass: VisitorPass | None = None
+        if payload.subject_identity_id is not None:
+            identity = await self._get_identity_or_404(
+                session,
+                payload.subject_identity_id,
+                "Subject",
+            )
+            subject_code = identity.display_pass_code
+            target_type = "identities"
+        elif payload.subject_visitor_pass_id is not None:
+            visitor_pass = (
+                await session.execute(
+                    select(VisitorPass)
+                    .where(VisitorPass.id == payload.subject_visitor_pass_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if visitor_pass is None:
+                raise VisitorNotFoundError(
+                    f"Subject visitor pass {payload.subject_visitor_pass_id} not found"
+                )
+            subject_code = visitor_pass.pass_number
+            target_type = "visitor_passes"
+        else:  # pragma: no cover - schema guarded
+            raise VisitorValidationError("Subject identity or visitor pass is required")
+
+        auto_suspend = payload.bac_mg_per_100ml > 0.0 or payload.result in {
+            BreathalyzerResult.FAIL_POSITIVE_BAC,
+            BreathalyzerResult.REFUSED_TEST,
+        }
+
+        edge_directives: list[EdgeDeviceSyncDirective] = []
+        subject_new_status: str | None = None
+        subject_status_reason: str | None = None
+        before_state: dict[str, Any] = {}
+
+        if identity is not None:
+            before_state = {
+                "subject_code": identity.display_pass_code,
+                "status": identity.status.value,
+                "status_reason": identity.status_reason,
+            }
+            if auto_suspend:
+                if identity.status is IdentityStatus.ACTIVE:
+                    identity.status = IdentityStatus.SUSPENDED
+                    identity.status_reason = StatusTransitionReason.FAILED_BA_CHECK.value
+                    identity.status_changed_at = now_ist
+                    identity.updated_at = now_utc
+                    edge_directives = await self._build_delete_directives_for_identity(
+                        session,
+                        identity,
+                    )
+                subject_new_status = identity.status.value
+                subject_status_reason = identity.status_reason
+            else:
+                subject_new_status = identity.status.value
+                subject_status_reason = identity.status_reason
+        elif visitor_pass is not None:
+            before_state = {
+                "subject_code": visitor_pass.pass_number,
+                "status": visitor_pass.status.value,
+                "rfid_card_number": visitor_pass.rfid_card_number,
+            }
+            if auto_suspend:
+                if visitor_pass.status in {
+                    VisitorPassStatus.CHECKED_IN_ACTIVE,
+                    VisitorPassStatus.OVERSTAY_ALERT,
+                }:
+                    visitor_pass.status = VisitorPassStatus.REVOKED
+                    visitor_pass.updated_at = now_utc
+                    if visitor_pass.rfid_card_number is not None:
+                        await session.execute(
+                            update(RfidCardInventory)
+                            .where(
+                                RfidCardInventory.card_number == visitor_pass.rfid_card_number,
+                                RfidCardInventory.status == RfidCardStatus.ISSUED,
+                                RfidCardInventory.current_visitor_pass_id == visitor_pass.id,
+                            )
+                            .values(
+                                status=RfidCardStatus.AVAILABLE,
+                                current_visitor_pass_id=None,
+                                updated_at=now_utc,
+                            )
+                        )
+                subject_new_status = visitor_pass.status.value
+                subject_status_reason = StatusTransitionReason.FAILED_BA_CHECK.value
+            else:
+                subject_new_status = visitor_pass.status.value
+
+        check = BreathalyzerCheck(
+            checked_at=checked_at,
+            gate_id=payload.gate_id,
+            device_serial=payload.device_serial,
+            analyzer_serial_no=payload.analyzer_serial_no,
+            subject_identity_id=payload.subject_identity_id,
+            subject_visitor_pass_id=payload.subject_visitor_pass_id,
+            bac_mg_per_100ml=payload.bac_mg_per_100ml,
+            result=payload.result,
+            auto_suspended_access=auto_suspend,
+            conducted_by_service_no=conducted_by,
+            notes=payload.notes,
+        )
+        session.add(check)
+        await session.flush()
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type=(
+                "BREATHALYZER_FAILED_AUTO_SUSPEND" if auto_suspend else "BREATHALYZER_PASS_RECORDED"
+            ),
+            target_type=target_type,
+            target_id=subject_code,
+            before_state=before_state,
+            after_state={
+                "check_id": str(check.id),
+                "gate_id": check.gate_id,
+                "analyzer_serial_no": check.analyzer_serial_no,
+                "bac_mg_per_100ml": check.bac_mg_per_100ml,
+                "result": check.result.value,
+                "auto_suspended_access": check.auto_suspended_access,
+                "subject_new_status": subject_new_status,
+                "subject_status_reason": subject_status_reason,
+                "edge_directive_count": len(edge_directives),
+            },
+        )
+        await session.commit()
+
+        return BreathalyzerCheckResponse(
+            id=check.id,
+            checked_at=_ensure_aware_utc(check.checked_at),
+            gate_id=check.gate_id,
+            device_serial=check.device_serial,
+            analyzer_serial_no=check.analyzer_serial_no,
+            subject_identity_id=check.subject_identity_id,
+            subject_visitor_pass_id=check.subject_visitor_pass_id,
+            bac_mg_per_100ml=check.bac_mg_per_100ml,
+            result=check.result,
+            auto_suspended_access=check.auto_suspended_access,
+            conducted_by_service_no=check.conducted_by_service_no,
+            notes=check.notes,
+            subject_new_status=subject_new_status,
+            subject_status_reason=subject_status_reason,
+            edge_directives=edge_directives,
+        )

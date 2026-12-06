@@ -1,10 +1,31 @@
 """Shared pytest fixtures for afs-sulur unit tests."""
 
+from collections.abc import Callable
+from functools import lru_cache
 from zoneinfo import ZoneInfo
 
 import pytest
+from argon2 import PasswordHasher
 
 from core_server.config import Settings
+
+_TEST_FAST_PASSWORD_HASHER = PasswordHasher(time_cost=1, memory_cost=1024, parallelism=1)
+
+
+@lru_cache(maxsize=64)
+def fast_test_password_hash(password: str) -> str:
+    """Compute and cache a test-only low-cost Argon2id PHC hash for fast test fixtures.
+
+    Production PasswordHasher() defaults in ``auth_rbac.py`` remain untouched;
+    ``verify_password()`` verifies this PHC hash directly using its embedded parameters.
+    """
+    return _TEST_FAST_PASSWORD_HASHER.hash(password)
+
+
+@pytest.fixture(scope="session")
+def fast_password_hasher() -> Callable[[str], str]:
+    """Session-scoped helper returning cached test-only Argon2id password hashes."""
+    return fast_test_password_hash
 
 
 @pytest.fixture

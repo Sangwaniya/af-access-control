@@ -155,6 +155,7 @@ class StatusTransitionReason(StrEnum):
     PASS_RENEWED = "PASS_RENEWED"  # noqa: S105
     SPONSOR_REINSTATED = "SPONSOR_REINSTATED"
     MANUAL_REINSTATEMENT = "MANUAL_REINSTATEMENT"
+    FAILED_BA_CHECK = "FAILED_BA_CHECK"
 
 
 class EdgeSyncAction(StrEnum):
@@ -162,6 +163,58 @@ class EdgeSyncAction(StrEnum):
 
     UPSERT_USERINFO = "UPSERT_USERINFO"
     DELETE_USERINFO = "DELETE_USERINFO"
+
+
+class BiometricCredentialKind(StrEnum):
+    """Enrolled biometric template or reference photo kind bound to an IdentityProfile."""
+
+    VISIBLE_FACE_BIODATA = "VISIBLE_FACE_BIODATA"
+    VISIBLE_FACE_BIOPHOTO = "VISIBLE_FACE_BIOPHOTO"
+    FINGERPRINT_TMP = "FINGERPRINT_TMP"
+    USER_REFERENCE_PIC = "USER_REFERENCE_PIC"
+
+
+class SecurityZone(StrEnum):
+    """Station security zones governing visitor escort and RFID card color rules."""
+
+    DOMESTIC_GREEN = "DOMESTIC_GREEN"
+    SCHOOL_AMBER = "SCHOOL_AMBER"
+    TECHNICAL_RED = "TECHNICAL_RED"
+
+
+class RfidCardColorBatch(StrEnum):
+    """Physical color-coded card batch across the 200-card visitor RFID pool."""
+
+    PINK_DOMESTIC = "PINK_DOMESTIC"
+    AMBER_SCHOOL = "AMBER_SCHOOL"
+    RED_TECHNICAL = "RED_TECHNICAL"
+    BLUE_SPECIAL = "BLUE_SPECIAL"
+
+
+class RfidCardStatus(StrEnum):
+    """Lifecycle status of an individual serialized physical visitor RFID card."""
+
+    AVAILABLE = "AVAILABLE"
+    ISSUED = "ISSUED"
+    LOST_BLACKLISTED = "LOST_BLACKLISTED"
+    DAMAGED_RETIRED = "DAMAGED_RETIRED"
+
+
+class VisitorPassStatus(StrEnum):
+    """Lifecycle state of an issued daily visitor pass."""
+
+    CHECKED_IN_ACTIVE = "CHECKED_IN_ACTIVE"
+    CHECKED_OUT_CLOSED = "CHECKED_OUT_CLOSED"
+    OVERSTAY_ALERT = "OVERSTAY_ALERT"
+    REVOKED = "REVOKED"
+
+
+class BreathalyzerResult(StrEnum):
+    """Outcome classification of a gate Breathalyzer (BA Check) test."""
+
+    PASS_ZERO_BAC = "PASS_ZERO_BAC"  # noqa: S105
+    FAIL_POSITIVE_BAC = "FAIL_POSITIVE_BAC"
+    REFUSED_TEST = "REFUSED_TEST"
 
 
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
