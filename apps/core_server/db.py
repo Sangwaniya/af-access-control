@@ -3,8 +3,10 @@
 import asyncio
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
+from typing import cast
 
 import redis.asyncio as aioredis
+from fastapi import Request
 from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.exc import SQLAlchemyError
@@ -16,6 +18,9 @@ from sqlalchemy.ext.asyncio import (
 )
 
 from core_server.config import Settings
+from core_server.models.base import Base
+
+__all__ = ["Base", "InfraHealthStatus", "InfraManager", "get_db_session"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -43,8 +48,8 @@ class InfraManager:
         self.valkey: aioredis.Redis[str] = aioredis.from_url(
             settings.VALKEY_URL,
             decode_responses=True,
-            socket_connect_timeout=1.5,
-            socket_timeout=1.5,
+            socket_connect_timeout=0.5,
+            socket_timeout=0.5,
         )
 
     async def ping_postgres(self, timeout_sec: float = 1.5) -> bool:
@@ -87,3 +92,10 @@ class InfraManager:
         await self.engine.dispose()
         # types-redis 4.6 stubs omit aclose(), which replaced deprecated close() in redis>=5.0.1.
         await self.valkey.aclose()  # type: ignore[attr-defined]
+
+
+async def get_db_session(request: Request) -> AsyncIterator[AsyncSession]:
+    """FastAPI dependency yielding an async SQLAlchemy session from app state."""
+    infra = cast(InfraManager, request.app.state.infra)
+    async with infra.session_factory() as db_session:
+        yield db_session

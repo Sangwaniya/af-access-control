@@ -5,10 +5,19 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, Response
 
+from core_server.api.access_windows import router as access_windows_router
+from core_server.api.audit import router as audit_router
+from core_server.api.auth import router as auth_router
+from core_server.api.devices import router as devices_router
 from core_server.api.health import router as health_router
 from core_server.config import Settings, get_settings
 from core_server.db import InfraManager
 from core_server.logging_guard import configure_logging
+from core_server.security.approver_stamp import ApproverTicketManager
+from core_server.security.auth_rbac import TokenService
+from core_server.security.crypto_vault import CryptoVault
+from core_server.services.audit_service import AuditService
+from core_server.services.transaction_logger import TransactionLogger
 
 
 def create_app(
@@ -22,10 +31,25 @@ def create_app(
     owns_infra = infra is None
     resolved_infra = infra or InfraManager(resolved_settings)
 
+    vault = CryptoVault.from_settings(resolved_settings)
+    token_service = TokenService.from_settings(resolved_settings)
+    valkey_client = getattr(resolved_infra, "valkey", None)
+    approver_manager = ApproverTicketManager.from_settings(
+        resolved_settings,
+        valkey=valkey_client,
+    )
+    audit_service = AuditService(vault)
+    tx_logger = TransactionLogger(vault)
+
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         application.state.settings = resolved_settings
         application.state.infra = resolved_infra
+        application.state.vault = vault
+        application.state.token_service = token_service
+        application.state.approver_manager = approver_manager
+        application.state.audit_service = audit_service
+        application.state.tx_logger = tx_logger
         try:
             yield
         finally:
@@ -39,6 +63,11 @@ def create_app(
     )
     application.state.settings = resolved_settings
     application.state.infra = resolved_infra
+    application.state.vault = vault
+    application.state.token_service = token_service
+    application.state.approver_manager = approver_manager
+    application.state.audit_service = audit_service
+    application.state.tx_logger = tx_logger
 
     @application.middleware("http")
     async def enforce_offline_security_headers(
@@ -52,6 +81,10 @@ def create_app(
         return response
 
     application.include_router(health_router)
+    application.include_router(auth_router)
+    application.include_router(devices_router)
+    application.include_router(access_windows_router)
+    application.include_router(audit_router)
     return application
 
 

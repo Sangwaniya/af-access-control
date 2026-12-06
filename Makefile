@@ -1,23 +1,25 @@
 ifeq ($(OS),Windows_NT)
-	PYTHON := $(if $(wildcard .venv/Scripts/python.exe),.venv\Scripts\python.exe,python)
+	VENV_PYTHON := .venv/Scripts/python.exe
+	PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),python)
 else
-	PYTHON := $(if $(wildcard .venv/bin/python),.venv/bin/python,python3)
+	VENV_PYTHON := .venv/bin/python
+	PYTHON := $(if $(wildcard $(VENV_PYTHON)),$(VENV_PYTHON),python3)
 endif
 
 .PHONY: lint typecheck secscan test verify infra-up infra-down
 
 lint:
-	$(PYTHON) -m ruff check apps packages simulators tests
-	$(PYTHON) -m ruff format --check apps packages simulators tests
+	"$(PYTHON)" -m ruff check apps packages simulators tests
+	"$(PYTHON)" -m ruff format --check apps packages simulators tests
 
 typecheck:
-	$(PYTHON) -m mypy apps packages simulators tests
+	"$(PYTHON)" -m mypy apps packages simulators tests
 
 secscan:
-	$(PYTHON) -m bandit -r apps packages simulators -ll
+	"$(PYTHON)" -m bandit -r apps packages simulators -ll
 
 test:
-	$(PYTHON) -m pytest
+	"$(PYTHON)" -m pytest
 
 verify: lint typecheck secscan test
 

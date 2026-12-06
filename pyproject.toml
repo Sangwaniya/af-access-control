@@ -28,6 +28,7 @@ dev = [
     "pytest>=8.3.0",
     "pytest-asyncio>=0.24.0",
     "pytest-cov>=6.0.0",
+    "aiosqlite>=0.20.0",
     "ruff>=0.8.0",
     "mypy>=1.13.0",
     "bandit>=1.7.10",
@@ -65,4 +66,11 @@ explicit_package_bases = true
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
-addopts = "--cov=apps --cov=packages --cov=simulators --cov-report=term-missing --cov-fail-under=90"
+filterwarnings = [
+    "error",
+    "ignore:The opentelemetry\\._logs module is deprecated:DeprecationWarning:fastapi\\.telemetry\\._api",
+]
+addopts = "--cov=apps --cov=packages --cov=simulators --cov-report=term-missing --cov-fail-under=92"
+
+[tool.coverage.run]
+concurrency = ["greenlet", "thread"]
