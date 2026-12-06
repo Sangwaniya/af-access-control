@@ -23,6 +23,7 @@ from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.vehicle_service import reinstate_owner_vehicles_in_session
 from shared_contracts.enums import (
     DeviceOperationalMode,
     EnrollmentModule,
@@ -1076,7 +1077,15 @@ class IdentityService:
             identity.pv_valid_until = payload.pv_valid_until
 
         identity.last_renewal_approver_stamp = scrub_value(approver_stamp.model_dump(mode="json"))
-        identity.updated_at = datetime.now(UTC)
+        now_utc = datetime.now(UTC)
+        identity.updated_at = now_utc
+        if identity.status is IdentityStatus.ACTIVE and identity.valid_until >= today_ist:
+            await reinstate_owner_vehicles_in_session(
+                session,
+                owner_identity_id=identity.id,
+                today_ist=today_ist,
+                now_utc=now_utc,
+            )
 
         await self._audit_service.record_event(
             session,

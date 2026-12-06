@@ -15,12 +15,14 @@ from shared_contracts.enums import (
     MODULE_ALLOWED_CATEGORIES,
     BiometricCredentialKind,
     BreathalyzerResult,
+    ComplianceAlertTier,
     DeviceDockState,
     DeviceOperationalMode,
     EdgeSyncAction,
     EnrollmentModule,
     IdentityStatus,
     LaneType,
+    PlateFormat,
     PoliceVerificationStatus,
     PresenceState,
     PunchDecision,
@@ -31,6 +33,9 @@ from shared_contracts.enums import (
     SponsorType,
     StationCategory,
     SystemRole,
+    VehicleCategory,
+    VehicleDocKind,
+    VehicleStatus,
     VerificationMethod,
     VisitorPassStatus,
 )
@@ -1666,3 +1671,324 @@ def evaluate_bidirectional_direction(
     if current_state is PresenceState.OUTSIDE:
         return (PunchDecision.ACCEPTED_IN, PresenceState.INSIDE)
     return (PunchDecision.ACCEPTED_OUT, PresenceState.OUTSIDE)
+
+
+class CertificateComplianceItem(_ImmutableContract):
+    """Per-certificate expiry evaluation badge for 22-inch Sentry UI and 55-inch TV."""
+
+    doc_kind: VehicleDocKind
+    document_number: str | None = None
+    expiry_date: date | None = None
+    days_remaining: int | None = None
+    is_exempt: bool = False
+    tier: ComplianceAlertTier
+
+
+class VehicleComplianceReport(_ImmutableContract):
+    """Deterministic 3-tier (GREEN / YELLOW / RED) vehicle compliance assessment."""
+
+    as_of_date: date
+    horizon_date: date
+    alert_tier: ComplianceAlertTier
+    primary_reason: str
+    sentry_halt_required: bool
+    certificate_statuses: list[CertificateComplianceItem] = Field(default_factory=list)
+
+
+class GateLedVehicleBannerPayload(_ImmutableContract):
+    """Single ready-to-render HDMI-2 55-inch Smart TV gate vehicle banner payload."""
+
+    gate_id: str
+    scanned_at: datetime
+    plate_display: str
+    plate_format: PlateFormat
+    alert_tier: ComplianceAlertTier
+    primary_reason: str
+    headline_banner: str
+    owner_summary: str | None = None
+    vehicle_pass_code: str | None = None
+    certificate_badges: list[CertificateComplianceItem] = Field(default_factory=list)
+    movement_decision: PunchDecision
+    resulting_presence: PresenceState | None = None
+    sentry_halt_required: bool
+
+
+class VehicleEnrollRequest(_ImmutableContract):
+    """Sponsor-linked vehicle enrollment (.C1/.C2) with mandatory certificate tracking."""
+
+    owner_identity_id: UUID
+    plate_number: str = Field(min_length=4, max_length=32)
+    plate_format: PlateFormat | None = None
+    vehicle_category: VehicleCategory
+    make_model: str
+    color: str
+    station_permit_no: str | None = None
+    rfid_tag_uid: str | None = None
+    rc_number: str | None = None
+    rc_expiry: date | None = None
+    dl_number: str | None = None
+    dl_holder_name: str | None = None
+    dl_expiry: date | None = None
+    insurance_policy_no: str | None = None
+    insurance_provider: str | None = None
+    insurance_expiry: date | None = None
+    puc_number: str | None = None
+    puc_expiry: date | None = None
+    exempt_documents: list[VehicleDocKind] | None = None
+    permit_valid_from: date
+    permit_valid_until: date
+
+    @field_validator("plate_number", "make_model", "color")
+    @classmethod
+    def _validate_req_vehicle_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+    @field_validator(
+        "station_permit_no",
+        "rfid_tag_uid",
+        "rc_number",
+        "dl_number",
+        "dl_holder_name",
+        "insurance_policy_no",
+        "insurance_provider",
+        "puc_number",
+    )
+    @classmethod
+    def _validate_opt_vehicle_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_vehicle_enrollment(self) -> "VehicleEnrollRequest":
+        _validate_validity_dates(
+            self.permit_valid_from,
+            self.permit_valid_until,
+            max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+        )
+        if self.vehicle_category is VehicleCategory.MILITARY_SERVICE_VEHICLE:
+            if self.exempt_documents is None:
+                object.__setattr__(
+                    self,
+                    "exempt_documents",
+                    [VehicleDocKind.PUC, VehicleDocKind.INSURANCE],
+                )
+            else:
+                deduped = list(dict.fromkeys(self.exempt_documents))
+                object.__setattr__(self, "exempt_documents", deduped)
+        else:
+            if self.exempt_documents:
+                raise ValueError(
+                    "Only MILITARY_SERVICE_VEHICLE registrations may exempt certificates"
+                )
+            object.__setattr__(self, "exempt_documents", [])
+        return self
+
+
+class VehicleDocumentsUpdateRequest(_ImmutableContract):
+    """Partial certificate or permit renewal payload preserving created_approver_stamp."""
+
+    rc_number: str | None = None
+    rc_expiry: date | None = None
+    dl_number: str | None = None
+    dl_holder_name: str | None = None
+    dl_expiry: date | None = None
+    insurance_policy_no: str | None = None
+    insurance_provider: str | None = None
+    insurance_expiry: date | None = None
+    puc_number: str | None = None
+    puc_expiry: date | None = None
+    station_permit_no: str | None = None
+    permit_valid_from: date | None = None
+    permit_valid_until: date | None = None
+    rfid_tag_uid: str | None = None
+    exempt_documents: list[VehicleDocKind] | None = None
+
+    @field_validator(
+        "rc_number",
+        "dl_number",
+        "dl_holder_name",
+        "insurance_policy_no",
+        "insurance_provider",
+        "puc_number",
+        "station_permit_no",
+        "rfid_tag_uid",
+    )
+    @classmethod
+    def _validate_opt_doc_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_non_empty_and_dates(self) -> "VehicleDocumentsUpdateRequest":
+        has_any = any(
+            getattr(self, field_name) is not None for field_name in type(self).model_fields
+        )
+        if not has_any:
+            raise ValueError("At least one vehicle document or permit field must be provided")
+        if self.permit_valid_from is not None and self.permit_valid_until is not None:
+            _validate_validity_dates(
+                self.permit_valid_from,
+                self.permit_valid_until,
+                max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+            )
+        if self.exempt_documents is not None:
+            object.__setattr__(
+                self,
+                "exempt_documents",
+                list(dict.fromkeys(self.exempt_documents)),
+            )
+        return self
+
+
+class VehicleBlacklistRequest(_ImmutableContract):
+    """Toggle vehicle blacklist or manual suspension status with mandatory DPDP-safe reason."""
+
+    is_blacklisted: bool | None = None
+    target_status: (
+        Literal[
+            VehicleStatus.BLACKLISTED,
+            VehicleStatus.SUSPENDED,
+            VehicleStatus.ACTIVE,
+        ]
+        | None
+    ) = None
+    reason: str = Field(min_length=3, max_length=240)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason")
+        if len(normalized) < 3:
+            raise ValueError("reason must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason")
+
+    @model_validator(mode="after")
+    def _normalize_toggle_targets(self) -> "VehicleBlacklistRequest":
+        if self.target_status is None and self.is_blacklisted is None:
+            object.__setattr__(self, "is_blacklisted", True)
+            object.__setattr__(self, "target_status", VehicleStatus.BLACKLISTED)
+        elif self.target_status is None:
+            resolved = VehicleStatus.BLACKLISTED if self.is_blacklisted else VehicleStatus.ACTIVE
+            object.__setattr__(self, "target_status", resolved)
+        elif self.is_blacklisted is None:
+            object.__setattr__(
+                self,
+                "is_blacklisted",
+                self.target_status is VehicleStatus.BLACKLISTED,
+            )
+        else:
+            if self.target_status is VehicleStatus.BLACKLISTED and not self.is_blacklisted:
+                raise ValueError("target_status BLACKLISTED requires is_blacklisted=True")
+            if self.target_status is not VehicleStatus.BLACKLISTED and self.is_blacklisted:
+                raise ValueError(
+                    f"target_status {self.target_status.value} conflicts with is_blacklisted=True"
+                )
+        return self
+
+
+class VehicleDetailResponse(_ResponseContract):
+    """Complete vehicle record with ApprovalLineage, owner summary, and live compliance."""
+
+    id: UUID
+    vehicle_pass_code: str
+    plate_number_normalized: str
+    plate_format: PlateFormat
+    owner_identity_id: UUID
+    owner_display_pass_code: str
+    owner_service_or_emp_no: str | None
+    owner_full_name: str
+    owner_rank_or_title: str | None
+    owner_status: IdentityStatus
+    vehicle_category: VehicleCategory
+    make_model: str
+    color: str
+    station_permit_no: str | None
+    rfid_tag_uid: str | None
+    rc_number: str | None
+    rc_expiry: date | None
+    dl_number: str | None
+    dl_holder_name: str | None
+    dl_expiry: date | None
+    insurance_policy_no: str | None
+    insurance_provider: str | None
+    insurance_expiry: date | None
+    puc_number: str | None
+    puc_expiry: date | None
+    exempt_documents: list[str]
+    permit_valid_from: date
+    permit_valid_until: date
+    status: VehicleStatus
+    status_reason: str | None
+    is_blacklisted: bool
+    blacklist_reason: str | None
+    presence_state: PresenceState
+    last_accepted_scan_at: datetime | None
+    last_gate_id: str | None
+    approval_lineage: ApprovalLineageSummary
+    compliance_report: VehicleComplianceReport
+    created_at: datetime
+    updated_at: datetime
+
+
+class AnprScanEventRequest(_ImmutableContract):
+    """RTX 3050 Edge ANPR / Sentry manual plate scan contract."""
+
+    raw_plate_text: str = Field(min_length=1, max_length=64)
+    gate_id: str
+    lane_type: LaneType = LaneType.FOUR_WHEELER
+    camera_id: str | None = None
+    ocr_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    scanned_at: datetime | None = None
+    duplicate_cooldown_sec: int = Field(default=60, ge=0, le=3600)
+    source_mode: Literal["EDGE_ANPR_GPU", "SENTRY_MANUAL"] = "EDGE_ANPR_GPU"
+
+    @field_validator("raw_plate_text")
+    @classmethod
+    def _validate_raw_plate(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "raw_plate_text"),
+            "raw_plate_text",
+        )
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("camera_id")
+    @classmethod
+    def _validate_camera_id(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "camera_id")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "camera_id")
+
+
+class AnprGateDecisionResponse(_ImmutableContract):
+    """Persisted ANPR gate decision paired with 55-inch Smart TV HDMI-2 banner payload."""
+
+    log_id: UUID
+    scanned_at: datetime
+    gate_id: str
+    lane_type: LaneType
+    camera_id: str | None
+    source_mode: str
+    plate_number_normalized: str
+    plate_format: PlateFormat
+    ocr_confidence: float
+    vehicle_id: UUID | None
+    owner_identity_id: UUID | None
+    alert_tier: ComplianceAlertTier
+    primary_reason: str
+    movement_decision: PunchDecision
+    resulting_presence: PresenceState | None
+    sentry_halt_required: bool
+    compliance_report: VehicleComplianceReport
+    led_banner: GateLedVehicleBannerPayload

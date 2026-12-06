@@ -13,6 +13,7 @@ from core_server.api.devices import router as devices_router
 from core_server.api.health import router as health_router
 from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
+from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
 from core_server.config import Settings, get_settings
 from core_server.db import InfraManager
@@ -27,6 +28,7 @@ from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.vehicle_service import VehicleService
 from core_server.services.visitor_service import VisitorService
 
 
@@ -57,10 +59,15 @@ def create_app(
         tx_logger=tx_logger,
     )
     qr_signer = QrSlipSigner.from_settings(resolved_settings)
+    vehicle_service = VehicleService(
+        allocator=dual_id_allocator,
+        audit_service=audit_service,
+    )
     lifecycle_service = LifecycleService(
         audit_service=audit_service,
         identity_service=identity_service,
         qr_signer=qr_signer,
+        vehicle_service=vehicle_service,
     )
     biometric_vault_service = BiometricVaultService(
         vault=vault,
@@ -85,6 +92,7 @@ def create_app(
         application.state.identity_service = identity_service
         application.state.qr_signer = qr_signer
         application.state.lifecycle_service = lifecycle_service
+        application.state.vehicle_service = vehicle_service
         application.state.biometric_vault_service = biometric_vault_service
         application.state.visitor_service = visitor_service
         try:
@@ -109,6 +117,7 @@ def create_app(
     application.state.identity_service = identity_service
     application.state.qr_signer = qr_signer
     application.state.lifecycle_service = lifecycle_service
+    application.state.vehicle_service = vehicle_service
     application.state.biometric_vault_service = biometric_vault_service
     application.state.visitor_service = visitor_service
 
@@ -129,6 +138,7 @@ def create_app(
     application.include_router(access_windows_router)
     application.include_router(identities_router)
     application.include_router(lifecycle_router)
+    application.include_router(vehicles_router)
     application.include_router(biometrics_router)
     application.include_router(visitors_router)
     application.include_router(audit_router)

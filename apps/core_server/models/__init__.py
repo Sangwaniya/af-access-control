@@ -17,6 +17,7 @@ from core_server.models.transaction import (
     build_monthly_partition_ddl,
     compute_event_uid,
 )
+from core_server.models.vehicle import VehicleGateLog, VehicleRecord
 from core_server.models.visitor_rfid import (
     BreathalyzerCheck,
     RfidCardInventory,
@@ -41,6 +42,8 @@ __all__ = [
     "RfidCardInventory",
     "SchoolStudentGuardianLink",
     "SystemOperator",
+    "VehicleGateLog",
+    "VehicleRecord",
     "VisitorPass",
     "build_monthly_partition_ddl",
     "compute_event_uid",

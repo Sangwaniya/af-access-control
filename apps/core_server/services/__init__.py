@@ -15,6 +15,15 @@ from core_server.services.identity_service import (
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.vehicle_service import (
+    InvalidPlateFormatError,
+    VehicleConflictError,
+    VehicleNotFoundError,
+    VehicleService,
+    VehicleValidationError,
+    evaluate_vehicle_compliance,
+    normalize_indian_and_military_plate,
+)
 from core_server.services.visitor_service import (
     VisitorConflictError,
     VisitorNotFoundError,
@@ -31,13 +40,20 @@ __all__ = [
     "IdentityNotFoundError",
     "IdentityService",
     "IdentityValidationError",
+    "InvalidPlateFormatError",
     "LifecycleService",
     "OfflineQrParseError",
     "TransactionLogger",
+    "VehicleConflictError",
+    "VehicleNotFoundError",
+    "VehicleService",
+    "VehicleValidationError",
     "VisitorConflictError",
     "VisitorNotFoundError",
     "VisitorService",
     "VisitorValidationError",
     "build_biometric_aad_context",
+    "evaluate_vehicle_compliance",
+    "normalize_indian_and_military_plate",
     "parse_offline_visitor_qr",
 ]

@@ -217,6 +217,53 @@ class BreathalyzerResult(StrEnum):
     REFUSED_TEST = "REFUSED_TEST"
 
 
+class PlateFormat(StrEnum):
+    """Normalized Indian civilian, Bharat Series, military broad-arrow, or plant plate format."""
+
+    CIVILIAN_HSRP = "CIVILIAN_HSRP"
+    BHARAT_SERIES = "BHARAT_SERIES"
+    MILITARY_BROAD_ARROW = "MILITARY_BROAD_ARROW"
+    SPECIAL_INSTITUTIONAL = "SPECIAL_INSTITUTIONAL"
+
+
+class VehicleCategory(StrEnum):
+    """Operational vehicle classification governing station compliance rules."""
+
+    TWO_WHEELER = "TWO_WHEELER"
+    FOUR_WHEELER = "FOUR_WHEELER"
+    HEAVY_COMMERCIAL = "HEAVY_COMMERCIAL"
+    SCHOOL_BUS = "SCHOOL_BUS"
+    MILITARY_SERVICE_VEHICLE = "MILITARY_SERVICE_VEHICLE"
+    EMERGENCY_CONVOY = "EMERGENCY_CONVOY"
+
+
+class VehicleStatus(StrEnum):
+    """Lifecycle status of an enrolled station vehicle pass (.C1/.C2)."""
+
+    ACTIVE = "ACTIVE"
+    SUSPENDED = "SUSPENDED"
+    EXPIRED = "EXPIRED"
+    BLACKLISTED = "BLACKLISTED"
+
+
+class VehicleDocKind(StrEnum):
+    """Tracked vehicle compliance certificates and station permit documents."""
+
+    RC = "RC"
+    DL = "DL"
+    INSURANCE = "INSURANCE"
+    PUC = "PUC"
+    STATION_PERMIT = "STATION_PERMIT"
+
+
+class ComplianceAlertTier(StrEnum):
+    """3-tier gate compliance matrix rendered on 22-inch Sentry UI and 55-inch Smart TV."""
+
+    GREEN = "GREEN"
+    YELLOW = "YELLOW"
+    RED = "RED"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

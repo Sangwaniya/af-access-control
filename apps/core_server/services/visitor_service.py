@@ -22,6 +22,7 @@ from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.vehicle_service import cascade_owner_vehicles_in_session
 from shared_contracts.enums import (
     BreathalyzerResult,
     EdgeSyncAction,
@@ -816,6 +817,13 @@ class VisitorService:
                     identity.status_reason = StatusTransitionReason.FAILED_BA_CHECK.value
                     identity.status_changed_at = now_ist
                     identity.updated_at = now_utc
+                    await cascade_owner_vehicles_in_session(
+                        session,
+                        owner_identity_id=identity.id,
+                        owner_display_pass_code=identity.display_pass_code,
+                        new_owner_status=IdentityStatus.SUSPENDED,
+                        now_utc=now_utc,
+                    )
                     edge_directives = await self._build_delete_directives_for_identity(
                         session,
                         identity,

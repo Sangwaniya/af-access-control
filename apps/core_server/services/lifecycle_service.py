@@ -26,6 +26,11 @@ from core_server.services.identity_service import (
     IdentityService,
     IdentityValidationError,
 )
+from core_server.services.vehicle_service import (
+    VehicleService,
+    cascade_owner_vehicles_in_session,
+    reinstate_owner_vehicles_in_session,
+)
 from shared_contracts.enums import (
     EdgeSyncAction,
     IdentityStatus,
@@ -82,10 +87,59 @@ class LifecycleService:
         audit_service: AuditService,
         identity_service: IdentityService,
         qr_signer: QrSlipSigner,
+        vehicle_service: VehicleService | None = None,
     ) -> None:
         self._audit_service = audit_service
         self._identity_service = identity_service
         self._qr_signer = qr_signer
+        self._vehicle_service = vehicle_service
+
+    async def _cascade_owner_vehicles(
+        self,
+        session: AsyncSession,
+        *,
+        owner_identity_id: UUID,
+        owner_display_pass_code: str,
+        new_owner_status: IdentityStatus,
+        now_utc: datetime,
+    ) -> list[str]:
+        if self._vehicle_service is not None:
+            return await self._vehicle_service.cascade_owner_status_change(
+                session,
+                owner_identity_id=owner_identity_id,
+                owner_display_pass_code=owner_display_pass_code,
+                new_owner_status=new_owner_status,
+                now_utc=now_utc,
+            )
+        return await cascade_owner_vehicles_in_session(
+            session,
+            owner_identity_id=owner_identity_id,
+            owner_display_pass_code=owner_display_pass_code,
+            new_owner_status=new_owner_status,
+            now_utc=now_utc,
+        )
+
+    async def _reinstate_owner_vehicles(
+        self,
+        session: AsyncSession,
+        *,
+        owner_identity_id: UUID,
+        today_ist: date,
+        now_utc: datetime,
+    ) -> list[str]:
+        if self._vehicle_service is not None:
+            return await self._vehicle_service.reinstate_owner_vehicles(
+                session,
+                owner_identity_id=owner_identity_id,
+                today_ist=today_ist,
+                now_utc=now_utc,
+            )
+        return await reinstate_owner_vehicles_in_session(
+            session,
+            owner_identity_id=owner_identity_id,
+            today_ist=today_ist,
+            now_utc=now_utc,
+        )
 
     async def _get_identity_or_404(
         self,
@@ -201,6 +255,12 @@ class LifecycleService:
             target,
             EdgeSyncAction.UPSERT_USERINFO,
         )
+        reinstated_vehicles = await self._reinstate_owner_vehicles(
+            session,
+            owner_identity_id=target.id,
+            today_ist=today_ist,
+            now_utc=now_utc,
+        )
         cascaded_children: list[CascadedChildSummary] = []
 
         expected_cascade_reason = (
@@ -229,6 +289,14 @@ class LifecycleService:
             child.status_reason = StatusTransitionReason.SPONSOR_REINSTATED.value
             child.status_changed_at = now_ist
             child.updated_at = now_utc
+            reinstated_vehicles.extend(
+                await self._reinstate_owner_vehicles(
+                    session,
+                    owner_identity_id=child.id,
+                    today_ist=today_ist,
+                    now_utc=now_utc,
+                )
+            )
             cascaded_children.append(
                 CascadedChildSummary(
                     identity_id=child.id,
@@ -260,6 +328,7 @@ class LifecycleService:
                 **_lifecycle_snapshot(target),
                 "reason_note": payload.reason_note,
                 "reinstated_children": [c.display_pass_code for c in cascaded_children],
+                "reinstated_vehicles": reinstated_vehicles,
             },
             approver_stamp=approver_stamp,
         )
@@ -318,6 +387,13 @@ class LifecycleService:
             session,
             target,
             EdgeSyncAction.DELETE_USERINFO,
+        )
+        cascaded_vehicles = await self._cascade_owner_vehicles(
+            session,
+            owner_identity_id=target.id,
+            owner_display_pass_code=target.display_pass_code,
+            new_owner_status=payload.new_status,
+            now_utc=now_utc,
         )
 
         if payload.new_status is IdentityStatus.POSTED_OUT:
@@ -385,6 +461,15 @@ class LifecycleService:
                 child.status_reason = cascade_reason
                 child.status_changed_at = now_ist
                 child.updated_at = now_utc
+                cascaded_vehicles.extend(
+                    await self._cascade_owner_vehicles(
+                        session,
+                        owner_identity_id=child.id,
+                        owner_display_pass_code=child.display_pass_code,
+                        new_owner_status=IdentityStatus.SUSPENDED,
+                        now_utc=now_utc,
+                    )
+                )
 
                 cascaded_children.append(
                     CascadedChildSummary(
@@ -420,6 +505,7 @@ class LifecycleService:
                 **_lifecycle_snapshot(target),
                 "reason_note": payload.reason_note,
                 "cascaded_children": [c.display_pass_code for c in cascaded_children],
+                "cascaded_vehicles": cascaded_vehicles,
                 "spared_multi_sponsor_servants": spared_servants,
             },
             approver_stamp=approver_stamp,
@@ -554,6 +640,7 @@ class LifecycleService:
         expired_profiles = (await session.execute(expired_stmt)).scalars().all()
 
         soft_deleted_codes: list[str] = []
+        cascaded_vehicles: list[str] = []
         edge_directives: list[EdgeDeviceSyncDirective] = []
         for profile in expired_profiles:
             profile.status = IdentityStatus.SOFT_DELETED
@@ -561,6 +648,15 @@ class LifecycleService:
             profile.status_changed_at = now_ist
             profile.updated_at = now_utc
             soft_deleted_codes.append(profile.display_pass_code)
+            cascaded_vehicles.extend(
+                await self._cascade_owner_vehicles(
+                    session,
+                    owner_identity_id=profile.id,
+                    owner_display_pass_code=profile.display_pass_code,
+                    new_owner_status=IdentityStatus.SOFT_DELETED,
+                    now_utc=now_utc,
+                )
+            )
             edge_directives.extend(
                 await self._build_edge_directives_for_identity(
                     session,
@@ -589,12 +685,29 @@ class LifecycleService:
             profile.status_changed_at = now_ist
             profile.updated_at = now_utc
             pv_expired_codes.append(profile.display_pass_code)
+            cascaded_vehicles.extend(
+                await self._cascade_owner_vehicles(
+                    session,
+                    owner_identity_id=profile.id,
+                    owner_display_pass_code=profile.display_pass_code,
+                    new_owner_status=IdentityStatus.SUSPENDED,
+                    now_utc=now_utc,
+                )
+            )
             edge_directives.extend(
                 await self._build_edge_directives_for_identity(
                     session,
                     profile,
                     EdgeSyncAction.DELETE_USERINFO,
                 )
+            )
+
+        expired_vehicles: list[str] = []
+        if self._vehicle_service is not None:
+            expired_vehicles = await self._vehicle_service.sweep_expired_vehicles(
+                session,
+                effective_date=effective_date,
+                now_utc=now_utc,
             )
 
         await self._audit_service.record_event(
@@ -609,6 +722,8 @@ class LifecycleService:
                 "as_of_date": effective_date.isoformat(),
                 "soft_deleted_pass_codes": soft_deleted_codes,
                 "pv_expired_pass_codes": pv_expired_codes,
+                "cascaded_vehicles": cascaded_vehicles,
+                "expired_vehicles": expired_vehicles,
                 "edge_directive_count": len(edge_directives),
             },
             approver_stamp=approver_stamp,
@@ -886,6 +1001,12 @@ class LifecycleService:
             # Stamp only last_renewal_approver_stamp; created_approver_stamp stays immutable.
             profile.last_renewal_approver_stamp = stamp_dict
             profile.updated_at = now_utc
+            await self._reinstate_owner_vehicles(
+                session,
+                owner_identity_id=profile.id,
+                today_ist=today_ist,
+                now_utc=now_utc,
+            )
 
             renewed_codes.append(profile.display_pass_code)
             after_summary[profile.display_pass_code] = _lifecycle_snapshot(profile)

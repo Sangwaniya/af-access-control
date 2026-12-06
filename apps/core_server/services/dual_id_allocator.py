@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Sequence
 
 from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.models.identity import MAX_ADMS_PIN, DevicePinAllocator, IdentityProfile
+from core_server.models.vehicle import VehicleRecord
 
 _INITIAL_PIN_BASE = 100000
 _VALID_SUFFIX_LETTERS = frozenset({"F", "S", "G", "W", "P"})
@@ -23,6 +25,27 @@ def _normalize_token(raw: str) -> str:
 
 def _escape_like(prefix: str) -> str:
     return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _next_monotonic_child_code(
+    existing_codes: Sequence[str],
+    *,
+    prefix: str,
+    max_length: int,
+) -> str:
+    max_index = 0
+    prefix_len = len(prefix)
+    for existing in existing_codes:
+        if not existing.startswith(prefix):
+            continue
+        tail = existing[prefix_len:]
+        if tail.isdigit():
+            max_index = max(max_index, int(tail))
+
+    candidate = f"{prefix}{max_index + 1}"
+    if len(candidate) > max_length:
+        raise ValueError(f"Generated pass code exceeds {max_length}-character limit")
+    return candidate
 
 
 class DualIdAllocator:
@@ -107,17 +130,21 @@ class DualIdAllocator:
             IdentityProfile.display_pass_code.like(f"{escaped}%", escape="\\")
         )
         existing_codes = (await session.execute(stmt)).scalars().all()
+        return _next_monotonic_child_code(existing_codes, prefix=prefix, max_length=96)
 
-        max_index = 0
-        prefix_len = len(prefix)
-        for existing in existing_codes:
-            if not existing.startswith(prefix):
-                continue
-            tail = existing[prefix_len:]
-            if tail.isdigit():
-                max_index = max(max_index, int(tail))
+    async def allocate_vehicle_pass_code(
+        self,
+        session: AsyncSession,
+        *,
+        owner_code: str,
+    ) -> str:
+        """Atomically allocate next monotonic .C{index} vehicle pass code without reuse."""
+        norm_owner = _normalize_token(owner_code)
+        prefix = f"{norm_owner}.C"
+        escaped = _escape_like(prefix)
 
-        candidate = f"{prefix}{max_index + 1}"
-        if len(candidate) > 96:
-            raise ValueError("Generated display_pass_code exceeds 96-character limit")
-        return candidate
+        stmt = select(VehicleRecord.vehicle_pass_code).where(
+            VehicleRecord.vehicle_pass_code.like(f"{escaped}%", escape="\\")
+        )
+        existing_codes = (await session.execute(stmt)).scalars().all()
+        return _next_monotonic_child_code(existing_codes, prefix=prefix, max_length=112)
