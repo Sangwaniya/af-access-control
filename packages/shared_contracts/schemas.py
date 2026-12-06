@@ -18,7 +18,7 @@ from shared_contracts.enums import (
     VerificationMethod,
 )
 
-_SERIAL_RE = re.compile(r"^[A-Z0-9]+$")
+_SERIAL_RE = re.compile(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*$")
 _MAC_RE = re.compile(
     r"^([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]"
     r"([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})[:-]([0-9A-Fa-f]{2})$"
@@ -34,7 +34,9 @@ def _normalize_serial(value: str) -> str:
     """Normalize and validate an immutable terminal serial number."""
     normalized = value.strip().upper()
     if not normalized or not _SERIAL_RE.fullmatch(normalized):
-        raise ValueError("serial_number must be non-empty uppercase alphanumeric")
+        raise ValueError(
+            "serial_number must be non-empty uppercase alphanumeric with optional '-' or '_'"
+        )
     return normalized
 
 
