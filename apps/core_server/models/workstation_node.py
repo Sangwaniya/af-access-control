@@ -62,6 +62,12 @@ class WorkstationNode(Base):
     outbox_pending_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     ssd_free_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
     hdd_free_gb: Mapped[float | None] = mapped_column(Float, nullable=True)
+    replication_lag_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    last_mirrored_backup_id: Mapped[UUID | None] = mapped_column(nullable=True)
+    last_mirrored_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=False)
     registered_by_service_no: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(

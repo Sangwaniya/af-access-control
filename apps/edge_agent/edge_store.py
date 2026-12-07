@@ -186,7 +186,9 @@ _SCHEMA_SQL = (
         last_synced_watermark TEXT,
         last_sync_attempt_at TEXT,
         last_sync_success_at TEXT,
-        last_error TEXT
+        last_error TEXT,
+        last_mirrored_backup_id TEXT,
+        last_mirrored_at TEXT
     )
     """,
     """
@@ -212,7 +214,7 @@ _SCHEMA_SQL = (
 
 @dataclass(frozen=True, slots=True)
 class EdgeSyncStateSnapshot:
-    """Persisted workstation connectivity mode, watermark, and sync timestamps."""
+    """Persisted workstation connectivity mode, watermark, mirror & sync timestamps."""
 
     workstation_code: str
     operating_mode: EdgeOperatingMode
@@ -220,6 +222,8 @@ class EdgeSyncStateSnapshot:
     last_sync_attempt_at: datetime | None
     last_sync_success_at: datetime | None
     last_error: str | None
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -284,6 +288,14 @@ class EdgeStore:
                 await conn.execute("PRAGMA journal_mode=WAL;")
                 for stmt in _SCHEMA_SQL:
                     await conn.execute(stmt)
+                col_cur = await conn.execute("PRAGMA table_info(sync_state)")
+                existing_cols = {str(r["name"]) for r in await col_cur.fetchall()}
+                if "last_mirrored_backup_id" not in existing_cols:
+                    await conn.execute(
+                        "ALTER TABLE sync_state ADD COLUMN last_mirrored_backup_id TEXT"
+                    )
+                if "last_mirrored_at" not in existing_cols:
+                    await conn.execute("ALTER TABLE sync_state ADD COLUMN last_mirrored_at TEXT")
                 await conn.execute(
                     """
                     INSERT OR IGNORE INTO sync_state (
@@ -874,7 +886,8 @@ class EdgeStore:
                 cursor = await conn.execute(
                     """
                     SELECT workstation_code, operating_mode, last_synced_watermark,
-                           last_sync_attempt_at, last_sync_success_at, last_error
+                           last_sync_attempt_at, last_sync_success_at, last_error,
+                           last_mirrored_backup_id, last_mirrored_at
                     FROM sync_state WHERE singleton_id = 1
                     """
                 )
@@ -887,7 +900,10 @@ class EdgeStore:
                         last_sync_attempt_at=None,
                         last_sync_success_at=None,
                         last_error=None,
+                        last_mirrored_backup_id=None,
+                        last_mirrored_at=None,
                     )
+                raw_backup_id = row["last_mirrored_backup_id"]
                 return EdgeSyncStateSnapshot(
                     workstation_code=str(row["workstation_code"]),
                     operating_mode=EdgeOperatingMode(str(row["operating_mode"])),
@@ -895,6 +911,8 @@ class EdgeStore:
                     last_sync_attempt_at=_parse_dt_opt(row["last_sync_attempt_at"]),
                     last_sync_success_at=_parse_dt_opt(row["last_sync_success_at"]),
                     last_error=row["last_error"],
+                    last_mirrored_backup_id=UUID(str(raw_backup_id)) if raw_backup_id else None,
+                    last_mirrored_at=_parse_dt_opt(row["last_mirrored_at"]),
                 )
 
     async def update_sync_state(
@@ -906,9 +924,16 @@ class EdgeStore:
         last_sync_attempt_at: datetime | None = None,
         last_sync_success_at: datetime | None = None,
         last_error: str | None = None,
+        last_mirrored_backup_id: UUID | None = None,
+        last_mirrored_at: datetime | None = None,
+        update_mirror: bool = False,
     ) -> None:
-        """Persist workstation operating mode, watermark, and error metadata."""
+        """Persist workstation operating mode, watermark, mirror, and error metadata."""
         await self._ensure_initialized()
+        mirror_id_str = (
+            str(last_mirrored_backup_id) if last_mirrored_backup_id is not None else None
+        )
+        mirror_at_iso = _iso_opt(last_mirrored_at)
         async with self._lock:
             async with self._connect() as conn:
                 if update_watermark:
@@ -919,7 +944,13 @@ class EdgeStore:
                             last_synced_watermark = ?,
                             last_sync_attempt_at = COALESCE(?, last_sync_attempt_at),
                             last_sync_success_at = COALESCE(?, last_sync_success_at),
-                            last_error = ?
+                            last_error = ?,
+                            last_mirrored_backup_id = CASE
+                                WHEN ? THEN ? ELSE last_mirrored_backup_id
+                            END,
+                            last_mirrored_at = CASE
+                                WHEN ? THEN ? ELSE last_mirrored_at
+                            END
                         WHERE singleton_id = 1
                         """,
                         (
@@ -928,6 +959,10 @@ class EdgeStore:
                             _iso_opt(last_sync_attempt_at),
                             _iso_opt(last_sync_success_at),
                             last_error,
+                            int(update_mirror),
+                            mirror_id_str,
+                            int(update_mirror),
+                            mirror_at_iso,
                         ),
                     )
                 else:
@@ -937,7 +972,13 @@ class EdgeStore:
                         SET operating_mode = ?,
                             last_sync_attempt_at = COALESCE(?, last_sync_attempt_at),
                             last_sync_success_at = COALESCE(?, last_sync_success_at),
-                            last_error = ?
+                            last_error = ?,
+                            last_mirrored_backup_id = CASE
+                                WHEN ? THEN ? ELSE last_mirrored_backup_id
+                            END,
+                            last_mirrored_at = CASE
+                                WHEN ? THEN ? ELSE last_mirrored_at
+                            END
                         WHERE singleton_id = 1
                         """,
                         (
@@ -945,6 +986,10 @@ class EdgeStore:
                             _iso_opt(last_sync_attempt_at),
                             _iso_opt(last_sync_success_at),
                             last_error,
+                            int(update_mirror),
+                            mirror_id_str,
+                            int(update_mirror),
+                            mirror_at_iso,
                         ),
                     )
                 await conn.commit()

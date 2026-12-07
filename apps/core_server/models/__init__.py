@@ -2,6 +2,7 @@
 
 from core_server.models.adms_queue import DeviceCommandQueue
 from core_server.models.audit_ledger import GENESIS_PREV_HASH, ForensicAuditLedger
+from core_server.models.backup_snapshot import BackupSnapshotRecord
 from core_server.models.base import Base, PortableJSON
 from core_server.models.biometric import BiometricCredential
 from core_server.models.device import DeviceRecord, GateAccessWindow, HardwareSpoofAlertError
@@ -35,6 +36,7 @@ from core_server.models.workstation_node import EdgeReconciledEvent, Workstation
 
 __all__ = [
     "GENESIS_PREV_HASH",
+    "BackupSnapshotRecord",
     "Base",
     "BiometricCredential",
     "BreathalyzerCheck",

@@ -1,0 +1,17 @@
+[Unit]
+Description=AFS Sulur Workstation Edge Agent (Island-Mode Cache, Outbox & 1TB HDD Backup Mirror)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/afs-sulur
+EnvironmentFile=/etc/afs-sulur/edge.env
+Environment="AFS_EDGE_ENABLE_BACKGROUND_SYNC_LOOP=true" "AFS_EDGE_SYNC_INTERVAL_SEC=5" "AFS_EDGE_LOCAL_DB_PATH=/mnt/nvme_ssd/afs-edge/edge_cache.sqlite3" "AFS_EDGE_STORAGE_SSD_PATH=/mnt/nvme_ssd" "AFS_EDGE_STORAGE_HDD_PATH=/mnt/sata_hdd" "AFS_EDGE_HDD_BACKUP_MIRROR_DIR=/mnt/sata_hdd/afs-backup-mirror"
+ExecStart=/opt/afs-sulur/.venv/bin/uvicorn edge_agent.main:app --host 127.0.0.1 --port 8010
+Restart=always
+RestartSec=3
+TimeoutStopSec=15
+
+[Install]
+WantedBy=multi-user.target

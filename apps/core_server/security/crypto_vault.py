@@ -87,22 +87,30 @@ class CryptoVault:
         """Return the currently active encryption key identifier."""
         return self._active_key_id
 
-    def encrypt_str(self, plaintext: str, aad_context: str) -> str:
-        """Encrypt UTF-8 plaintext using the active AES-256-GCM key and AAD context."""
+    def encrypt_bytes(self, plaintext: bytes, aad_context: str) -> bytes:
+        """Encrypt raw bytes using the active AES-256-GCM key and AAD context."""
         aad_bytes = _require_aad(aad_context)
         nonce = os.urandom(_NONCE_LEN_BYTES)
-        ciphertext = AESGCM(self._active_key).encrypt(
-            nonce,
-            plaintext.encode("utf-8"),
-            aad_bytes,
-        )
-        return (
+        ciphertext = AESGCM(self._active_key).encrypt(nonce, plaintext, aad_bytes)
+        envelope = (
             f"{_ENVELOPE_VERSION}:{self._active_key_id}:"
             f"{_b64u_encode(nonce)}:{_b64u_encode(ciphertext)}"
         )
+        return envelope.encode("ascii")
 
-    def decrypt_str(self, envelope: str, aad_context: str) -> str:
-        """Authenticate and decrypt a v1 vault envelope using active or retired keys."""
+    def decrypt_bytes(self, envelope_bytes: bytes, aad_context: str) -> bytes:
+        """Authenticate and decrypt a v1 vault byte envelope using active or retired keys."""
+        try:
+            envelope = envelope_bytes.decode("ascii")
+        except UnicodeDecodeError as exc:
+            raise VaultIntegrityError("Malformed vault envelope encoding") from exc
+        return self._decrypt_envelope_to_bytes(envelope, aad_context)
+
+    def encrypt_str(self, plaintext: str, aad_context: str) -> str:
+        """Encrypt UTF-8 plaintext using the active AES-256-GCM key and AAD context."""
+        return self.encrypt_bytes(plaintext.encode("utf-8"), aad_context).decode("ascii")
+
+    def _decrypt_envelope_to_bytes(self, envelope: str, aad_context: str) -> bytes:
         aad_bytes = _require_aad(aad_context)
         parts = envelope.split(":")
         if len(parts) != 4 or parts[0] != _ENVELOPE_VERSION:
@@ -119,10 +127,13 @@ class CryptoVault:
         ciphertext = _b64u_decode(ciphertext_b64)
 
         try:
-            plaintext_bytes = AESGCM(key_bytes).decrypt(nonce, ciphertext, aad_bytes)
+            return AESGCM(key_bytes).decrypt(nonce, ciphertext, aad_bytes)
         except InvalidTag as exc:
             raise VaultIntegrityError("AES-GCM authentication failed or AAD mismatch") from exc
 
+    def decrypt_str(self, envelope: str, aad_context: str) -> str:
+        """Authenticate and decrypt a v1 vault envelope using active or retired keys."""
+        plaintext_bytes = self._decrypt_envelope_to_bytes(envelope, aad_context)
         try:
             return plaintext_bytes.decode("utf-8")
         except UnicodeDecodeError as exc:

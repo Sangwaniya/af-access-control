@@ -1,0 +1,18 @@
+[Unit]
+Description=AFS Sulur ML110 Core Appliance Stack (PostgreSQL 16, Valkey, Core Server, Caddy)
+Requires=docker.service
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/afs-sulur/infra/ubuntu_ml110
+EnvironmentFile=/etc/afs-sulur/secrets.env
+ExecStart=/usr/bin/docker compose up --remove-orphans
+ExecStop=/usr/bin/docker compose down
+Restart=always
+RestartSec=5
+TimeoutStopSec=45
+
+[Install]
+WantedBy=multi-user.target

@@ -257,8 +257,8 @@ def create_edge_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await edge_store.initialize()
-        if resolved_settings.START_BACKGROUND_SYNC:
-            sync_worker.start_background_loop()  # pragma: no cover
+        if resolved_settings.ENABLE_BACKGROUND_SYNC_LOOP or resolved_settings.START_BACKGROUND_SYNC:
+            sync_worker.start_background_loop()
         try:
             yield
         finally:
@@ -426,6 +426,8 @@ def create_edge_app(
             cached_vehicles_count=counts["cached_vehicles_count"],
             cached_visitors_count=counts["cached_visitors_count"],
             cached_devices_count=counts["cached_devices_count"],
+            last_mirrored_backup_id=sync_state.last_mirrored_backup_id,
+            last_mirrored_at=sync_state.last_mirrored_at,
         )
 
     @application.post("/api/v1/edge/anpr-event", response_model=AnprGateDecisionResponse)

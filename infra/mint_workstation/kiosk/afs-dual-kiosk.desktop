@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=AFS Sulur Dual-HDMI Sentry & 55-inch TV Kiosk
+Comment=Launches Operator Console on HDMI-1 and never-sleeping 55-inch Smart TV Wall on HDMI-2
+Exec=/opt/afs-sulur/infra/mint_workstation/kiosk/launch_dual_hdmi_kiosk.sh
+Terminal=false
+X-GNOME-Autostart-enabled=true
+X-GNOME-Autostart-Delay=5

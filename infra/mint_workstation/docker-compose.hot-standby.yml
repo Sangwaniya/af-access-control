@@ -1,0 +1,29 @@
+# PostgreSQL 16 NVMe Hot-Standby Streaming Replica — WKS-G2-MAIN & WKS-G5-TECH (Linux Mint 22 LTS)
+# Secrets and replication credentials are injected from /etc/afs-sulur/secrets.env (never commit secrets).
+
+services:
+  afs-pg-standby:
+    image: postgres:16-bookworm
+    container_name: afs-pg-standby
+    restart: always
+    shm_size: 4gb
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-afs_admin}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in /etc/afs-sulur/secrets.env}
+      POSTGRES_DB: ${POSTGRES_DB:-afs_sulur}
+      PGPASSFILE: /etc/afs-sulur/pgpass
+      TZ: Asia/Kolkata
+    ports:
+      - "127.0.0.1:5432:5432"
+      - "${WORKSTATION_LAN_IP:-10.43.0.21}:5432:5432"
+    volumes:
+      - /mnt/nvme_ssd/pg_standby:/var/lib/postgresql/data
+      - ./postgresql.standby.conf:/etc/postgresql/postgresql.standby.conf:ro
+      - /etc/afs-sulur/pgpass:/etc/afs-sulur/pgpass:ro
+    command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.standby.conf"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-afs_admin} -d $${POSTGRES_DB:-afs_sulur}"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+      start_period: 10s

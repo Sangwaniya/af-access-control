@@ -1,0 +1,11 @@
+[Unit]
+Description=AFS Sulur Nightly AES-256-GCM .afsbkp Snapshot, Restore Drill, 200-Day Prune & pgBackRest
+Requires=afs-ml110-stack.service
+After=afs-ml110-stack.service
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/afs-sulur/secrets.env
+ExecStart=/bin/bash -euo pipefail -c 'docker exec afs-core python3 -m core_server.services.ha_backup_service && docker exec afs-postgres pgbackrest --stanza=afs_sulur backup --type=diff'
+StandardOutput=journal
+StandardError=journal

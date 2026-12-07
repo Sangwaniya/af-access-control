@@ -17,6 +17,7 @@ from core_server.services.biometric_vault_service import (
     BiometricVaultService,
     build_biometric_aad_context,
 )
+from core_server.services.boot_reconciler import BootReconciler
 from core_server.services.command_watchdog_service import (
     CommandConflictError,
     CommandNotFoundError,
@@ -29,6 +30,12 @@ from core_server.services.edge_sync_service import (
     EdgeSyncNotFoundError,
     EdgeSyncService,
     EdgeSyncValidationError,
+)
+from core_server.services.ha_backup_service import (
+    BackupIntegrityError,
+    BackupNotFoundError,
+    HaBackupService,
+    build_backup_aad_context,
 )
 from core_server.services.identity_service import (
     IdentityConflictError,
@@ -74,7 +81,10 @@ __all__ = [
     "AdmsValidationError",
     "AuditChainVerification",
     "AuditService",
+    "BackupIntegrityError",
+    "BackupNotFoundError",
     "BiometricVaultService",
+    "BootReconciler",
     "CapabilityDeniedError",
     "CommandConflictError",
     "CommandNotFoundError",
@@ -85,6 +95,7 @@ __all__ = [
     "EdgeSyncNotFoundError",
     "EdgeSyncService",
     "EdgeSyncValidationError",
+    "HaBackupService",
     "IdentityConflictError",
     "IdentityNotFoundError",
     "IdentityService",
@@ -108,6 +119,7 @@ __all__ = [
     "VisitorService",
     "VisitorValidationError",
     "build_adms_queue_aad_context",
+    "build_backup_aad_context",
     "build_biometric_aad_context",
     "evaluate_vehicle_compliance",
     "normalize_indian_and_military_plate",

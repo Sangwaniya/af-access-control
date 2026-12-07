@@ -60,6 +60,10 @@ class Settings(BaseSettings):
     OPERATOR_TOKEN_TTL_MIN: int = Field(default=480, ge=5, le=1440)
     APPROVER_TICKET_TTL_SEC: int = Field(default=60, ge=10, le=300)
 
+    BACKUP_VAULT_DIR: str = "/var/lib/afs-sulur/backup-vault"
+    BACKUP_RETENTION_DAYS: int = Field(default=200, ge=185, le=3650)
+    AUTO_BOOT_RECONCILE: bool = False
+
     @field_validator("TIMEZONE")
     @classmethod
     def _validate_timezone(cls, value: str) -> str:

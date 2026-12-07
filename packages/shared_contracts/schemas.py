@@ -15,6 +15,7 @@ from shared_contracts.enums import (
     MODULE_ALLOWED_CATEGORIES,
     AlertSeverity,
     AlertStatus,
+    BackupSnapshotStatus,
     BiometricCredentialKind,
     BreathalyzerResult,
     ComplianceAlertTier,
@@ -26,6 +27,7 @@ from shared_contracts.enums import (
     EdgeSyncAction,
     EnrollmentModule,
     GatePostureLevel,
+    HaNodeRole,
     IdentityStatus,
     LaneType,
     LateExitActionMode,
@@ -2930,6 +2932,9 @@ class WorkstationNodeResponse(_ResponseContract):
     outbox_pending_count: int
     ssd_free_gb: float | None
     hdd_free_gb: float | None
+    replication_lag_ms: int | None = None
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
     is_enabled: bool
     registered_by_service_no: str
     created_at: datetime
@@ -2944,8 +2949,18 @@ class EdgeHeartbeatRequest(_ImmutableContract):
     outbox_pending_count: int = Field(default=0, ge=0)
     ssd_free_gb: float | None = Field(default=None, ge=0.0)
     hdd_free_gb: float | None = Field(default=None, ge=0.0)
+    replication_lag_ms: int | None = Field(default=None, ge=0)
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
     software_version: str = Field(default="0.8.5", min_length=1, max_length=48)
     lan_ip_address: str | None = None
+
+    @field_validator("last_mirrored_at")
+    @classmethod
+    def _validate_last_mirrored_at(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _ensure_ist_aware(value).astimezone(UTC)
 
     @field_validator("software_version")
     @classmethod
@@ -2970,6 +2985,9 @@ class EdgeHeartbeatResponse(_ImmutableContract):
     last_heartbeat_at: datetime
     last_synced_watermark: datetime | None
     outbox_pending_count: int
+    replication_lag_ms: int | None = None
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
     server_time_utc: datetime
 
 
@@ -3344,3 +3362,140 @@ class EdgeAgentStatusResponse(_ImmutableContract):
     cached_vehicles_count: int = 0
     cached_visitors_count: int = 0
     cached_devices_count: int = 0
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
+
+
+class ColdBootReconcileSummary(_ImmutableContract):
+    """Deterministic outcome summary produced on ML110 cold-boot auto-reconciliation."""
+
+    reconciled_at_utc: datetime
+    as_of_date_ist: date
+    dialect_name: str
+    verified_partitions: list[str]
+    partitions_ddl_executed: bool
+    soft_deleted_pass_codes: list[str]
+    pv_expired_pass_codes: list[str]
+    adms_delete_commands_queued: int
+    recovered_sent_commands: int
+    audit_chain_valid: bool
+    audit_checked_count: int
+    audit_seal_id: UUID
+    audit_seal_hash: str
+
+
+class BackupCreateRequest(_ImmutableContract):
+    """Trigger metadata for creating an encrypted .afsbkp station snapshot."""
+
+    trigger_reason: str = Field(
+        default="MANUAL_ADMIN_BACKUP",
+        min_length=3,
+        max_length=160,
+    )
+
+    @field_validator("trigger_reason")
+    @classmethod
+    def _validate_trigger_reason(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "trigger_reason")
+        if len(normalized) < 3:
+            raise ValueError("trigger_reason must be at least 3 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "trigger_reason")
+
+
+class BackupSnapshotResponse(_ResponseContract):
+    """Metadata projection for a persisted AES-256-GCM .afsbkp backup archive."""
+
+    id: UUID
+    snapshot_code: str
+    created_at: datetime
+    retain_until: datetime
+    status: BackupSnapshotStatus
+    archive_filename: str
+    byte_size: int
+    ciphertext_sha256: str
+    row_counts_json: dict[str, int]
+    audit_tip_seq_no: int
+    audit_tip_hash: str
+    last_drill_verified_at: datetime | None = None
+    created_by_service_no: str
+
+
+class BackupLatestMetaResponse(_ImmutableContract):
+    """Latest downloadable backup descriptor returned to authenticated edge workstations."""
+
+    available: bool
+    snapshot: BackupSnapshotResponse | None = None
+
+
+class BackupRestoreDrillResponse(_ImmutableContract):
+    """Live in-memory restore-drill verification result for an encrypted .afsbkp archive."""
+
+    backup_id: UUID
+    snapshot_code: str
+    valid: bool
+    status: BackupSnapshotStatus
+    verified_tables: dict[str, int] = Field(default_factory=dict)
+    verified_audit_entries: int = 0
+    audit_tip_hash: str | None = None
+    drill_duration_ms: int = 0
+    verified_at_utc: datetime
+    failure_reason: str | None = None
+
+
+class BackupPruneRequest(_ImmutableContract):
+    """Optional effective clock override for retention-safe expired backup pruning."""
+
+    as_of_utc: datetime | None = None
+
+    @field_validator("as_of_utc")
+    @classmethod
+    def _validate_as_of_utc(cls, value: datetime | None) -> datetime | None:
+        if value is None:
+            return None
+        return _ensure_ist_aware(value).astimezone(UTC)
+
+
+class BackupPruneResponse(_ImmutableContract):
+    """Result summary of retention-guarded .afsbkp backup pruning."""
+
+    as_of_utc: datetime
+    pruned_snapshot_codes: list[str]
+    retained_count: int
+
+
+class HaWorkstationMirrorStatus(_ImmutableContract):
+    """Replication lag and 1TB HDD encrypted backup mirror status for one workstation."""
+
+    node_id: UUID
+    workstation_code: str
+    display_name: str
+    assigned_gate_id: str
+    ha_role: HaNodeRole
+    is_hot_standby: bool
+    operating_mode: EdgeOperatingMode
+    replication_lag_ms: int | None = None
+    last_mirrored_backup_id: UUID | None = None
+    last_mirrored_at: datetime | None = None
+    ssd_free_gb: float | None = None
+    hdd_free_gb: float | None = None
+    last_heartbeat_at: datetime | None = None
+    is_mirror_current: bool = False
+
+
+class HaClusterStatusResponse(_ImmutableContract):
+    """Unified ML110 Primary, NVMe Hot-Standby, and 5-workstation HDD mirror telemetry."""
+
+    generated_at_utc: datetime
+    station_code: str
+    primary_role: HaNodeRole = HaNodeRole.PRIMARY_SERVER
+    primary_postgres_connected: bool
+    primary_valkey_connected: bool
+    backup_retention_days: int
+    six_month_retention_compliant: bool
+    total_available_backups: int
+    latest_backup: BackupSnapshotResponse | None = None
+    latest_backup_age_hours: float | None = None
+    hot_standby_nodes: list[HaWorkstationMirrorStatus]
+    workstations: list[HaWorkstationMirrorStatus]
+    mirrored_workstations_count: int
+    total_workstations_count: int

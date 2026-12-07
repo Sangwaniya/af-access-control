@@ -1,13 +1,17 @@
-"""Outbox-first reconnect synchronizer, paginated delta puller, and Island-Mode detector."""
+"""Outbox-first reconnect synchronizer, delta puller, HDD backup mirror & Island-Mode loop."""
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import hmac
+import os
 import shutil
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from uuid import UUID
 
 import httpx
 import structlog
@@ -17,6 +21,7 @@ from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
 from shared_contracts.enums import EdgeOperatingMode
 from shared_contracts.schemas import (
+    BackupLatestMetaResponse,
     EdgeDeltaSnapshotResponse,
     EdgeHeartbeatRequest,
     EdgeReconcileBatchRequest,
@@ -25,6 +30,7 @@ from shared_contracts.schemas import (
 
 _logger = structlog.get_logger(__name__)
 _BYTES_PER_GB = 1024**3
+_MIN_LOCAL_MIRROR_FILES = 2
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,6 +44,7 @@ class EdgeSyncCycleReport:
     vehicles_synced: int
     outbox_pending_count: int
     last_synced_watermark: datetime | None
+    mirrored_backup_id: UUID | None = None
     error_detail: str | None = None
 
 
@@ -50,6 +57,61 @@ def _measure_free_gb(path_str: str | None) -> float | None:
         return None
     usage = shutil.disk_usage(probe)
     return round(usage.free / _BYTES_PER_GB, 2)
+
+
+def _prune_old_local_mirrors(
+    mirror_dir: Path,
+    *,
+    retention_days: int,
+    now_utc: datetime,
+) -> None:
+    """Prune local .afsbkp mirror files older than retention_days, keeping >= 2 newest."""
+    files = sorted(
+        (p for p in mirror_dir.glob("*.afsbkp") if p.is_file()),
+        key=lambda p: (p.stat().st_mtime, p.name),
+        reverse=True,
+    )
+    if len(files) <= _MIN_LOCAL_MIRROR_FILES:
+        return
+    cutoff = now_utc - timedelta(days=retention_days)
+    for old_file in files[_MIN_LOCAL_MIRROR_FILES:]:
+        mtime_utc = datetime.fromtimestamp(old_file.stat().st_mtime, tz=UTC)
+        if mtime_utc < cutoff:
+            old_file.unlink(missing_ok=True)
+
+
+def _prepare_mirror_staging(
+    mirror_dir: Path,
+    filename: str,
+    prev_mirrored_id: UUID | None,
+    snapshot_id: UUID,
+) -> tuple[bool, Path, Path]:
+    target_path = mirror_dir / filename
+    tmp_path = mirror_dir / f"{filename}.tmp"
+    if prev_mirrored_id == snapshot_id and target_path.is_file():
+        return (False, target_path, tmp_path)
+    mirror_dir.mkdir(parents=True, exist_ok=True)
+    return (True, target_path, tmp_path)
+
+
+def _discard_tmp_file(tmp_path: Path) -> None:
+    tmp_path.unlink(missing_ok=True)
+
+
+def _finalize_mirror_write(
+    tmp_path: Path,
+    target_path: Path,
+    mirror_dir: Path,
+    *,
+    retention_days: int,
+    now_utc: datetime,
+) -> None:
+    os.replace(tmp_path, target_path)
+    _prune_old_local_mirrors(
+        mirror_dir,
+        retention_days=retention_days,
+        now_utc=now_utc,
+    )
 
 
 class EdgeSyncWorker:
@@ -142,20 +204,100 @@ class EdgeSyncWorker:
 
         return (pages, identities_count, vehicles_count, cycle_watermark)
 
+    async def _sync_hdd_backup_mirror(
+        self,
+        client: httpx.AsyncClient,
+        *,
+        prev_mirrored_id: UUID | None,
+        prev_mirrored_at: datetime | None,
+    ) -> tuple[UUID | None, datetime | None, bool]:
+        meta_resp = await client.get(
+            "/api/v1/ha/backups/latest-meta",
+            headers=self._auth_headers(),
+        )
+        meta_resp.raise_for_status()
+        meta = BackupLatestMetaResponse.model_validate(meta_resp.json())
+
+        mirror_dir_str = self._settings.HDD_BACKUP_MIRROR_DIR
+        if (
+            not meta.available
+            or meta.snapshot is None
+            or mirror_dir_str is None
+            or not mirror_dir_str.strip()
+        ):
+            return (prev_mirrored_id, prev_mirrored_at, False)
+
+        snapshot = meta.snapshot
+        mirror_dir = Path(mirror_dir_str)
+        needs_download, target_path, tmp_path = await asyncio.to_thread(
+            _prepare_mirror_staging,
+            mirror_dir,
+            snapshot.archive_filename,
+            prev_mirrored_id,
+            snapshot.id,
+        )
+        if not needs_download:
+            return (prev_mirrored_id, prev_mirrored_at, False)
+
+        hasher = hashlib.sha256()
+        async with client.stream(
+            "GET",
+            f"/api/v1/ha/backups/{snapshot.id}/download-mirror",
+            headers=self._auth_headers(),
+        ) as dl_resp:
+            dl_resp.raise_for_status()
+            handle = await asyncio.to_thread(tmp_path.open, "wb")
+            try:
+                async for chunk in dl_resp.aiter_bytes():
+                    hasher.update(chunk)
+                    await asyncio.to_thread(handle.write, chunk)
+            finally:
+                await asyncio.to_thread(handle.close)
+
+        if not hmac.compare_digest(hasher.hexdigest(), snapshot.ciphertext_sha256):
+            await asyncio.to_thread(_discard_tmp_file, tmp_path)
+            _logger.error(
+                "edge_backup_mirror_checksum_mismatch",
+                **scrub_value(
+                    {
+                        "workstation_code": self._settings.WORKSTATION_CODE,
+                        "snapshot_id": str(snapshot.id),
+                        "snapshot_code": snapshot.snapshot_code,
+                    }
+                ),
+            )
+            return (prev_mirrored_id, prev_mirrored_at, False)
+
+        mirrored_now = datetime.now(UTC)
+        await asyncio.to_thread(
+            _finalize_mirror_write,
+            tmp_path,
+            target_path,
+            mirror_dir,
+            retention_days=self._settings.BACKUP_RETENTION_DAYS,
+            now_utc=mirrored_now,
+        )
+        return (snapshot.id, mirrored_now, True)
+
     async def _post_heartbeat(
         self,
         client: httpx.AsyncClient,
         *,
         watermark: datetime | None,
         pending_count: int,
+        last_mirrored_backup_id: UUID | None,
+        last_mirrored_at: datetime | None,
     ) -> None:
         ssd_path = self._settings.STORAGE_SSD_PATH or str(Path(self._settings.LOCAL_DB_PATH).parent)
+        hdd_path = self._settings.STORAGE_HDD_PATH or self._settings.HDD_BACKUP_MIRROR_DIR
         hb = EdgeHeartbeatRequest(
             operating_mode=EdgeOperatingMode.ONLINE_SYNCED,
             last_synced_watermark=watermark,
             outbox_pending_count=pending_count,
             ssd_free_gb=_measure_free_gb(ssd_path),
-            hdd_free_gb=_measure_free_gb(self._settings.STORAGE_HDD_PATH),
+            hdd_free_gb=_measure_free_gb(hdd_path),
+            last_mirrored_backup_id=last_mirrored_backup_id,
+            last_mirrored_at=last_mirrored_at,
             software_version=self._settings.APP_VERSION,
         )
         resp = await client.post(
@@ -169,7 +311,7 @@ class EdgeSyncWorker:
         self,
         client: httpx.AsyncClient | None = None,
     ) -> EdgeSyncCycleReport:
-        """Execute Outbox Flush -> Delta Pull -> Heartbeat; failover gracefully on error."""
+        """Execute Outbox Flush -> Delta Pull -> HDD Mirror -> Heartbeat."""
         async with self._cycle_lock:
             now_utc = datetime.now(UTC)
             prev_state = await self._store.get_sync_state()
@@ -188,11 +330,18 @@ class EdgeSyncWorker:
                     active_client,
                     initial_watermark=prev_state.last_synced_watermark,
                 )
+                mirrored_id, mirrored_at, mirror_updated = await self._sync_hdd_backup_mirror(
+                    active_client,
+                    prev_mirrored_id=prev_state.last_mirrored_backup_id,
+                    prev_mirrored_at=prev_state.last_mirrored_at,
+                )
                 pending_after = await self._store.count_pending_outbox()
                 await self._post_heartbeat(
                     active_client,
                     watermark=next_watermark,
                     pending_count=pending_after,
+                    last_mirrored_backup_id=mirrored_id,
+                    last_mirrored_at=mirrored_at,
                 )
                 await self._store.update_sync_state(
                     operating_mode=EdgeOperatingMode.ONLINE_SYNCED,
@@ -201,6 +350,9 @@ class EdgeSyncWorker:
                     last_sync_attempt_at=now_utc,
                     last_sync_success_at=datetime.now(UTC),
                     last_error=None,
+                    last_mirrored_backup_id=mirrored_id,
+                    last_mirrored_at=mirrored_at,
+                    update_mirror=mirror_updated,
                 )
                 return EdgeSyncCycleReport(
                     operating_mode=EdgeOperatingMode.ONLINE_SYNCED,
@@ -210,6 +362,7 @@ class EdgeSyncWorker:
                     vehicles_synced=veh_count,
                     outbox_pending_count=pending_after,
                     last_synced_watermark=next_watermark,
+                    mirrored_backup_id=mirrored_id,
                     error_detail=None,
                 )
             except (httpx.RequestError, httpx.HTTPStatusError) as exc:
@@ -253,15 +406,29 @@ class EdgeSyncWorker:
                     vehicles_synced=0,
                     outbox_pending_count=pending_count,
                     last_synced_watermark=prev_state.last_synced_watermark,
+                    mirrored_backup_id=prev_state.last_mirrored_backup_id,
                     error_detail=err_msg,
                 )
             finally:
                 if owns_client:
                     await active_client.aclose()
 
-    async def _background_loop(self) -> None:  # pragma: no cover - runtime daemon loop
+    async def _background_loop(self) -> None:
         while not self._stop_event.is_set():
-            await self.run_sync_cycle()
+            try:
+                await self.run_sync_cycle()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # pragma: no cover - defensive daemon guard
+                _logger.error(
+                    "edge_sync_background_cycle_error",
+                    **scrub_value(
+                        {
+                            "workstation_code": self._settings.WORKSTATION_CODE,
+                            "detail": str(exc)[:240],
+                        }
+                    ),
+                )
             try:
                 await asyncio.wait_for(
                     self._stop_event.wait(),
@@ -270,14 +437,14 @@ class EdgeSyncWorker:
             except TimeoutError:
                 continue
 
-    def start_background_loop(self) -> None:  # pragma: no cover - runtime daemon loop
-        """Start periodic background sync loop when START_BACKGROUND_SYNC=True."""
+    def start_background_loop(self) -> None:
+        """Start periodic background sync loop for unattended cold-boot catch-up."""
         if self._bg_task is None or self._bg_task.done():
             self._stop_event.clear()
             self._bg_task = asyncio.create_task(self._background_loop())
 
-    async def stop_background_loop(self) -> None:  # pragma: no cover - runtime daemon loop
-        """Gracefully stop periodic background sync loop."""
+    async def stop_background_loop(self) -> None:
+        """Gracefully stop periodic background sync loop without orphan tasks."""
         self._stop_event.set()
         if self._bg_task is not None:
             self._bg_task.cancel()

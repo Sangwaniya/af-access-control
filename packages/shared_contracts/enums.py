@@ -404,6 +404,23 @@ class EdgeOutboxEventKind(StrEnum):
     OFFLINE_MANUAL_CHECKOUT = "OFFLINE_MANUAL_CHECKOUT"
 
 
+class BackupSnapshotStatus(StrEnum):
+    """Lifecycle and verification status of an encrypted .afsbkp station backup."""
+
+    AVAILABLE = "AVAILABLE"
+    VERIFIED_RESTORABLE = "VERIFIED_RESTORABLE"
+    PRUNED_EXPIRED = "PRUNED_EXPIRED"
+    CORRUPTED = "CORRUPTED"
+
+
+class HaNodeRole(StrEnum):
+    """High-availability topology role assigned to ML110 or edge workstations."""
+
+    PRIMARY_SERVER = "PRIMARY_SERVER"
+    NVME_HOT_STANDBY = "NVME_HOT_STANDBY"
+    EDGE_HDD_MIRROR = "EDGE_HDD_MIRROR"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

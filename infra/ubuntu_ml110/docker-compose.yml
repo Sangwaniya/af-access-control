@@ -1,3 +1,6 @@
+# HPE ProLiant ML110 Gen11 (Ubuntu 24.04 LTS) Full 4-Container Air-Gapped Stack
+# Secrets are injected from /etc/afs-sulur/secrets.env (never commit secrets).
+
 services:
   afs-postgres:
     image: postgres:16-bookworm
@@ -6,15 +9,18 @@ services:
     shm_size: 8gb
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-afs_admin}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-afs_local_dev_password_change_me}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in /etc/afs-sulur/secrets.env}
       POSTGRES_DB: ${POSTGRES_DB:-afs_sulur}
       TZ: Asia/Kolkata
     ports:
       - "127.0.0.1:5432:5432"
+      - "${STANDBY_REPLICATION_BIND_IP:-10.43.0.11}:5432:5432"
     volumes:
       - afs_pgdata:/var/lib/postgresql/data
       - ./postgresql.ml110.conf:/etc/postgresql/postgresql.conf:ro
       - ./init_db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+      - ./pgbackrest.ml110.conf:/etc/pgbackrest/pgbackrest.conf:ro
+      - afs_pgbackrest:/var/lib/afs-sulur/pgbackrest
     command: ["postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER:-afs_admin} -d $${POSTGRES_DB:-afs_sulur}"]
@@ -41,6 +47,71 @@ services:
       retries: 5
       start_period: 10s
 
+  afs-core:
+    image: afs-sulur/core-server:${AFS_IMAGE_TAG:-0.9.5}
+    container_name: afs-core
+    restart: always
+    depends_on:
+      afs-postgres:
+        condition: service_healthy
+      afs-valkey:
+        condition: service_healthy
+    environment:
+      APP_ENV: production
+      APP_VERSION: "0.9.5"
+      STATION_CODE: ${STATION_CODE:-AFS-SULUR-43WG}
+      TIMEZONE: Asia/Kolkata
+      TIMEZONE_OFFSET_MIN: "330"
+      AUTO_BOOT_RECONCILE: "true"
+      BACKUP_VAULT_DIR: /var/lib/afs-sulur/backup-vault
+      BACKUP_RETENTION_DAYS: "200"
+      DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-afs_admin}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD}@afs-postgres:5432/${POSTGRES_DB:-afs_sulur}
+      VALKEY_URL: redis://afs-valkey:6379/0
+      ACTIVE_KEY_ID: ${ACTIVE_KEY_ID:-k1}
+      MASTER_ENCRYPTION_KEY_B64: ${MASTER_ENCRYPTION_KEY_B64:?Set MASTER_ENCRYPTION_KEY_B64}
+      AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Set AUTH_TOKEN_SECRET}
+      TZ: Asia/Kolkata
+    expose:
+      - "8000"
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - afs_backup_vault:/var/lib/afs-sulur/backup-vault
+    command: ["uvicorn", "core_server.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python3",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/v1/system/health', timeout=2)",
+        ]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+  afs-caddy:
+    image: caddy:2.8-alpine
+    container_name: afs-caddy
+    restart: always
+    depends_on:
+      afs-core:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      TZ: Asia/Kolkata
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - afs_caddy_data:/data
+      - afs_caddy_config:/config
+
 volumes:
   afs_pgdata:
+  afs_pgbackrest:
   afs_valkeydata:
+  afs_backup_vault:
+  afs_caddy_data:
+  afs_caddy_config:

@@ -188,11 +188,22 @@ class EdgeSyncService:
             outbox_pending_count=node.outbox_pending_count,
             ssd_free_gb=node.ssd_free_gb,
             hdd_free_gb=node.hdd_free_gb,
+            replication_lag_ms=node.replication_lag_ms,
+            last_mirrored_backup_id=node.last_mirrored_backup_id,
+            last_mirrored_at=_ensure_utc_opt(node.last_mirrored_at),
             is_enabled=node.is_enabled,
             registered_by_service_no=node.registered_by_service_no,
             created_at=_ensure_utc(node.created_at),
             updated_at=_ensure_utc(node.updated_at),
         )
+
+    async def verify_enabled_node(
+        self,
+        session: AsyncSession,
+        principal: WorkstationNodePrincipal,
+    ) -> WorkstationNode:
+        """Verify that the authenticated workstation node exists and is enabled."""
+        return await self._require_enabled_node(session, principal)
 
     async def _require_enabled_node(
         self,
@@ -349,8 +360,21 @@ class EdgeSyncService:
         if payload.last_synced_watermark is not None:
             node.last_synced_watermark = _ensure_utc(payload.last_synced_watermark)
         node.outbox_pending_count = payload.outbox_pending_count
-        node.ssd_free_gb = payload.ssd_free_gb
-        node.hdd_free_gb = payload.hdd_free_gb
+        if payload.ssd_free_gb is not None:
+            node.ssd_free_gb = payload.ssd_free_gb
+        if payload.hdd_free_gb is not None:
+            node.hdd_free_gb = payload.hdd_free_gb
+        if payload.replication_lag_ms is not None:
+            node.replication_lag_ms = payload.replication_lag_ms
+        if payload.last_mirrored_backup_id is not None:
+            node.last_mirrored_backup_id = payload.last_mirrored_backup_id
+            node.last_mirrored_at = (
+                _ensure_utc(payload.last_mirrored_at)
+                if payload.last_mirrored_at is not None
+                else now_utc
+            )
+        elif payload.last_mirrored_at is not None:
+            node.last_mirrored_at = _ensure_utc(payload.last_mirrored_at)
         node.software_version = payload.software_version
         if payload.lan_ip_address is not None:
             node.lan_ip_address = payload.lan_ip_address
@@ -365,6 +389,9 @@ class EdgeSyncService:
             last_heartbeat_at=_ensure_utc(node.last_heartbeat_at),
             last_synced_watermark=_ensure_utc_opt(node.last_synced_watermark),
             outbox_pending_count=node.outbox_pending_count,
+            replication_lag_ms=node.replication_lag_ms,
+            last_mirrored_backup_id=node.last_mirrored_backup_id,
+            last_mirrored_at=_ensure_utc_opt(node.last_mirrored_at),
             server_time_utc=now_utc,
         )
 

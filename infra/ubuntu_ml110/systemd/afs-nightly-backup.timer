@@ -1,0 +1,11 @@
+[Unit]
+Description=AFS Sulur 02:15 IST Daily Encrypted Backup Timer (Runs Missed Job After Shutdown)
+
+[Timer]
+OnCalendar=*-*-* 02:15:00
+Persistent=true
+RandomizedDelaySec=0
+Unit=afs-nightly-backup.service
+
+[Install]
+WantedBy=timers.target

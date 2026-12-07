@@ -34,13 +34,16 @@ class EdgeSettings(BaseSettings):
     LOCAL_DB_PATH: str = "/var/lib/afs-edge/edge_cache.sqlite3"
     STORAGE_SSD_PATH: str | None = None
     STORAGE_HDD_PATH: str | None = None
+    HDD_BACKUP_MIRROR_DIR: str | None = None
+    BACKUP_RETENTION_DAYS: int = Field(default=200, ge=185, le=3650)
     CORE_SERVER_URL: str = "http://127.0.0.1:8000"
     EDGE_NODE_TOKEN: str = ""
     TIMEZONE: str = "Asia/Kolkata"
     TIMEZONE_OFFSET_MIN: int = 330
-    SYNC_INTERVAL_SEC: float = Field(default=15.0, ge=1.0, le=3600.0)
+    SYNC_INTERVAL_SEC: float = Field(default=5.0, ge=0.05, le=3600.0)
     HTTP_TIMEOUT_SEC: float = Field(default=5.0, ge=0.5, le=60.0)
     DELTA_PAGE_LIMIT: int = Field(default=500, ge=1, le=2000)
+    ENABLE_BACKGROUND_SYNC_LOOP: bool = False
     START_BACKGROUND_SYNC: bool = False
     LOG_LEVEL: str = "INFO"
     LOG_JSON: bool = True

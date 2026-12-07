@@ -16,6 +16,7 @@ from core_server.api.biometrics import router as biometrics_router
 from core_server.api.command import router as command_router
 from core_server.api.devices import router as devices_router
 from core_server.api.edge_sync import router as edge_sync_router
+from core_server.api.ha_cluster import router as ha_cluster_router
 from core_server.api.health import router as health_router
 from core_server.api.iclock import router as iclock_router
 from core_server.api.identities import router as identities_router
@@ -35,9 +36,11 @@ from core_server.services.adms_ingestion_service import AdmsIngestionService
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.boot_reconciler import BootReconciler
 from core_server.services.command_watchdog_service import CommandWatchdogService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.edge_sync_service import EdgeSyncService
+from core_server.services.ha_backup_service import HaBackupService
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
@@ -133,6 +136,16 @@ def create_app(
         policy_service=policy_governance_service,
         adms_orchestrator=adms_sync_orchestrator,
     )
+    boot_reconciler = BootReconciler(
+        lifecycle_service=lifecycle_service,
+        audit_service=audit_service,
+        adms_orchestrator=adms_sync_orchestrator,
+    )
+    ha_backup_service = HaBackupService(
+        settings=resolved_settings,
+        vault=vault,
+        audit_service=audit_service,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -156,6 +169,11 @@ def create_app(
         application.state.adms_ingestion_service = adms_ingestion_service
         application.state.command_watchdog_service = command_watchdog_service
         application.state.edge_sync_service = edge_sync_service
+        application.state.boot_reconciler = boot_reconciler
+        application.state.ha_backup_service = ha_backup_service
+        if resolved_settings.AUTO_BOOT_RECONCILE:
+            async with resolved_infra.session_factory() as boot_session:
+                await boot_reconciler.run_cold_boot_reconciliation(boot_session)
         try:
             yield
         finally:
@@ -187,6 +205,8 @@ def create_app(
     application.state.adms_ingestion_service = adms_ingestion_service
     application.state.command_watchdog_service = command_watchdog_service
     application.state.edge_sync_service = edge_sync_service
+    application.state.boot_reconciler = boot_reconciler
+    application.state.ha_backup_service = ha_backup_service
 
     _ui_csp = (
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
@@ -223,6 +243,7 @@ def create_app(
     application.include_router(command_router)
     application.include_router(policies_router)
     application.include_router(edge_sync_router)
+    application.include_router(ha_cluster_router)
     application.include_router(ws_live_router)
 
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"

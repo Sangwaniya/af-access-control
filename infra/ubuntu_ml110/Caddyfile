@@ -1,0 +1,33 @@
+# Caddy Reverse Proxy — HPE ProLiant ML110 Gen11 (100% Air-Gapped Local PKI)
+# Port 80 is strictly restricted to eSSL ZAM70-NF70VA ADMS /iclock/* traffic on VLAN 10.
+# All UI, API, WebSocket, edge-sync, and HA endpoints require TLS 1.3 over :443.
+
+{
+	auto_https disable_redirects
+	ocsp_stapling off
+}
+
+http://:80 {
+	@adms_iclock path /iclock/*
+	handle @adms_iclock {
+		reverse_proxy afs-core:8000
+	}
+	handle {
+		redir https://{host}{uri} permanent
+	}
+}
+
+https://:443 {
+	tls internal {
+		protocols tls1.3
+	}
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		-Server
+	}
+	reverse_proxy afs-core:8000 {
+		flush_interval -1
+	}
+}
