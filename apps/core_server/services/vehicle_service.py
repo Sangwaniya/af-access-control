@@ -6,7 +6,7 @@ import calendar
 import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -137,9 +137,55 @@ def _last_day_of_month(target: date) -> date:
     return date(target.year, target.month, days_in_month)
 
 
+class VehicleComplianceSubject(Protocol):
+    """Structural protocol satisfied by VehicleRecord and VehicleEdgeCacheItem."""
+
+    @property
+    def vehicle_pass_code(self) -> str: ...
+    @property
+    def station_permit_no(self) -> str | None: ...
+    @property
+    def rc_number(self) -> str | None: ...
+    @property
+    def rc_expiry(self) -> date | None: ...
+    @property
+    def dl_number(self) -> str | None: ...
+    @property
+    def dl_expiry(self) -> date | None: ...
+    @property
+    def insurance_policy_no(self) -> str | None: ...
+    @property
+    def insurance_expiry(self) -> date | None: ...
+    @property
+    def puc_number(self) -> str | None: ...
+    @property
+    def puc_expiry(self) -> date | None: ...
+    @property
+    def exempt_documents(self) -> list[str]: ...
+    @property
+    def permit_valid_from(self) -> date: ...
+    @property
+    def permit_valid_until(self) -> date: ...
+    @property
+    def is_blacklisted(self) -> bool: ...
+    @property
+    def status(self) -> VehicleStatus: ...
+    @property
+    def status_reason(self) -> str | None: ...
+
+
+class OwnerComplianceSubject(Protocol):
+    """Structural protocol satisfied by IdentityProfile and edge owner cache records."""
+
+    @property
+    def status(self) -> IdentityStatus: ...
+    @property
+    def valid_until(self) -> date: ...
+
+
 def evaluate_vehicle_compliance(
-    vehicle: VehicleRecord | None,
-    owner: IdentityProfile | None,
+    vehicle: VehicleComplianceSubject | None,
+    owner: OwnerComplianceSubject | None,
     as_of_date: date,
     yellow_warning_days: int = 30,
     include_current_month_end: bool = True,
@@ -241,8 +287,8 @@ def evaluate_vehicle_compliance(
 
 
 def _resolve_red_reason(
-    vehicle: VehicleRecord,
-    owner: IdentityProfile | None,
+    vehicle: VehicleComplianceSubject,
+    owner: OwnerComplianceSubject | None,
     as_of_date: date,
     items: Sequence[CertificateComplianceItem],
 ) -> str | None:
@@ -266,7 +312,7 @@ def _resolve_red_reason(
 
 
 def _resolve_yellow_reason(
-    owner: IdentityProfile | None,
+    owner: OwnerComplianceSubject | None,
     as_of_date: date,
     horizon_date: date,
     items: Sequence[CertificateComplianceItem],

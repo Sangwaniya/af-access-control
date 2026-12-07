@@ -1,6 +1,11 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Theme } from "@astryxdesign/core/theme";
 import type {
   DeviceResponse,
   GateAccessWindowResponse,
@@ -8,10 +13,11 @@ import type {
   OperatorMeResponse,
   StationPolicyPayload,
 } from "../api/types";
-import { defaultThemeSlug, themes } from "../astryx-themes";
+import { ConsoleProviders } from "../components/ConsoleProviders";
 import { EntityInspectorDrawer } from "../components/EntityInspectorDrawer";
 import { EnrollmentAndQrRenewTab } from "../pages/EnrollmentAndQrRenewTab";
 import { PolicyAndRuleStudioTab } from "../pages/PolicyAndRuleStudioTab";
+import { CUSTOM_SHIFTS_STORAGE_KEY } from "../utils/shiftWindows";
 
 const ADMIN_ME: OperatorMeResponse = {
   operator_id: "op-admin-1",
@@ -217,15 +223,24 @@ describe("AstryxUxAndDrawerFlow", () => {
     );
     vi.stubGlobal("fetch", fetchMock);
 
-    render(
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+    const { container } = render(
+      <ConsoleProviders mode="dark">
         <EnrollmentAndQrRenewTab
           me={ADMIN_ME}
           token="admin-jwt"
           activePolicy={SAMPLE_POLICY_PAYLOAD}
         />
-      </Theme>
+      </ConsoleProviders>
     );
+
+    // Required fields show '*' marker (with hidden bullet separator) and no Required/Optional text
+    expect(screen.queryByText(/^(Required|Optional)$/i)).not.toBeInTheDocument();
+    const fieldLabelStars = Array.from(
+      container.querySelectorAll(".astryx-field-label > span:not([dir])")
+    ).map((el) => el.textContent?.trim() ?? "");
+    expect(fieldLabelStars.some((txt) => txt.endsWith("*"))).toBe(true);
+    expect(fieldLabelStars).not.toContain("Required");
+    expect(fieldLabelStars).not.toContain("Optional");
 
     // Step 0 -> pick Contractors & Shops card and enter Full Name + Permit No
     fireEvent.click(
@@ -313,7 +328,7 @@ describe("AstryxUxAndDrawerFlow", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode="dark">
         <EntityInspectorDrawer
           entity={{ kind: "IDENTITY", data: SAMPLE_IDENTITY }}
           me={ADMIN_ME}
@@ -324,7 +339,7 @@ describe("AstryxUxAndDrawerFlow", () => {
           onEntityUpdated={() => {}}
           onDataChanged={() => {}}
         />
-      </Theme>
+      </ConsoleProviders>
     );
 
     expect(screen.getByText(/Technician S\. Ramesh/i)).toBeInTheDocument();
@@ -371,9 +386,9 @@ describe("AstryxUxAndDrawerFlow", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode="dark">
         <PolicyAndRuleStudioTab me={ADMIN_ME} token="admin-jwt" />
-      </Theme>
+      </ConsoleProviders>
     );
 
     await waitFor(() => {
@@ -393,5 +408,130 @@ describe("AstryxUxAndDrawerFlow", () => {
     expect(
       screen.getByText(/Confirm Emergency Surge Activation \(Step 2\/2\)/i)
     ).toBeInTheDocument();
+  });
+
+  it("provides rich shift presets and persists user-created custom shift timings locally", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.includes("/api/v1/access-windows")) {
+        return new Response(JSON.stringify(SAMPLE_WINDOWS), { status: 200 });
+      }
+      if (url.includes("/api/v1/devices")) {
+        return new Response(JSON.stringify(SAMPLE_DEVICES), { status: 200 });
+      }
+      if (url.includes("/api/v1/identities")) {
+        return new Response(JSON.stringify([SAMPLE_IDENTITY]), {
+          status: 200,
+        });
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ConsoleProviders mode="dark">
+        <EnrollmentAndQrRenewTab
+          me={ADMIN_ME}
+          token="admin-jwt"
+          activePolicy={SAMPLE_POLICY_PAYLOAD}
+        />
+      </ConsoleProviders>
+    );
+
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Contractors & Shops/i })
+    );
+    fireEvent.change(screen.getByLabelText(/Full Legal Name/i), {
+      target: { value: "Hangar Electrician" },
+    });
+    fireEvent.change(screen.getByLabelText(/Contractor \/ Permit No/i), {
+      target: { value: "MES-9901" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Next: Sponsor & Gate Matrix/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Gate & Shift-Window Permission Matrix/i)
+      ).toBeInTheDocument();
+    });
+
+    // Built-in presets appear alongside 24x7 Unbounded Shift
+    const bulkShiftListbox = screen.getByRole("listbox", {
+      name: /Apply Shift to All Permitted/i,
+      hidden: true,
+    });
+    expect(bulkShiftListbox.textContent).toContain("Morning Watch (Shift A)");
+    expect(bulkShiftListbox.textContent).toContain("Night Watch (Shift C)");
+
+    // Open Custom Shift Manager and save a new local shift
+    fireEvent.click(
+      screen.getByRole("button", { name: /\+ New Custom Shift/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Custom Shift Timings & Station Library/i)
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "09:00–18:00" }));
+    fireEvent.change(screen.getByLabelText(/Shift Display Name/i), {
+      target: { value: "Hangar Tech Shift" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Save Custom Shift Locally/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Saved custom shift "Hangar Tech Shift" \(09:00–18:00 IST\) locally/i)
+      ).toBeInTheDocument();
+    });
+
+    const stored = window.localStorage.getItem(CUSTOM_SHIFTS_STORAGE_KEY);
+    expect(stored).toContain("Hangar Tech Shift");
+
+    fireEvent.click(screen.getByRole("button", { name: "Done" }));
+    expect(
+      screen.getByRole("listbox", {
+        name: /Apply Shift to All Permitted/i,
+        hidden: true,
+      }).textContent
+    ).toContain("Hangar Tech Shift (09:00–18:00 IST · Saved)");
+
+    // Remount cleanly and verify custom shift stays available from localStorage
+    cleanup();
+    render(
+      <ConsoleProviders mode="dark">
+        <EnrollmentAndQrRenewTab
+          me={ADMIN_ME}
+          token="admin-jwt"
+          activePolicy={SAMPLE_POLICY_PAYLOAD}
+        />
+      </ConsoleProviders>
+    );
+
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Contractors & Shops/i })
+    );
+    fireEvent.change(screen.getByLabelText(/Full Legal Name/i), {
+      target: { value: "Hangar Technician Two" },
+    });
+    fireEvent.change(screen.getByLabelText(/Contractor \/ Permit No/i), {
+      target: { value: "MES-9902" },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Next: Sponsor & Gate Matrix/i })
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByRole("listbox", {
+          name: /Apply Shift to All Permitted/i,
+          hidden: true,
+        }).textContent
+      ).toContain("Hangar Tech Shift (09:00–18:00 IST · Saved)");
+    });
   });
 });

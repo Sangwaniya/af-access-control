@@ -14,13 +14,14 @@ from argon2 import PasswordHasher
 from argon2.exceptions import InvalidHashError, VerificationError, VerifyMismatchError
 from fastapi import Depends, HTTPException, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from core_server.config import Settings
 from shared_contracts.enums import SystemRole
 
 _SIGNING_SCHEME = "afs1"
 _KIOSK_SIGNING_SCHEME = "afsk1"
+_EDGE_NODE_SIGNING_SCHEME = "afse1"
 _PASSWORD_HASHER = PasswordHasher()
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 
@@ -62,6 +63,21 @@ class KioskDisplayPrincipal(BaseModel):
     jti: str
     issued_at: datetime
     expires_at: datetime
+
+
+class WorkstationNodePrincipal(BaseModel):
+    """Least-privilege workstation principal extracted from a signed EDGE_NODE token."""
+
+    model_config: ClassVar[ConfigDict] = ConfigDict(extra="forbid", frozen=True)
+
+    token_kind: Literal["EDGE_NODE"] = Field(default="EDGE_NODE")
+    node_id: UUID
+    workstation_code: str
+    assigned_gate_id: str
+    is_hot_standby: bool
+    jti: str = ""
+    issued_at: datetime | None = None
+    expires_at: datetime | None = None
 
 
 def hash_password(password: str) -> str:
@@ -308,6 +324,93 @@ class TokenService:
             return kiosk
         return self.verify_operator_token(token_str, now=now)
 
+    def issue_edge_node_token(
+        self,
+        *,
+        node_id: UUID,
+        workstation_code: str,
+        assigned_gate_id: str,
+        is_hot_standby: bool,
+        ttl_days: int = 365,
+        now: datetime | None = None,
+    ) -> tuple[str, datetime]:
+        """Mint a domain-separated HMAC-SHA256 EDGE_NODE token for a workstation daemon."""
+        if ttl_days < 1 or ttl_days > 1825:
+            raise ValueError("ttl_days must be between 1 and 1825")
+        norm_code = workstation_code.strip().upper()
+        norm_gate = assigned_gate_id.strip().upper()
+        if not norm_code or not norm_gate:
+            raise ValueError("workstation_code and assigned_gate_id must not be blank")
+
+        issued_at = (now or datetime.now(UTC)).astimezone(UTC)
+        expires_at = issued_at + timedelta(days=ttl_days)
+        claims: dict[str, Any] = {
+            "token_kind": "EDGE_NODE",
+            "sub": str(node_id),
+            "workstation_code": norm_code,
+            "assigned_gate_id": norm_gate,
+            "is_hot_standby": bool(is_hot_standby),
+            "iat": int(issued_at.timestamp()),
+            "exp": int(expires_at.timestamp()),
+            "jti": uuid4().hex,
+        }
+        canonical = json.dumps(claims, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        payload_b64 = _b64u_encode(canonical)
+        signing_input = f"{_EDGE_NODE_SIGNING_SCHEME}.{payload_b64}"
+        signature_b64 = self._sign_segment(signing_input)
+        return (f"{signing_input}.{signature_b64}", expires_at)
+
+    def verify_edge_node_token(
+        self,
+        token_str: str,
+        now: datetime | None = None,
+    ) -> WorkstationNodePrincipal:
+        """Verify HMAC-SHA256 signature, EDGE_NODE domain claim, and expiry."""
+        parts = token_str.split(".")
+        if len(parts) != 3 or parts[0] != _EDGE_NODE_SIGNING_SCHEME:
+            raise AuthenticationError("Malformed edge node credential")
+
+        scheme, payload_b64, signature_b64 = parts
+        expected_sig = self._sign_segment(f"{scheme}.{payload_b64}")
+        if not hmac.compare_digest(signature_b64, expected_sig):
+            raise AuthenticationError("Edge node credential signature verification failed")
+
+        try:
+            claims = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise AuthenticationError("Corrupted edge node credential claims") from exc
+
+        if not isinstance(claims, dict) or claims.get("token_kind") != "EDGE_NODE":
+            raise AuthenticationError("Invalid edge node token_kind claim")
+
+        try:
+            iat_ts = int(claims["iat"])
+            exp_ts = int(claims["exp"])
+            node_id = UUID(str(claims["sub"]))
+            workstation_code = str(claims["workstation_code"]).strip().upper()
+            assigned_gate_id = str(claims["assigned_gate_id"]).strip().upper()
+            is_hot_standby = bool(claims["is_hot_standby"])
+            jti = str(claims["jti"]).strip()
+        except (KeyError, TypeError, ValueError) as exc:
+            raise AuthenticationError("Incomplete or invalid edge node claims") from exc
+
+        if not workstation_code or not assigned_gate_id or not jti:
+            raise AuthenticationError("Blank required fields in edge node claims")
+
+        current_ts = int((now or datetime.now(UTC)).astimezone(UTC).timestamp())
+        if current_ts >= exp_ts:
+            raise AuthenticationError("Edge node credential expired")
+
+        return WorkstationNodePrincipal(
+            node_id=node_id,
+            workstation_code=workstation_code,
+            assigned_gate_id=assigned_gate_id,
+            is_hot_standby=is_hot_standby,
+            jti=jti,
+            issued_at=datetime.fromtimestamp(iat_ts, tz=UTC),
+            expires_at=datetime.fromtimestamp(exp_ts, tz=UTC),
+        )
+
 
 def get_token_service(request: Request) -> TokenService:
     """Resolve TokenService from FastAPI application state."""
@@ -376,6 +479,27 @@ def require_gate_wall_viewer(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=str(exc),
         ) from exc
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def require_edge_node(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_SCHEME)],
+    token_service: Annotated[TokenService, Depends(get_token_service)],
+) -> WorkstationNodePrincipal:
+    """FastAPI dependency permitting only scoped EDGE_NODE workstation tokens."""
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing EDGE_NODE bearer credential",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    try:
+        return token_service.verify_edge_node_token(credentials.credentials)
     except AuthenticationError as exc:
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,

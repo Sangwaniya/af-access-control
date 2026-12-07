@@ -5,14 +5,10 @@
   --font-family-heading: var(--font-sans);
   --font-family-code: var(--font-mono);
 
-  --afs-bg-void: #050912;
-  --afs-bg-slate: #0b1324;
-  --afs-bg-panel: #111c32;
-  --afs-border-tactical: #263650;
   --afs-green: #10b981;
   --afs-amber: #f59e0b;
   --afs-red: #ef4444;
-  --afs-sky: #38bdf8;
+  --afs-sky: #0284c7;
 }
 
 html,
@@ -22,14 +18,52 @@ body,
   padding: 0;
   min-height: 100%;
   font-family: var(--font-sans);
-  background-color: #070d19;
-  color: #f8fafc;
+  background-color: var(--color-background-body, #070d19);
+  color: var(--color-text-primary, #f8fafc);
   -webkit-font-smoothing: antialiased;
+  transition: background-color 160ms ease, color 160ms ease;
 }
 
-.mono {
+html[data-theme="light"],
+html[data-astryx-scheme="light"] {
+  background-color: #f1f5f9;
+  color: #0f172a;
+}
+
+html[data-theme="dark"],
+html[data-astryx-scheme="dark"] {
+  background-color: #070d19;
+  color: #f8fafc;
+}
+
+.mono,
+.afs-mono {
   font-family: var(--font-mono);
   font-variant-numeric: tabular-nums;
+}
+
+/* ---------- Form Required Asterisk (*) Styling (Red * only, no Required/Optional text) ---------- */
+
+.astryx-field-label > span:not([dir]) {
+  color: var(--color-error, #dc2626);
+  font-weight: 800;
+  margin-inline-start: 0.18rem;
+  font-size: 1.05em;
+  line-height: 1;
+}
+
+.astryx-field-label > span:not([dir]) > span[aria-hidden="true"] {
+  display: none;
+}
+
+/* ---------- Fluid Surface Elevation & Interactive Polish ---------- */
+
+.astryx-card {
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+[data-theme="light"] .astryx-card {
+  box-shadow: 0 1px 2px rgba(15, 23, 42, 0.05), 0 4px 12px rgba(15, 23, 42, 0.03);
 }
 
 /* ---------- Tactical Proportion Bar ---------- */
@@ -40,8 +74,8 @@ body,
   height: 12px;
   border-radius: 999px;
   overflow: hidden;
-  background: rgba(148, 163, 184, 0.14);
-  border: 1px solid var(--afs-border-tactical);
+  background: var(--color-background-muted, rgba(148, 163, 184, 0.16));
+  border: 1px solid var(--color-border, #263650);
 }
 
 .afs-prop-seg {
@@ -49,31 +83,48 @@ body,
   transition: width 220ms ease;
 }
 
-/* ---------- Official Approval Lineage Seal ---------- */
+/* ---------- Official Approval Lineage Seal (Light & Dark Adaptive) ---------- */
 
 .afs-lineage-seal {
-  background: linear-gradient(180deg, rgba(15, 23, 42, 0.95), rgba(10, 18, 34, 0.98));
-  border: 1px solid rgba(56, 189, 248, 0.45);
-  border-radius: var(--radius-container, 11px);
-  padding: 0.95rem 1.1rem;
+  background: var(--color-background-card, #131e33);
+  border: 1px solid var(--color-border-emphasized, #3b5073);
+  border-inline-start: 4px solid var(--color-accent, #38bdf8);
+  border-radius: var(--radius-container, 12px);
+  padding: 1rem 1.15rem;
 }
 
-/* ---------- Visual 001-200 RFID Pool Picker ---------- */
+/* ---------- License Plate Plaque ---------- */
+
+.afs-plate-plaque {
+  font-family: var(--font-mono);
+  font-weight: 900;
+  letter-spacing: 0.07em;
+  background: var(--color-background-muted, #17243a);
+  color: var(--color-text-primary, #f8fafc);
+  border: 1.5px solid var(--color-border-emphasized, #3b5073);
+  border-radius: 0.45rem;
+  padding: 0.28rem 0.65rem;
+  display: inline-block;
+}
+
+/* ---------- Visual 001-200 RFID Pool Picker (Light & Dark Adaptive) ---------- */
 
 .afs-rfid-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(64px, 1fr));
-  gap: 0.4rem;
-  max-height: 280px;
+  gap: 0.45rem;
+  max-height: 290px;
   overflow-y: auto;
-  padding: 0.25rem;
+  padding: 0.35rem;
+  border-radius: var(--radius-element, 8px);
+  background: var(--color-background-muted, rgba(148, 163, 184, 0.08));
 }
 
 .afs-rfid-tile {
   appearance: none;
-  border: 1px solid var(--afs-border-tactical);
-  border-radius: 0.45rem;
-  padding: 0.4rem 0.25rem;
+  border: 1.5px solid var(--color-border, #334155);
+  border-radius: 0.5rem;
+  padding: 0.42rem 0.25rem;
   font-family: var(--font-mono);
   font-size: 0.78rem;
   font-weight: 700;
@@ -82,44 +133,47 @@ body,
   flex-direction: column;
   align-items: center;
   gap: 0.1rem;
-  color: #f8fafc;
-  background: #0f172a;
-  transition: transform 110ms ease, border-color 110ms ease, background-color 110ms ease;
+  color: var(--color-text-primary, #f8fafc);
+  background: var(--color-background-surface, #0f172a);
+  transition: transform 110ms ease, border-color 110ms ease, background-color 110ms ease, box-shadow 110ms ease;
 }
 
-.afs-rfid-tile:hover:not(:disabled) {
-  transform: translateY(-1px);
+@media (hover: hover) {
+  .afs-rfid-tile:hover:not(:disabled) {
+    transform: translateY(-1px);
+    box-shadow: 0 3px 10px rgba(15, 23, 42, 0.14);
+  }
 }
 
 .afs-rfid-tile.batch-pink {
-  border-color: rgba(244, 114, 182, 0.55);
-  background: rgba(190, 24, 93, 0.16);
+  border-color: rgba(219, 39, 119, 0.52);
+  background: rgba(236, 72, 153, 0.14);
 }
 
 .afs-rfid-tile.batch-amber {
-  border-color: rgba(245, 158, 11, 0.55);
-  background: rgba(180, 83, 9, 0.18);
+  border-color: rgba(217, 119, 6, 0.55);
+  background: rgba(245, 158, 11, 0.16);
 }
 
 .afs-rfid-tile.batch-red {
-  border-color: rgba(239, 68, 68, 0.55);
-  background: rgba(185, 28, 28, 0.18);
+  border-color: rgba(220, 38, 38, 0.58);
+  background: rgba(239, 68, 68, 0.15);
 }
 
 .afs-rfid-tile.batch-blue {
-  border-color: rgba(56, 189, 248, 0.55);
-  background: rgba(3, 105, 161, 0.18);
+  border-color: rgba(2, 132, 199, 0.55);
+  background: rgba(56, 189, 248, 0.16);
 }
 
 .afs-rfid-tile.is-selected {
-  outline: 2px solid #38bdf8;
+  outline: 2.5px solid var(--color-accent, #38bdf8);
   outline-offset: 1px;
-  background: rgba(56, 189, 248, 0.26);
-  border-color: #7dd3fc;
+  background: var(--color-accent-muted, rgba(56, 189, 248, 0.25));
+  border-color: var(--color-accent, #38bdf8);
 }
 
 .afs-rfid-tile:disabled {
-  opacity: 0.38;
+  opacity: 0.4;
   cursor: not-allowed;
   text-decoration: line-through;
 }
@@ -334,15 +388,4 @@ body,
 
 .tv-cert-card.tier-red {
   border-color: #ef4444;
-}
-
-.afs-plate-plaque {
-  font-family: var(--font-mono);
-  font-weight: 900;
-  letter-spacing: 0.07em;
-  background: #050a14;
-  border: 1.5px solid #475569;
-  border-radius: 0.45rem;
-  padding: 0.28rem 0.65rem;
-  display: inline-block;
 }

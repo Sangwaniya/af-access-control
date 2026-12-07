@@ -24,12 +24,12 @@ export const afsTacticalTheme = defineTheme({
     },
   },
 
-  motion: { fast: 110, medium: 240, slow: 520, ratio: 0.75 },
+  motion: { fast: 110, medium: 220, slow: 460, ratio: 0.75 },
 
   tokens: {
-    "--color-background-body": ["#eef2f7", "#070d19"],
+    "--color-background-body": ["#f1f5f9", "#070d19"],
     "--color-background-surface": ["#ffffff", "#0f172a"],
-    "--color-background-card": ["#f8fafc", "#131e33"],
+    "--color-background-card": ["#ffffff", "#131e33"],
     "--color-background-popover": ["#ffffff", "#18253d"],
     "--color-background-muted": ["#e2e8f0", "#17243a"],
 
@@ -38,8 +38,8 @@ export const afsTacticalTheme = defineTheme({
     "--color-accent-muted": ["#dbeafe", "#0c4a6e66"],
 
     "--color-text-primary": ["#0f172a", "#f8fafc"],
-    "--color-text-secondary": ["#334155", "#cbd5e1"],
-    "--color-text-disabled": ["#64748b", "#64748b"],
+    "--color-text-secondary": ["#475569", "#cbd5e1"],
+    "--color-text-disabled": ["#94a3b8", "#64748b"],
     "--color-text-accent": ["#1d4ed8", "#7dd3fc"],
 
     "--color-icon-primary": ["#0f172a", "#f8fafc"],
@@ -48,14 +48,14 @@ export const afsTacticalTheme = defineTheme({
 
     "--color-border": ["#cbd5e1", "#263650"],
     "--color-border-emphasized": ["#94a3b8", "#3b5073"],
-    "--color-border-control": ["#64748b", "#475e80"],
+    "--color-border-control": ["#94a3b8", "#475e80"],
 
     "--color-info": ["#0284c7", "#38bdf8"],
     "--color-info-muted": ["#e0f2fe", "#0c4a6e66"],
     "--color-on-info": ["#ffffff", "#04101d"],
     "--color-on-info-muted": ["#075985", "#bae6fd"],
 
-    "--color-success": ["#0f766e", "#10b981"],
+    "--color-success": ["#059669", "#10b981"],
     "--color-success-muted": ["#d1fae5", "#064e3b88"],
     "--color-on-success": ["#ffffff", "#022c22"],
     "--color-on-success-muted": ["#065f46", "#6ee7b7"],
@@ -73,11 +73,11 @@ export const afsTacticalTheme = defineTheme({
     "--color-text-info": ["#0369a1", "#7dd3fc"],
     "--color-text-success": ["#047857", "#6ee7b7"],
     "--color-text-warning": ["#b45309", "#fcd34d"],
-    "--color-text-error": ["#b91c1c", "#fca5a5"],
+    "--color-text-error": ["#dc2626", "#f87171"],
 
     "--radius-inner": "0.375rem",
-    "--radius-element": "0.5rem",
-    "--radius-container": "0.6875rem",
+    "--radius-element": "0.55rem",
+    "--radius-container": "0.75rem",
     "--radius-page": "1rem",
 
     "--font-family-body":

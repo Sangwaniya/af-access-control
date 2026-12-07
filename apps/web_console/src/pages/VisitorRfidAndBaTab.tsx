@@ -707,7 +707,7 @@ export function VisitorRfidAndBaTab({
                     label={
                       requiresEscort
                         ? "Mandatory Authorised Escort Identity UUID"
-                        : "Escort Identity UUID (Optional in Green/Amber)"
+                        : "Escort Identity UUID"
                     }
                     value={escortIdentityId}
                     onChange={(idVal) => setEscortIdentityId(idVal)}

@@ -52,7 +52,15 @@ import {
 import { ApprovalLineageCard } from "./ApprovalLineageCard";
 import { BiometricApproverModal } from "./BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
-import { CameraIcon, PrinterIcon, QrCodeIcon } from "./Icons";
+import { CameraIcon, ClockIcon, PrinterIcon, QrCodeIcon } from "./Icons";
+import { ShiftManagerDialog } from "./ShiftManagerDialog";
+import {
+  buildGateShiftOptions,
+  getAllAvailableLocalShifts,
+  hydratePermSelectionsFromIdentity,
+  resolvePermissionsAndLocalSchedules,
+  type SavedShiftDefinition,
+} from "../utils/shiftWindows";
 
 export type InspectedEntity =
   | { kind: "IDENTITY"; data: IdentityDetailResponse }
@@ -68,6 +76,7 @@ interface EntityInspectorDrawerProps {
   onClose: () => void;
   onEntityUpdated: (updated: InspectedEntity) => void;
   onDataChanged: () => Promise<void> | void;
+  onWindowsChanged?: () => Promise<void> | void;
 }
 
 type PendingDrawerBioAction =
@@ -101,11 +110,16 @@ export function EntityInspectorDrawer({
   onClose,
   onEntityUpdated,
   onDataChanged,
+  onWindowsChanged,
 }: EntityInspectorDrawerProps) {
   const [renewValidUntil, setRenewValidUntil] = useState(addDaysIso(365));
   const [drawerGates, setDrawerGates] = useState<
     Record<string, GatePermissionInput>
   >({});
+  const [localShifts, setLocalShifts] = useState<SavedShiftDefinition[]>(() =>
+    getAllAvailableLocalShifts()
+  );
+  const [shiftManagerOpen, setShiftManagerOpen] = useState(false);
   const [cameraDeviceSerial, setCameraDeviceSerial] = useState("ESSL-SULUR-001");
   const [cameraBioType, setCameraBioType] = useState<"9" | "1">("9");
   const [qrSlip, setQrSlip] = useState<QrStickySlipResponse | null>(null);
@@ -149,19 +163,17 @@ export function EntityInspectorDrawer({
     setQrSlip(null);
     setSyncPlan(null);
     setPendingAction(null);
+    setLocalShifts(getAllAvailableLocalShifts());
     if (!entity) {
       return;
     }
     if (entity.kind === "IDENTITY") {
-      const map: Record<string, GatePermissionInput> = {};
-      for (const perm of entity.data.gate_permissions) {
-        map[perm.gate_id] = {
-          gate_id: perm.gate_id,
-          window_code: perm.window_code,
-          is_allowed: perm.is_allowed,
-        };
-      }
-      setDrawerGates(map);
+      setDrawerGates(
+        hydratePermSelectionsFromIdentity(
+          entity.data.gate_permissions,
+          entity.data.custom_metadata
+        )
+      );
       setRenewValidUntil(addDaysIso(365));
       const desk = devices.find(
         (d) =>
@@ -267,13 +279,18 @@ export function EntityInspectorDrawer({
         );
         onEntityUpdated({ kind: "IDENTITY", data: updated });
       } else if (pendingAction.kind === "SAVE_GATE_MATRIX") {
+        const { backendPermissions } = resolvePermissionsAndLocalSchedules(
+          Object.values(drawerGates),
+          windows,
+          localShifts
+        );
         const plan = await apiRequest<GatePermissionsSyncPlanResponse>(
           `/api/v1/identities/${entity.data.id}/gate-permissions`,
           {
             method: "PUT",
             token,
             approverTicket: ticket,
-            body: { permissions: Object.values(drawerGates) },
+            body: { permissions: backendPermissions },
           }
         );
         setSyncPlan(plan);
@@ -389,14 +406,6 @@ export function EntityInspectorDrawer({
             label: `${d.display_name} (${d.serial_number})`,
           }))
       : [{ value: "ESSL-SULUR-001", label: "Pass Gate Counter 1 (ESSL-SULUR-001)" }];
-
-  const windowOptions = [
-    { value: "", label: "24×7 Unrestricted" },
-    ...windows.map((w) => ({
-      value: w.window_code,
-      label: `${w.display_name} (${w.start_time_ist.slice(0, 5)}–${w.end_time_ist.slice(0, 5)})`,
-    })),
-  ];
 
   return (
     <>
@@ -676,20 +685,29 @@ export function EntityInspectorDrawer({
                         {canEditGatesAndStatus && (
                           <Card padding={3}>
                             <VStack gap={3}>
-                              <HStack hAlign="between" vAlign="center">
+                              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                                 <Heading level={4}>
                                   Permitted Gates &amp; Shift Windows
                                 </Heading>
-                                <Button
-                                  size="sm"
-                                  variant="primary"
-                                  label="Save Gate Matrix"
-                                  onClick={() =>
-                                    setPendingAction({
-                                      kind: "SAVE_GATE_MATRIX",
-                                    })
-                                  }
-                                />
+                                <HStack gap={1.5}>
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    icon={<ClockIcon width={14} height={14} />}
+                                    label="Manage Shifts"
+                                    onClick={() => setShiftManagerOpen(true)}
+                                  />
+                                  <Button
+                                    size="sm"
+                                    variant="primary"
+                                    label="Save Gate Matrix"
+                                    onClick={() =>
+                                      setPendingAction({
+                                        kind: "SAVE_GATE_MATRIX",
+                                      })
+                                    }
+                                  />
+                                </HStack>
                               </HStack>
 
                               <Grid columns={{ minWidth: 230 }} gap={2}>
@@ -724,7 +742,11 @@ export function EntityInspectorDrawer({
                                             isLabelHidden
                                             size="sm"
                                             value={entry?.window_code ?? ""}
-                                            options={windowOptions}
+                                            options={buildGateShiftOptions(
+                                              gate,
+                                              windows,
+                                              localShifts
+                                            )}
                                             onChange={(v) =>
                                               setDrawerGates((prev) => ({
                                                 ...prev,
@@ -1085,6 +1107,16 @@ export function EntityInspectorDrawer({
         token={token}
         onConfirm={handleConfirmBiometric}
         onCancel={() => setPendingAction(null)}
+      />
+
+      <ShiftManagerDialog
+        isOpen={shiftManagerOpen}
+        onClose={() => setShiftManagerOpen(false)}
+        me={me}
+        token={token}
+        serverWindows={windows}
+        onShiftsUpdated={(updatedShifts) => setLocalShifts(updatedShifts)}
+        onServerWindowsChanged={onWindowsChanged}
       />
     </>
   );

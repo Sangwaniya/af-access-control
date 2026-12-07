@@ -4,7 +4,7 @@ import base64
 import binascii
 import ipaddress
 import re
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -21,6 +21,8 @@ from shared_contracts.enums import (
     CustomFieldType,
     DeviceDockState,
     DeviceOperationalMode,
+    EdgeOperatingMode,
+    EdgeOutboxEventKind,
     EdgeSyncAction,
     EnrollmentModule,
     GatePostureLevel,
@@ -2842,3 +2844,503 @@ class ActiveGovernanceBootstrapResponse(_ImmutableContract):
     custom_rules: list[CustomAccessRuleResponse]
     role_capability_grants: list[RoleCapabilityGrantResponse]
     role_capability_matrix: dict[str, dict[str, RoleCapabilityGrantResponse]]
+
+
+_WORKSTATION_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+
+
+def _normalize_workstation_code(value: str) -> str:
+    normalized = _normalize_required_text(value, "workstation_code").upper()
+    _assert_dpdp_safe_str(normalized, "workstation_code")
+    if _WORKSTATION_CODE_RE.fullmatch(normalized) is None:
+        raise ValueError("workstation_code must match ^[A-Z0-9][A-Z0-9_-]{1,63}$")
+    return normalized
+
+
+class WorkstationNodeRegisterRequest(_ImmutableContract):
+    """Register or update a workstation running afs-edge-agent and issue its EDGE_NODE token."""
+
+    workstation_code: str
+    display_name: str = Field(min_length=2, max_length=160)
+    assigned_gate_id: str
+    lan_ip_address: str | None = None
+    is_hot_standby: bool = False
+    software_version: str = Field(default="0.8.5", min_length=1, max_length=48)
+    ttl_days: int = Field(default=365, ge=1, le=1825)
+
+    @field_validator("workstation_code")
+    @classmethod
+    def _validate_workstation_code(cls, value: str) -> str:
+        return _normalize_workstation_code(value)
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "display_name")
+        if len(normalized) < 2:
+            raise ValueError("display_name must be at least 2 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "display_name")
+
+    @field_validator("assigned_gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "assigned_gate_id").upper()
+        return _assert_dpdp_safe_str(normalized, "assigned_gate_id")
+
+    @field_validator("lan_ip_address")
+    @classmethod
+    def _validate_lan_ip(cls, value: str | None) -> str | None:
+        return _normalize_ip_address(value)
+
+    @field_validator("software_version")
+    @classmethod
+    def _validate_sw_ver(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "software_version"),
+            "software_version",
+        )
+
+
+class WorkstationNodeTokenResponse(_ImmutableContract):
+    """Issued scoped EDGE_NODE credential returned upon workstation registration."""
+
+    node_id: UUID
+    workstation_code: str
+    display_name: str
+    assigned_gate_id: str
+    is_hot_standby: bool
+    token_kind: Literal["EDGE_NODE"] = Field(default="EDGE_NODE")
+    edge_node_token: str
+    expires_at: datetime
+
+
+class WorkstationNodeResponse(_ResponseContract):
+    """Live telemetry projection of a registered workstation node."""
+
+    id: UUID
+    workstation_code: str
+    display_name: str
+    assigned_gate_id: str
+    lan_ip_address: str | None
+    is_hot_standby: bool
+    operating_mode: EdgeOperatingMode
+    software_version: str
+    last_synced_watermark: datetime | None
+    last_heartbeat_at: datetime | None
+    outbox_pending_count: int
+    ssd_free_gb: float | None
+    hdd_free_gb: float | None
+    is_enabled: bool
+    registered_by_service_no: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class EdgeHeartbeatRequest(_ImmutableContract):
+    """Periodic workstation telemetry heartbeat sent by afs-edge-agent to ML110."""
+
+    operating_mode: EdgeOperatingMode
+    last_synced_watermark: datetime | None = None
+    outbox_pending_count: int = Field(default=0, ge=0)
+    ssd_free_gb: float | None = Field(default=None, ge=0.0)
+    hdd_free_gb: float | None = Field(default=None, ge=0.0)
+    software_version: str = Field(default="0.8.5", min_length=1, max_length=48)
+    lan_ip_address: str | None = None
+
+    @field_validator("software_version")
+    @classmethod
+    def _validate_sw_ver(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "software_version"),
+            "software_version",
+        )
+
+    @field_validator("lan_ip_address")
+    @classmethod
+    def _validate_lan_ip(cls, value: str | None) -> str | None:
+        return _normalize_ip_address(value)
+
+
+class EdgeHeartbeatResponse(_ImmutableContract):
+    """Core server acknowledgement returned to workstation edge heartbeat."""
+
+    node_id: UUID
+    workstation_code: str
+    operating_mode: EdgeOperatingMode
+    last_heartbeat_at: datetime
+    last_synced_watermark: datetime | None
+    outbox_pending_count: int
+    server_time_utc: datetime
+
+
+class EdgePolicyBundlePayload(_ImmutableContract):
+    """Complete governance, gate capability, rule, and access-window snapshot for Island Mode."""
+
+    active_policy: StationPolicyVersionResponse
+    gate_capabilities: list[GateCapabilityProfileResponse] = Field(default_factory=list)
+    custom_rules: list[CustomAccessRuleResponse] = Field(default_factory=list)
+    access_windows: list[GateAccessWindowResponse] = Field(default_factory=list)
+
+
+class IdentityEdgeCacheItem(_ImmutableContract):
+    """Compact identity replica item (zero biometric templates) for edge workstation NVMe."""
+
+    id: UUID
+    device_pin: int | None
+    display_pass_code: str
+    full_name: str
+    rank_or_title: str | None = None
+    category: StationCategory
+    unit_or_org: str | None = None
+    residency_type: ResidencyType
+    status: IdentityStatus
+    pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
+    valid_from: date
+    valid_until: date
+    presence_state: PresenceState
+    last_accepted_punch_at: datetime | None = None
+    last_gate_id: str | None = None
+    gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
+    created_approver_stamp: dict[str, Any] = Field(default_factory=dict)
+    updated_at: datetime
+
+
+class VehicleEdgeCacheItem(_ImmutableContract):
+    """Compact vehicle compliance replica item for edge ANPR evaluation in Island Mode."""
+
+    id: UUID
+    vehicle_pass_code: str
+    plate_number_normalized: str
+    plate_format: PlateFormat
+    owner_identity_id: UUID
+    owner_summary: str | None = None
+    owner_status: IdentityStatus | None = None
+    owner_valid_until: date | None = None
+    owner_category: StationCategory | None = None
+    owner_residency_type: ResidencyType | None = None
+    owner_pv_status: PoliceVerificationStatus | None = None
+    owner_custom_metadata: dict[str, Any] = Field(default_factory=dict)
+    vehicle_category: VehicleCategory
+    make_model: str
+    color: str
+    station_permit_no: str | None = None
+    rfid_tag_uid: str | None = None
+    rc_number: str | None = None
+    rc_expiry: date | None = None
+    dl_number: str | None = None
+    dl_holder_name: str | None = None
+    dl_expiry: date | None = None
+    insurance_policy_no: str | None = None
+    insurance_provider: str | None = None
+    insurance_expiry: date | None = None
+    puc_number: str | None = None
+    puc_expiry: date | None = None
+    permit_valid_from: date
+    permit_valid_until: date
+    exempt_documents: list[str] = Field(default_factory=list)
+    status: VehicleStatus
+    status_reason: str | None = None
+    is_blacklisted: bool
+    presence_state: PresenceState
+    last_accepted_scan_at: datetime | None = None
+    last_gate_id: str | None = None
+    updated_at: datetime
+
+
+class VisitorPassEdgeCacheItem(_ImmutableContract):
+    """Compact visitor pass replica item (no raw QR or photos) for offline checkout/BA."""
+
+    id: UUID
+    pass_number: str
+    visitor_full_name: str
+    assigned_zone: SecurityZone
+    granular_subzones: list[str] = Field(default_factory=list)
+    host_identity_id: UUID
+    host_quarter_or_unit: str
+    escort_identity_id: UUID | None = None
+    rfid_card_number: int | None = None
+    purpose_of_visit: str
+    checked_in_gate_id: str
+    valid_from: datetime
+    valid_until: datetime
+    checked_out_at: datetime | None = None
+    checked_out_gate_id: str | None = None
+    status: VisitorPassStatus
+    updated_at: datetime
+
+
+class EdgeDeltaSnapshotResponse(_ImmutableContract):
+    """Paginated watermark delta snapshot served from ML110 to edge workstations."""
+
+    server_watermark_utc: datetime
+    active_policy_bundle: EdgePolicyBundlePayload
+    devices: list[DeviceResponse] = Field(default_factory=list)
+    identities: list[IdentityEdgeCacheItem] = Field(default_factory=list)
+    vehicles: list[VehicleEdgeCacheItem] = Field(default_factory=list)
+    visitor_passes: list[VisitorPassEdgeCacheItem] = Field(default_factory=list)
+    rfid_cards: list[RfidCardResponse] = Field(default_factory=list)
+    next_since_utc: datetime | None = None
+    next_cursor: str | None = None
+    has_more: bool = False
+
+
+class OfflineAdmsPunchPayload(_ImmutableContract):
+    """Outbox payload for an ADMS FRT punch processed locally in Island Mode."""
+
+    device_serial: str
+    device_display_name: str
+    device_pin: int = Field(ge=1, le=2_147_483_647)
+    identity_id: UUID | None = None
+    verify_method: VerificationMethod
+    decision: PunchDecision
+    resulting_presence: PresenceState | None = None
+    raw_attlog_line: str = Field(min_length=1, max_length=1024)
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_serial(cls, value: str) -> str:
+        return _normalize_serial(value)
+
+    @field_validator("device_display_name")
+    @classmethod
+    def _validate_disp_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "device_display_name"),
+            "device_display_name",
+        )
+
+
+class OfflineVehicleAnprPayload(_ImmutableContract):
+    """Outbox payload for an ANPR vehicle scan processed locally in Island Mode."""
+
+    raw_plate_text: str = Field(min_length=1, max_length=64)
+    plate_number_normalized: str = Field(min_length=1, max_length=32)
+    plate_format: PlateFormat
+    lane_type: LaneType = LaneType.FOUR_WHEELER
+    camera_id: str | None = None
+    ocr_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+    source_mode: Literal["EDGE_ANPR_GPU", "SENTRY_MANUAL"] = "EDGE_ANPR_GPU"
+    vehicle_id: UUID | None = None
+    owner_identity_id: UUID | None = None
+    alert_tier: ComplianceAlertTier
+    primary_reason: str
+    movement_decision: PunchDecision
+    resulting_presence: PresenceState | None = None
+    led_banner_snapshot: GateLedVehicleBannerPayload
+
+
+class OfflineVisitorCheckoutPayload(_ImmutableContract):
+    """Outbox payload for a visitor pass checkout executed locally in Island Mode."""
+
+    visitor_pass_id: UUID
+    pass_number: str | None = None
+    device_serial: str | None = None
+    rfid_card_number: int | None = Field(default=None, ge=1, le=200)
+    actor_service_no: str
+    notes: str | None = Field(default=None, max_length=240)
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_serial(cls, value: str | None) -> str | None:
+        return _normalize_serial(value) if value is not None else None
+
+    @field_validator("actor_service_no")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "actor_service_no"),
+            "actor_service_no",
+        )
+
+    @field_validator("notes")
+    @classmethod
+    def _validate_notes(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "notes")
+        return _assert_dpdp_safe_str(normalized, "notes") if normalized is not None else None
+
+
+class OfflineBaCheckPayload(_ImmutableContract):
+    """Outbox payload for a gate Breathalyzer test conducted locally in Island Mode."""
+
+    device_serial: str | None = None
+    analyzer_serial_no: str
+    subject_identity_id: UUID | None = None
+    subject_visitor_pass_id: UUID | None = None
+    bac_mg_per_100ml: float = Field(ge=0.0, le=500.0)
+    result: BreathalyzerResult
+    conducted_by_service_no: str
+    notes: str | None = Field(default=None, max_length=240)
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_serial(cls, value: str | None) -> str | None:
+        return _normalize_serial(value) if value is not None else None
+
+    @field_validator("analyzer_serial_no")
+    @classmethod
+    def _validate_analyzer(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "analyzer_serial_no").upper(),
+            "analyzer_serial_no",
+        )
+
+    @field_validator("conducted_by_service_no")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "conducted_by_service_no"),
+            "conducted_by_service_no",
+        )
+
+    @field_validator("notes")
+    @classmethod
+    def _validate_notes(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "notes")
+        return _assert_dpdp_safe_str(normalized, "notes") if normalized is not None else None
+
+    @model_validator(mode="after")
+    def _validate_subject(self) -> "OfflineBaCheckPayload":
+        if (self.subject_identity_id is not None) == (self.subject_visitor_pass_id is not None):
+            raise ValueError(
+                "Exactly one of subject_identity_id or subject_visitor_pass_id is required"
+            )
+        return self
+
+
+class OfflineManualCheckoutPayload(_ImmutableContract):
+    """Outbox payload for a manual sentry checkout executed locally in Island Mode."""
+
+    subject_kind: ManualCheckoutSubjectKind
+    subject_id: UUID
+    actor_service_no: str
+    reason_note: str = Field(min_length=5, max_length=240)
+    device_serial: str | None = None
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_serial(cls, value: str | None) -> str | None:
+        return _normalize_serial(value) if value is not None else None
+
+    @field_validator("actor_service_no")
+    @classmethod
+    def _validate_actor(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "actor_service_no"),
+            "actor_service_no",
+        )
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_reason_note(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "reason_note")
+        if len(normalized) < 5:
+            raise ValueError("reason_note must be at least 5 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "reason_note")
+
+
+EdgeOutboxPayloadUnion = (
+    OfflineAdmsPunchPayload
+    | OfflineVehicleAnprPayload
+    | OfflineVisitorCheckoutPayload
+    | OfflineBaCheckPayload
+    | OfflineManualCheckoutPayload
+)
+
+_OUTBOX_PAYLOAD_MAP: dict[EdgeOutboxEventKind, type[_ImmutableContract]] = {
+    EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH: OfflineAdmsPunchPayload,
+    EdgeOutboxEventKind.OFFLINE_VEHICLE_ANPR: OfflineVehicleAnprPayload,
+    EdgeOutboxEventKind.OFFLINE_VISITOR_CHECKOUT: OfflineVisitorCheckoutPayload,
+    EdgeOutboxEventKind.OFFLINE_BA_CHECK: OfflineBaCheckPayload,
+    EdgeOutboxEventKind.OFFLINE_MANUAL_CHECKOUT: OfflineManualCheckoutPayload,
+}
+
+
+class EdgeOutboxEventItem(_ImmutableContract):
+    """Single deterministic AES-256-GCM outbox event queued on an edge workstation."""
+
+    outbox_event_id: UUID
+    event_kind: EdgeOutboxEventKind
+    occurred_at: datetime
+    gate_id: str
+    payload: EdgeOutboxPayloadUnion
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("occurred_at")
+    @classmethod
+    def _validate_occurred_at(cls, value: datetime) -> datetime:
+        return _ensure_ist_aware(value).astimezone(UTC)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _coerce_typed_payload(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_kind = data.get("event_kind")
+        raw_payload = data.get("payload")
+        if raw_kind is None or not isinstance(raw_payload, dict):
+            return data
+        try:
+            kind = EdgeOutboxEventKind(str(raw_kind))
+        except ValueError:
+            return data
+        model_cls = _OUTBOX_PAYLOAD_MAP[kind]
+        copied = dict(data)
+        copied["payload"] = model_cls.model_validate(raw_payload)
+        return copied
+
+    @model_validator(mode="after")
+    def _verify_payload_kind_match(self) -> "EdgeOutboxEventItem":
+        expected_cls = _OUTBOX_PAYLOAD_MAP[self.event_kind]
+        if not isinstance(self.payload, expected_cls):
+            raise ValueError(
+                f"event_kind {self.event_kind.value} requires {expected_cls.__name__}, "
+                f"got {type(self.payload).__name__}"
+            )
+        return self
+
+
+class EdgeReconcileBatchRequest(_ImmutableContract):
+    """Chronologically ordered batch of 1..200 offline edge outbox events for reconciliation."""
+
+    events: list[EdgeOutboxEventItem] = Field(min_length=1, max_length=200)
+
+    @model_validator(mode="after")
+    def _validate_chronological_order(self) -> "EdgeReconcileBatchRequest":
+        for idx in range(1, len(self.events)):
+            if self.events[idx].occurred_at < self.events[idx - 1].occurred_at:
+                raise ValueError(
+                    "EdgeReconcileBatchRequest.events must be ordered chronologically "
+                    "by occurred_at ASC"
+                )
+        return self
+
+
+class EdgeReconcileBatchResponse(_ImmutableContract):
+    """Idempotent batch reconciliation acknowledgement returned to afs-edge-agent."""
+
+    acked_outbox_ids: list[UUID]
+    applied_count: int
+    duplicate_skipped_count: int
+
+
+class EdgeAgentStatusResponse(_ImmutableContract):
+    """Zero-PII operational telemetry snapshot exposed by local afs-edge-agent."""
+
+    workstation_code: str
+    assigned_gate_id: str
+    operating_mode: EdgeOperatingMode
+    is_hot_standby: bool
+    last_synced_watermark: datetime | None = None
+    last_sync_attempt_at: datetime | None = None
+    last_sync_success_at: datetime | None = None
+    last_error: str | None = None
+    outbox_pending_count: int = 0
+    cached_identities_count: int = 0
+    cached_vehicles_count: int = 0
+    cached_visitors_count: int = 0
+    cached_devices_count: int = 0

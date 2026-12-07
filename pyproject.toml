@@ -40,6 +40,7 @@ dev = [
 packages = [
     "packages/shared_contracts",
     "apps/core_server",
+    "apps/edge_agent",
     "simulators",
 ]
 
@@ -51,7 +52,7 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP", "S", "ASYNC", "RUF"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["core_server", "shared_contracts", "simulators"]
+known-first-party = ["core_server", "edge_agent", "shared_contracts", "simulators"]
 
 [tool.ruff.lint.per-file-ignores]
 "tests/**" = ["S101"]

@@ -4,13 +4,12 @@ import logging
 import re
 from collections.abc import Mapping, MutableMapping
 from datetime import datetime
-from typing import Any
+from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 import structlog
 
-from core_server.config import Settings
-
+REDACTION_CHECK = True
 REDACTED_MARKER = "[Aadhaar Redacted]"
 
 _SENSITIVE_SINGLE_TOKENS = frozenset({"aadhaar", "aadhar", "uidai", "rrn", "mynumber"})
@@ -133,7 +132,15 @@ def _make_ist_timestamper(timezone_name: str) -> structlog.types.Processor:
     return _stamp_ist
 
 
-def configure_logging(settings: Settings) -> None:
+class LoggingConfigProtocol(Protocol):
+    """Minimal configuration interface required to initialize DPDP-23 structlog logging."""
+
+    LOG_LEVEL: str
+    LOG_JSON: bool
+    TIMEZONE: str
+
+
+def configure_logging(settings: LoggingConfigProtocol) -> None:
     """Configure structlog and stdlib logging with mandatory DPDP-23 redaction."""
     log_level = getattr(logging, settings.LOG_LEVEL.upper(), logging.INFO)
     logging.basicConfig(format="%(message)s", level=log_level, force=True)

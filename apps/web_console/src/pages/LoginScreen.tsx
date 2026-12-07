@@ -1,5 +1,4 @@
 import { useState, type FormEvent } from "react";
-import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -18,16 +17,24 @@ import {
   setStoredOperatorToken,
 } from "../api/client";
 import { STATION_GATES, type OperatorLoginResponse } from "../api/types";
+import type { ColorMode } from "../components/ConsoleProviders";
 import { formatOperatorError } from "../components/FeedbackBanner";
-import { ShieldIcon, TvIcon } from "../components/Icons";
+import { MoonIcon, ShieldIcon, SunIcon, TvIcon } from "../components/Icons";
 import { humanGateLabel } from "../utils/humanLabels";
 
 interface LoginScreenProps {
   onLoginSuccess: (loginData: OperatorLoginResponse) => void;
   onOpenWall: (gateId: string) => void;
+  colorMode?: ColorMode;
+  onToggleColorMode?: () => void;
 }
 
-export function LoginScreen({ onLoginSuccess, onOpenWall }: LoginScreenProps) {
+export function LoginScreen({
+  onLoginSuccess,
+  onOpenWall,
+  colorMode = "dark",
+  onToggleColorMode,
+}: LoginScreenProps) {
   const [serviceNo, setServiceNo] = useState("");
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
@@ -75,10 +82,23 @@ export function LoginScreen({ onLoginSuccess, onOpenWall }: LoginScreenProps) {
     <Center padding={6} minHeight="100vh" role="main">
       <VStack gap={4} width="100%" maxWidth={480}>
         <VStack gap={2} hAlign="center">
-          <HStack gap={2} vAlign="center">
+          <HStack gap={2} vAlign="center" wrap="wrap" hAlign="center">
             <ShieldIcon width={28} height={28} />
-            <Badge variant="blue" label="AFS SULUR • 43 WING" />
-            <Badge variant="green" label="AIR-GAPPED LAN" />
+            {onToggleColorMode && (
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={
+                  colorMode === "dark" ? (
+                    <SunIcon width={14} height={14} />
+                  ) : (
+                    <MoonIcon width={14} height={14} />
+                  )
+                }
+                label={colorMode === "dark" ? "Lite Mode" : "Dark Mode"}
+                onClick={onToggleColorMode}
+              />
+            )}
           </HStack>
           <Heading level={1}>Trident Access Management</Heading>
           <Text type="supporting" color="secondary">
@@ -146,11 +166,11 @@ export function LoginScreen({ onLoginSuccess, onOpenWall }: LoginScreenProps) {
                     }}
                   />
                   <TextInput
-                    label="WALL_KIOSK Token (Optional)"
+                    label="WALL_KIOSK Token"
                     type="password"
                     value={kioskTokenInput}
                     onChange={setKioskTokenInput}
-                    placeholder="afsk1...."
+                    placeholder="Optional kiosk token (afsk1....)"
                   />
                 </Grid>
                 <Button

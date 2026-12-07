@@ -358,7 +358,7 @@ export function CommandDashboardTab({
     <VStack gap={4}>
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
-          <Heading level={2}>Station Command &amp; Watchdog Center</Heading>
+          <Heading level={2}>Station Live Command</Heading>
           <Text type="supporting" color="secondary">
             Live base headcount, Entered-Not-Exited ledger &amp; 55&quot; Smart TV corridor links
           </Text>

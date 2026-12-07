@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time
 from typing import TYPE_CHECKING, Any
@@ -235,6 +236,160 @@ def compute_deterministic_ba_sample(*, gate_id: str, subject_key: str, event_tim
     seed = f"{gate_id}|{subject_key}|{_ensure_utc(event_time).isoformat()}"
     digest = hashlib.sha256(seed.encode("utf-8")).digest()
     return int.from_bytes(digest[:4], "big") % 100
+
+
+def apply_gate_capability_auto_restore(
+    profile: GateCapabilityProfileResponse,
+    *,
+    as_of_time: datetime | None,
+) -> GateCapabilityProfileResponse:
+    """Restore degraded gate capabilities to standard posture once auto_restore_at elapses."""
+    if profile.auto_restore_at is None:
+        return profile
+    effective_now = _ensure_utc(as_of_time or _utcnow())
+    if effective_now < _ensure_utc(profile.auto_restore_at):
+        return profile
+    return GateCapabilityProfileResponse(
+        gate_id=profile.gate_id,
+        posture_level=GatePostureLevel.LEVEL_3_STANDARD,
+        biometric_face_enabled=True,
+        biometric_finger_enabled=True,
+        rfid_card_enabled=True,
+        anpr_enforcement_enabled=True,
+        block_yellow_vehicles=False,
+        tv_wall_broadcast_enabled=True,
+        time_window_check_enabled=True,
+        random_ba_check_pct=0,
+        degraded_reason=None,
+        auto_restore_at=profile.auto_restore_at,
+        is_auto_restored=True,
+        updated_by_service_no=profile.updated_by_service_no,
+        approver_stamp=profile.approver_stamp,
+        updated_at=profile.updated_at,
+    )
+
+
+def _rule_matches_in_memory(
+    *,
+    rule: CustomAccessRuleResponse,
+    event_utc: datetime,
+    gate_id: str,
+    category: StationCategory | None,
+    verify_method: VerificationMethod | None,
+    vehicle_category: VehicleCategory | None,
+    residency_type: ResidencyType | None,
+    pv_status: PoliceVerificationStatus | None,
+    custom_metadata: dict[str, Any] | None,
+) -> bool:
+    if rule.valid_from is not None and event_utc < _ensure_utc(rule.valid_from):
+        return False
+    if rule.valid_until is not None and event_utc > _ensure_utc(rule.valid_until):
+        return False
+
+    cond: RuleConditionSpec = rule.conditions
+    event_ist = event_utc.astimezone(_IST_ZONE)
+    if cond.weekdays and event_ist.weekday() not in cond.weekdays:
+        return False
+
+    if cond.start_time_ist is not None and cond.end_time_ist is not None:
+        if not _time_in_ist_window(
+            current_t=event_ist.time(),
+            start_t=cond.start_time_ist,
+            end_t=cond.end_time_ist,
+        ):
+            return False
+    elif cond.start_time_ist is not None and event_ist.time() < cond.start_time_ist:
+        return False
+    elif cond.end_time_ist is not None and event_ist.time() > cond.end_time_ist:
+        return False
+
+    if cond.gate_ids and gate_id not in {g.strip().upper() for g in cond.gate_ids}:
+        return False
+    if cond.categories and (category is None or category not in cond.categories):
+        return False
+    if cond.verify_methods and (verify_method is None or verify_method not in cond.verify_methods):
+        return False
+    if cond.vehicle_categories and (
+        vehicle_category is None or vehicle_category not in cond.vehicle_categories
+    ):
+        return False
+    if cond.residency_types and (
+        residency_type is None or residency_type not in cond.residency_types
+    ):
+        return False
+    if cond.pv_statuses and (pv_status is None or pv_status not in cond.pv_statuses):
+        return False
+    if cond.custom_metadata_equals:
+        meta = custom_metadata or {}
+        for k, expected in cond.custom_metadata_equals.items():
+            if meta.get(k) != expected:
+                return False
+
+    return True
+
+
+def evaluate_custom_rules_list(
+    rules: Sequence[CustomAccessRuleResponse],
+    *,
+    target_scope: RuleTargetScope,
+    event_time: datetime,
+    gate_id: str,
+    category: StationCategory | None = None,
+    verify_method: VerificationMethod | None = None,
+    vehicle_category: VehicleCategory | None = None,
+    residency_type: ResidencyType | None = None,
+    pv_status: PoliceVerificationStatus | None = None,
+    custom_metadata: dict[str, Any] | None = None,
+) -> RuleEvaluationOutcome:
+    """Zero-eval structural evaluation over a pre-ordered sequence of CustomAccessRuleResponse."""
+    event_utc = _ensure_utc(event_time)
+    normalized_gate = gate_id.strip().upper()
+    matched_codes: list[str] = []
+    messages: list[str] = []
+    deny_reason: str | None = None
+    allow_bypass = False
+    cooldown_override: int | None = None
+    require_ba = False
+
+    ordered = sorted(rules, key=lambda r: (r.priority, r.rule_code))
+    for rule in ordered:
+        if not rule.is_enabled or rule.target_scope is not target_scope:
+            continue
+        if not _rule_matches_in_memory(
+            rule=rule,
+            event_utc=event_utc,
+            gate_id=normalized_gate,
+            category=category,
+            verify_method=verify_method,
+            vehicle_category=vehicle_category,
+            residency_type=residency_type,
+            pv_status=pv_status,
+            custom_metadata=custom_metadata,
+        ):
+            continue
+
+        matched_codes.append(rule.rule_code)
+        messages.append(rule.rule_message)
+        if rule.effect_kind is RuleEffectKind.DENY_ACCESS and deny_reason is None:
+            deny_reason = rule.rule_message
+        elif rule.effect_kind is RuleEffectKind.ALLOW_TEMPORARY_WINDOW_BYPASS:
+            allow_bypass = True
+        elif rule.effect_kind is RuleEffectKind.OVERRIDE_COOLDOWN_SEC:
+            if cooldown_override is None and rule.effect_value_int is not None:
+                cooldown_override = rule.effect_value_int
+        elif rule.effect_kind is RuleEffectKind.REQUIRE_BA_CHECK_PROMPT:
+            require_ba = True
+
+    denied = deny_reason is not None
+    return RuleEvaluationOutcome(
+        matched_rule_codes=tuple(matched_codes),
+        denied=denied,
+        deny_reason=deny_reason,
+        allow_temporary_window_bypass=allow_bypass and not denied,
+        cooldown_override_sec=cooldown_override,
+        require_ba_check_prompt=require_ba,
+        rule_messages=tuple(messages),
+    )
 
 
 class PolicyGovernanceService:
@@ -797,54 +952,20 @@ class PolicyGovernanceService:
         custom_metadata: dict[str, Any] | None = None,
     ) -> RuleEvaluationOutcome:
         """Zero-eval structural rule evaluation ordered by (priority ASC, rule_code ASC)."""
-        event_utc = _ensure_utc(event_time)
         async with self._lock:
             rules = await self._load_rules_locked(session)
 
-        matched_codes: list[str] = []
-        messages: list[str] = []
-        deny_reason: str | None = None
-        allow_bypass = False
-        cooldown_override: int | None = None
-        require_ba = False
-
-        for rule in rules:
-            if not rule.is_enabled or rule.target_scope is not target_scope:
-                continue
-            if not self._rule_matches(
-                rule=rule,
-                event_utc=event_utc,
-                gate_id=gate_id.strip().upper(),
-                category=category,
-                verify_method=verify_method,
-                vehicle_category=vehicle_category,
-                residency_type=residency_type,
-                pv_status=pv_status,
-                custom_metadata=custom_metadata,
-            ):
-                continue
-
-            matched_codes.append(rule.rule_code)
-            messages.append(rule.rule_message)
-            if rule.effect_kind is RuleEffectKind.DENY_ACCESS and deny_reason is None:
-                deny_reason = rule.rule_message
-            elif rule.effect_kind is RuleEffectKind.ALLOW_TEMPORARY_WINDOW_BYPASS:
-                allow_bypass = True
-            elif rule.effect_kind is RuleEffectKind.OVERRIDE_COOLDOWN_SEC:
-                if cooldown_override is None and rule.effect_value_int is not None:
-                    cooldown_override = rule.effect_value_int
-            elif rule.effect_kind is RuleEffectKind.REQUIRE_BA_CHECK_PROMPT:
-                require_ba = True
-
-        denied = deny_reason is not None
-        return RuleEvaluationOutcome(
-            matched_rule_codes=tuple(matched_codes),
-            denied=denied,
-            deny_reason=deny_reason,
-            allow_temporary_window_bypass=allow_bypass and not denied,
-            cooldown_override_sec=cooldown_override,
-            require_ba_check_prompt=require_ba,
-            rule_messages=tuple(messages),
+        return evaluate_custom_rules_list(
+            rules,
+            target_scope=target_scope,
+            event_time=event_time,
+            gate_id=gate_id,
+            category=category,
+            verify_method=verify_method,
+            vehicle_category=vehicle_category,
+            residency_type=residency_type,
+            pv_status=pv_status,
+            custom_metadata=custom_metadata,
         )
 
     async def validate_custom_metadata(
@@ -1389,67 +1510,6 @@ class PolicyGovernanceService:
             )
 
     @staticmethod
-    def _rule_matches(
-        *,
-        rule: CustomAccessRuleResponse,
-        event_utc: datetime,
-        gate_id: str,
-        category: StationCategory | None,
-        verify_method: VerificationMethod | None,
-        vehicle_category: VehicleCategory | None,
-        residency_type: ResidencyType | None,
-        pv_status: PoliceVerificationStatus | None,
-        custom_metadata: dict[str, Any] | None,
-    ) -> bool:
-        if rule.valid_from is not None and event_utc < _ensure_utc(rule.valid_from):
-            return False
-        if rule.valid_until is not None and event_utc > _ensure_utc(rule.valid_until):
-            return False
-
-        cond: RuleConditionSpec = rule.conditions
-        event_ist = event_utc.astimezone(_IST_ZONE)
-        if cond.weekdays and event_ist.weekday() not in cond.weekdays:
-            return False
-
-        if cond.start_time_ist is not None and cond.end_time_ist is not None:
-            if not _time_in_ist_window(
-                current_t=event_ist.time(),
-                start_t=cond.start_time_ist,
-                end_t=cond.end_time_ist,
-            ):
-                return False
-        elif cond.start_time_ist is not None and event_ist.time() < cond.start_time_ist:
-            return False
-        elif cond.end_time_ist is not None and event_ist.time() > cond.end_time_ist:
-            return False
-
-        if cond.gate_ids and gate_id not in {g.strip().upper() for g in cond.gate_ids}:
-            return False
-        if cond.categories and (category is None or category not in cond.categories):
-            return False
-        if cond.verify_methods and (
-            verify_method is None or verify_method not in cond.verify_methods
-        ):
-            return False
-        if cond.vehicle_categories and (
-            vehicle_category is None or vehicle_category not in cond.vehicle_categories
-        ):
-            return False
-        if cond.residency_types and (
-            residency_type is None or residency_type not in cond.residency_types
-        ):
-            return False
-        if cond.pv_statuses and (pv_status is None or pv_status not in cond.pv_statuses):
-            return False
-        if cond.custom_metadata_equals:
-            meta = custom_metadata or {}
-            for k, expected in cond.custom_metadata_equals.items():
-                if meta.get(k) != expected:
-                    return False
-
-        return True
-
-    @staticmethod
     def _assert_custom_metadata_dpdp_safe(payload: dict[str, Any]) -> None:
         for key, value in payload.items():
             lowered_key = str(key).lower()
@@ -1502,29 +1562,7 @@ class PolicyGovernanceService:
         *,
         as_of_time: datetime | None,
     ) -> GateCapabilityProfileResponse:
-        if profile.auto_restore_at is None:
-            return profile
-        effective_now = _ensure_utc(as_of_time or _utcnow())
-        if effective_now < _ensure_utc(profile.auto_restore_at):
-            return profile
-        return GateCapabilityProfileResponse(
-            gate_id=profile.gate_id,
-            posture_level=GatePostureLevel.LEVEL_3_STANDARD,
-            biometric_face_enabled=True,
-            biometric_finger_enabled=True,
-            rfid_card_enabled=True,
-            anpr_enforcement_enabled=True,
-            block_yellow_vehicles=False,
-            tv_wall_broadcast_enabled=True,
-            time_window_check_enabled=True,
-            random_ba_check_pct=0,
-            degraded_reason=None,
-            auto_restore_at=profile.auto_restore_at,
-            is_auto_restored=True,
-            updated_by_service_no=profile.updated_by_service_no,
-            approver_stamp=profile.approver_stamp,
-            updated_at=profile.updated_at,
-        )
+        return apply_gate_capability_auto_restore(profile, as_of_time=as_of_time)
 
     async def _ensure_policy_v1_locked(self, session: AsyncSession, *, now: datetime) -> None:
         if self._policy_persisted:

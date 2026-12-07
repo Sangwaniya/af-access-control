@@ -378,7 +378,8 @@ export function BiometricApproverModal({
               )}
 
               <TextInput
-                label="Approver Ticket Override (Optional / Air-Gapped Entry)"
+                label="Approver Ticket Override"
+                description="Air-gapped manual entry only; leave blank when using Desk FRT"
                 value={manualTicket}
                 onChange={(val) => setManualTicket(val)}
                 placeholder="apv1..."

@@ -20,6 +20,7 @@ import { BiometricApproverModal } from "../components/BiometricApproverModal";
 afterEach(() => {
   cleanup();
   window.sessionStorage.clear();
+  window.localStorage.clear();
   window.history.pushState({}, "", "/");
   vi.restoreAllMocks();
 });
@@ -283,6 +284,19 @@ describe("ApprovalLineageCard, Role-Gated Workspaces & BiometricApproverModal", 
     expect(
       screen.getByText(/Role Sub-Capability Permission Matrix/)
     ).toBeInTheDocument();
+
+    // Verify Lite Mode toggle switches data-theme and persists in localStorage
+    expect(document.documentElement.dataset.theme).toBe("dark");
+    fireEvent.click(screen.getByRole("button", { name: /Lite Mode/i }));
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("light");
+      expect(window.localStorage.getItem("afs_sulur_color_mode")).toBe("light");
+    });
+    fireEvent.click(screen.getByRole("button", { name: /Dark Mode/i }));
+    await waitFor(() => {
+      expect(document.documentElement.dataset.theme).toBe("dark");
+      expect(window.localStorage.getItem("afs_sulur_color_mode")).toBe("dark");
+    });
   });
 
   it("polls desk FRT latest-approver-ticket and attaches X-Approver-Biometric-Ticket on confirm", async () => {

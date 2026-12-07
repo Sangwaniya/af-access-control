@@ -31,6 +31,7 @@ from core_server.models.visitor_rfid import (
     VisitorPass,
 )
 from core_server.models.watchdog_alert import SecurityWatchdogAlert
+from core_server.models.workstation_node import EdgeReconciledEvent, WorkstationNode
 
 __all__ = [
     "GENESIS_PREV_HASH",
@@ -41,6 +42,7 @@ __all__ = [
     "DeviceCommandQueue",
     "DevicePinAllocator",
     "DeviceRecord",
+    "EdgeReconciledEvent",
     "ForensicAuditLedger",
     "GateAccessWindow",
     "GateCapabilityProfile",
@@ -59,6 +61,7 @@ __all__ = [
     "VehicleGateLog",
     "VehicleRecord",
     "VisitorPass",
+    "WorkstationNode",
     "build_monthly_partition_ddl",
     "compute_event_uid",
 ]

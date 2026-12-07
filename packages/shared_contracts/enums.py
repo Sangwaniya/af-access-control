@@ -386,6 +386,24 @@ class RoleCapabilityKey(StrEnum):
     EXPORT_EVACUATION_AND_DAILY_REPORTS = "EXPORT_EVACUATION_AND_DAILY_REPORTS"
 
 
+class EdgeOperatingMode(StrEnum):
+    """Connectivity and autonomy operating state of a workstation edge agent."""
+
+    ONLINE_SYNCED = "ONLINE_SYNCED"
+    ISLAND_AUTONOMOUS = "ISLAND_AUTONOMOUS"
+    DEGRADED_BOOTSTRAPPING = "DEGRADED_BOOTSTRAPPING"
+
+
+class EdgeOutboxEventKind(StrEnum):
+    """Encrypted offline workstation outbox event kinds reconciled to ML110."""
+
+    OFFLINE_ADMS_PUNCH = "OFFLINE_ADMS_PUNCH"
+    OFFLINE_VEHICLE_ANPR = "OFFLINE_VEHICLE_ANPR"
+    OFFLINE_VISITOR_CHECKOUT = "OFFLINE_VISITOR_CHECKOUT"
+    OFFLINE_BA_CHECK = "OFFLINE_BA_CHECK"
+    OFFLINE_MANUAL_CHECKOUT = "OFFLINE_MANUAL_CHECKOUT"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

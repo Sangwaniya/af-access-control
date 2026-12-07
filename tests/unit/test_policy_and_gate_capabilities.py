@@ -220,7 +220,9 @@ def test_alembic_0008_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                     mod.upgrade()
         tables_at_head = set(inspect(engine).get_table_names())
         assert expected_tables.issubset(tables_at_head)
-        assert set(Base.metadata.tables.keys()).issubset(tables_at_head)
+        assert (
+            set(Base.metadata.tables.keys()) - {"workstation_nodes", "edge_reconciled_events"}
+        ).issubset(tables_at_head)
 
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)

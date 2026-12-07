@@ -1,12 +1,11 @@
 import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { Theme } from "@astryxdesign/core/theme";
 import type {
   OperatorMeResponse,
   RfidCardResponse,
   VisitorPassResponse,
 } from "../api/types";
-import { defaultThemeSlug, themes } from "../astryx-themes";
+import { ConsoleProviders } from "../components/ConsoleProviders";
 import { VisitorRfidAndBaTab } from "../pages/VisitorRfidAndBaTab";
 
 const SENTRY_ME: OperatorMeResponse = {
@@ -220,13 +219,13 @@ describe("VisitorRfidGridAndPrint", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     render(
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode="dark">
         <VisitorRfidAndBaTab
           me={SENTRY_ME}
           token="sentry-jwt"
           activePolicy={null}
         />
-      </Theme>
+      </ConsoleProviders>
     );
 
     // Wait for RFID pool to load in Domestic Green default mode

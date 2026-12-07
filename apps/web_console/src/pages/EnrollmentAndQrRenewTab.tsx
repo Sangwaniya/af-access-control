@@ -55,8 +55,22 @@ import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
-import { CameraIcon, IdBadgeIcon, QrCodeIcon, RefreshIcon } from "../components/Icons";
+import {
+  CameraIcon,
+  ClockIcon,
+  IdBadgeIcon,
+  QrCodeIcon,
+  RefreshIcon,
+} from "../components/Icons";
 import { IdentityPickerField } from "../components/IdentityPickerField";
+import { ShiftManagerDialog } from "../components/ShiftManagerDialog";
+import {
+  buildGateShiftOptions,
+  getAllAvailableLocalShifts,
+  LOCAL_PREFIX,
+  resolvePermissionsAndLocalSchedules,
+  type SavedShiftDefinition,
+} from "../utils/shiftWindows";
 import {
   ENROLLMENT_MODULE_META,
   formatDaysUntil,
@@ -160,6 +174,11 @@ export function EnrollmentAndQrRenewTab({
 
   const [windows, setWindows] = useState<GateAccessWindowResponse[]>([]);
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
+  const [localShifts, setLocalShifts] = useState<SavedShiftDefinition[]>(() =>
+    getAllAvailableLocalShifts()
+  );
+  const [shiftManagerOpen, setShiftManagerOpen] = useState(false);
+  const [bulkShiftCode, setBulkShiftCode] = useState("");
 
   const [module, setModule] = useState<EnrollmentModule>("MASTER_PERSONNEL");
   const [category, setCategory] = useState<StationCategory>("IAF_SERVING");
@@ -408,6 +427,16 @@ export function EnrollmentAndQrRenewTab({
       }
     }
 
+    const { backendPermissions, localSchedules } =
+      resolvePermissionsAndLocalSchedules(
+        Object.values(gatePerms),
+        windows,
+        localShifts
+      );
+    if (Object.keys(localSchedules).length > 0) {
+      cleanedCustom.local_shift_schedules = localSchedules;
+    }
+
     const base: Record<string, unknown> = {
       full_name: fullName.trim(),
       rank_or_title: rankOrTitle.trim() || null,
@@ -421,7 +450,7 @@ export function EnrollmentAndQrRenewTab({
       gov_id_type: govIdType.trim() || null,
       valid_from: validFrom,
       valid_until: validUntil,
-      gate_permissions: Object.values(gatePerms),
+      gate_permissions: backendPermissions,
       custom_metadata: cleanedCustom,
     };
 
@@ -616,16 +645,29 @@ export function EnrollmentAndQrRenewTab({
   }
 
   const permittedGateCount = Object.values(gatePerms).filter((g) => g.is_allowed).length;
-  const windowOptions = useMemo(
-    () => [
-      { label: "24×7 Unbounded Shift", value: "" },
-      ...windows.map((w) => ({
-        label: `${w.display_name} (${w.start_time_ist}–${w.end_time_ist})`,
-        value: w.window_code,
-      })),
-    ],
-    [windows]
+  const globalShiftOptions = useMemo(
+    () => buildGateShiftOptions("G2_MAIN", windows, localShifts),
+    [windows, localShifts]
   );
+
+  function handleApplyBulkShift(shiftVal: string) {
+    setBulkShiftCode(shiftVal);
+    setGatePerms((prev) => {
+      const next: Record<string, GatePermissionInput> = {};
+      for (const g of STATION_GATES) {
+        const cur = prev[g] ?? {
+          gate_id: g,
+          window_code: null,
+          is_allowed: false,
+        };
+        next[g] = {
+          ...cur,
+          window_code: cur.is_allowed ? shiftVal || null : cur.window_code,
+        };
+      }
+      return next;
+    });
+  }
 
   return (
     <VStack gap={4}>
@@ -1141,7 +1183,20 @@ export function EnrollmentAndQrRenewTab({
                         Choose permitted gates and shift windows synced automatically to eSSL 38-FRT readers
                       </Text>
                     </VStack>
-                    <HStack gap={2}>
+                    <HStack gap={2} wrap="wrap" vAlign="end">
+                      <Selector
+                        label="Apply Shift to All Permitted"
+                        value={bulkShiftCode}
+                        onChange={handleApplyBulkShift}
+                        options={globalShiftOptions}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<ClockIcon width={14} height={14} />}
+                        label="+ New Custom Shift"
+                        onClick={() => setShiftManagerOpen(true)}
+                      />
                       <Button
                         size="sm"
                         variant="secondary"
@@ -1208,22 +1263,34 @@ export function EnrollmentAndQrRenewTab({
                               />
                             </TableCell>
                             <TableCell>
-                              <Selector
-                                label={`Shift window for ${gateId}`}
-                                isLabelHidden
-                                value={perm.window_code ?? ""}
-                                onChange={(val) =>
-                                  setGatePerms((prev) => ({
-                                    ...prev,
-                                    [gateId]: {
-                                      ...perm,
-                                      window_code: val || null,
-                                    },
-                                  }))
-                                }
-                                options={windowOptions}
-                                isDisabled={!perm.is_allowed}
-                              />
+                              <VStack gap={1}>
+                                <Selector
+                                  label={`Shift window for ${gateId}`}
+                                  isLabelHidden
+                                  value={perm.window_code ?? ""}
+                                  onChange={(val) =>
+                                    setGatePerms((prev) => ({
+                                      ...prev,
+                                      [gateId]: {
+                                        ...perm,
+                                        window_code: val || null,
+                                      },
+                                    }))
+                                  }
+                                  options={buildGateShiftOptions(
+                                    gateId,
+                                    windows,
+                                    localShifts
+                                  )}
+                                  isDisabled={!perm.is_allowed}
+                                />
+                                {perm.is_allowed &&
+                                  perm.window_code?.startsWith(LOCAL_PREFIX) && (
+                                    <Text type="supporting" color="secondary">
+                                      Saved shift schedule attached to profile
+                                    </Text>
+                                  )}
+                              </VStack>
                             </TableCell>
                           </TableRow>
                         );
@@ -1676,6 +1743,21 @@ export function EnrollmentAndQrRenewTab({
         token={token}
         onConfirm={handleConfirmBiometricAction}
         onCancel={() => setBioAction(null)}
+      />
+
+      <ShiftManagerDialog
+        isOpen={shiftManagerOpen}
+        onClose={() => setShiftManagerOpen(false)}
+        me={me}
+        token={token}
+        serverWindows={windows}
+        onShiftsUpdated={(updatedShifts, newCode) => {
+          setLocalShifts(updatedShifts);
+          if (newCode) {
+            setBulkShiftCode(`${LOCAL_PREFIX}${newCode}`);
+          }
+        }}
+        onServerWindowsChanged={loadReferenceData}
       />
     </VStack>
   );

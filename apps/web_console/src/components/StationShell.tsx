@@ -29,13 +29,16 @@ import type { AppTabId } from "../App";
 import { humanCategoryLabel, ROLE_META } from "../utils/humanLabels";
 import { AuditIntegrityBadge } from "./AuditIntegrityBadge";
 import type { InspectedEntity } from "./EntityInspectorDrawer";
+import type { ColorMode } from "./ConsoleProviders";
 import {
   CpuTerminalIcon,
   IdBadgeIcon,
   LogOutIcon,
+  MoonIcon,
   RadarIcon,
   ShieldIcon,
   SlidersIcon,
+  SunIcon,
   VehicleIcon,
   VisitorPassIcon,
 } from "./Icons";
@@ -55,6 +58,8 @@ interface StationShellProps {
   onNavigateTab: (tab: AppTabId) => void;
   onInspectEntity: (entity: InspectedEntity) => void;
   onLogout: () => void;
+  colorMode?: ColorMode;
+  onToggleColorMode?: () => void;
   children: ReactNode;
 }
 
@@ -110,6 +115,8 @@ export function StationShell({
   onNavigateTab,
   onInspectEntity,
   onLogout,
+  colorMode = "dark",
+  onToggleColorMode,
   children,
 }: StationShellProps) {
   const [istTime, setIstTime] = useState<string>(() => formatIstClock());
@@ -335,6 +342,26 @@ export function StationShell({
                     {istTime}
                   </Text>
                 </HStack>
+                {onToggleColorMode && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={
+                      colorMode === "dark" ? (
+                        <SunIcon width={14} height={14} />
+                      ) : (
+                        <MoonIcon width={14} height={14} />
+                      )
+                    }
+                    label={colorMode === "dark" ? "Lite Mode" : "Dark Mode"}
+                    aria-label={
+                      colorMode === "dark"
+                        ? "Switch to Lite Mode"
+                        : "Switch to Dark Mode"
+                    }
+                    onClick={onToggleColorMode}
+                  />
+                )}
                 <AuditIntegrityBadge
                   token={token}
                   canVerify={canVerifyAudit}

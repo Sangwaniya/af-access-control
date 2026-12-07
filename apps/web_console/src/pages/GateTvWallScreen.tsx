@@ -4,9 +4,9 @@ import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
-import { Theme } from "@astryxdesign/core/theme";
 import { HStack } from "@astryxdesign/core/HStack";
 import { VStack } from "@astryxdesign/core/VStack";
+import { ConsoleProviders } from "../components/ConsoleProviders";
 import {
   ApiError,
   apiRequest,
@@ -30,7 +30,6 @@ import type {
   VehicleDocKind,
   WatchdogAlertResponse,
 } from "../api/types";
-import { defaultThemeSlug, themes } from "../astryx-themes";
 import {
   humanCategoryLabel,
   humanGateLabel,
@@ -384,7 +383,7 @@ export function GateTvWallScreen({
     Boolean(vehicleBanner?.ba_check_prompt_required);
 
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode="dark">
+    <ConsoleProviders mode="dark">
       <div className="tv-wall-shell" data-testid="gate-tv-wall">
         <header className="tv-topbar">
           <HStack gap={3} vAlign="center" wrap="wrap">
@@ -671,6 +670,6 @@ export function GateTvWallScreen({
           </section>
         </main>
       </div>
-    </Theme>
+    </ConsoleProviders>
   );
 }

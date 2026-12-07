@@ -24,6 +24,12 @@ from core_server.services.command_watchdog_service import (
     CommandWatchdogService,
 )
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.edge_sync_service import (
+    EdgeSyncForbiddenError,
+    EdgeSyncNotFoundError,
+    EdgeSyncService,
+    EdgeSyncValidationError,
+)
 from core_server.services.identity_service import (
     IdentityConflictError,
     IdentityNotFoundError,
@@ -75,6 +81,10 @@ __all__ = [
     "CommandValidationError",
     "CommandWatchdogService",
     "DualIdAllocator",
+    "EdgeSyncForbiddenError",
+    "EdgeSyncNotFoundError",
+    "EdgeSyncService",
+    "EdgeSyncValidationError",
     "IdentityConflictError",
     "IdentityNotFoundError",
     "IdentityService",

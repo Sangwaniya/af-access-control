@@ -32,6 +32,7 @@ import {
   STATION_GATES,
   type ApproverStampRecord,
   type CustomAccessRuleResponse,
+  type GateAccessWindowResponse,
   type GateCapabilityProfileResponse,
   type GatePostureLevel,
   type LateExitActionMode,
@@ -52,7 +53,8 @@ import {
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
-import { RefreshIcon, ShieldIcon, SlidersIcon } from "../components/Icons";
+import { ClockIcon, RefreshIcon, ShieldIcon, SlidersIcon } from "../components/Icons";
+import { ShiftManagerDialog } from "../components/ShiftManagerDialog";
 import {
   CAPABILITY_META,
   formatRuleSentence,
@@ -160,6 +162,10 @@ export function PolicyAndRuleStudioTab({
   const [roleGrants, setRoleGrants] = useState<RoleCapabilityGrantResponse[]>(
     []
   );
+  const [serverWindows, setServerWindows] = useState<GateAccessWindowResponse[]>(
+    []
+  );
+  const [shiftManagerOpen, setShiftManagerOpen] = useState(false);
 
   const [policySummary, setPolicySummary] = useState(
     "AOC Station Security & Compliance Directive Update"
@@ -239,25 +245,30 @@ export function PolicyAndRuleStudioTab({
   const loadGovernance = useCallback(async () => {
     setLoading(true);
     try {
-      const [active, versions, gates, loadedRules, roleCaps] = await Promise.all([
-        apiRequest<StationPolicyVersionResponse>("/api/v1/policies/active", {
-          token,
-        }),
-        apiRequest<StationPolicyVersionResponse[]>("/api/v1/policies/versions", {
-          token,
-        }).catch(() => []),
-        apiRequest<GateCapabilityProfileResponse[]>(
-          "/api/v1/policies/gates/capabilities",
-          { token }
-        ).catch(() => []),
-        apiRequest<CustomAccessRuleResponse[]>("/api/v1/policies/rules", {
-          token,
-        }).catch(() => []),
-        apiRequest<RoleCapabilitiesResponse>(
-          `/api/v1/policies/roles/${selectedRole}/capabilities`,
-          { token }
-        ).catch(() => ({ role: selectedRole, grants: [] })),
-      ]);
+      const [active, versions, gates, loadedRules, roleCaps, loadedWins] =
+        await Promise.all([
+          apiRequest<StationPolicyVersionResponse>("/api/v1/policies/active", {
+            token,
+          }),
+          apiRequest<StationPolicyVersionResponse[]>(
+            "/api/v1/policies/versions",
+            { token }
+          ).catch(() => []),
+          apiRequest<GateCapabilityProfileResponse[]>(
+            "/api/v1/policies/gates/capabilities",
+            { token }
+          ).catch(() => []),
+          apiRequest<CustomAccessRuleResponse[]>("/api/v1/policies/rules", {
+            token,
+          }).catch(() => []),
+          apiRequest<RoleCapabilitiesResponse>(
+            `/api/v1/policies/roles/${selectedRole}/capabilities`,
+            { token }
+          ).catch(() => ({ role: selectedRole, grants: [] })),
+          apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", {
+            token,
+          }).catch(() => []),
+        ]);
 
       if (active?.policy_payload) {
         setActiveVersion(active);
@@ -267,11 +278,13 @@ export function PolicyAndRuleStudioTab({
       const safeGates = Array.isArray(gates) ? gates : [];
       const safeRules = Array.isArray(loadedRules) ? loadedRules : [];
       const safeGrants = Array.isArray(roleCaps?.grants) ? roleCaps.grants : [];
+      const safeWins = Array.isArray(loadedWins) ? loadedWins : [];
 
       setVersionHistory(safeVersions);
       setGateProfiles(safeGates);
       setRules(safeRules);
       setRoleGrants(safeGrants);
+      setServerWindows(safeWins);
 
       const currentGp =
         safeGates.find((g) => g.gate_id === editingGateId) ?? safeGates[0];
@@ -563,6 +576,13 @@ export function PolicyAndRuleStudioTab({
             />
             <SegmentedControlItem value="ROLES" label="Role Permissions" />
           </SegmentedControl>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<ClockIcon width={14} height={14} />}
+            label={`Shift Windows (${serverWindows.length})`}
+            onClick={() => setShiftManagerOpen(true)}
+          />
           <Button
             size="sm"
             variant="secondary"
@@ -1109,7 +1129,7 @@ export function PolicyAndRuleStudioTab({
                 )}
               />
               <Selector
-                label="Gate Condition (Optional)"
+                label="Gate Condition"
                 value={ruleGateFilter}
                 onChange={setRuleGateFilter}
                 options={[
@@ -1122,7 +1142,7 @@ export function PolicyAndRuleStudioTab({
               />
               {ruleScope === "PERSONNEL_PUNCH" ? (
                 <Selector
-                  label="Personnel Category (Optional)"
+                  label="Personnel Category"
                   value={ruleCategoryFilter}
                   onChange={setRuleCategoryFilter}
                   options={[
@@ -1135,7 +1155,7 @@ export function PolicyAndRuleStudioTab({
                 />
               ) : (
                 <Selector
-                  label="Vehicle Category (Optional)"
+                  label="Vehicle Category"
                   value={ruleVehicleCatFilter}
                   onChange={setRuleVehicleCatFilter}
                   options={[
@@ -1150,7 +1170,7 @@ export function PolicyAndRuleStudioTab({
                 />
               )}
               <Selector
-                label="Verification Method (Optional)"
+                label="Verification Method"
                 value={ruleVerifyMethod}
                 onChange={setRuleVerifyMethod}
                 options={[
@@ -1445,6 +1465,19 @@ export function PolicyAndRuleStudioTab({
         token={token}
         onConfirm={handleConfirmBiometric}
         onCancel={() => setBioAction(null)}
+      />
+
+      <ShiftManagerDialog
+        isOpen={shiftManagerOpen}
+        onClose={() => setShiftManagerOpen(false)}
+        me={me}
+        token={token}
+        serverWindows={serverWindows}
+        onShiftsUpdated={() => {}}
+        onServerWindowsChanged={async () => {
+          await loadGovernance();
+          await onGovernanceUpdated?.();
+        }}
       />
     </VStack>
   );

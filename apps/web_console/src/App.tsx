@@ -6,7 +6,6 @@ import { Center } from "@astryxdesign/core/Center";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Spinner } from "@astryxdesign/core/Spinner";
 import { Text } from "@astryxdesign/core/Text";
-import { Theme } from "@astryxdesign/core/theme";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
@@ -20,7 +19,12 @@ import type {
   OperatorLoginResponse,
   OperatorMeResponse,
 } from "./api/types";
-import { defaultThemeSlug, themes } from "./astryx-themes";
+import {
+  ConsoleProviders,
+  readStoredColorMode,
+  saveStoredColorMode,
+  type ColorMode,
+} from "./components/ConsoleProviders";
 import {
   EntityInspectorDrawer,
   type InspectedEntity,
@@ -163,6 +167,17 @@ export function App() {
   const [inspectedEntity, setInspectedEntity] =
     useState<InspectedEntity | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [colorMode, setColorMode] = useState<ColorMode>(() =>
+    readStoredColorMode()
+  );
+
+  function handleToggleColorMode() {
+    setColorMode((prev) => {
+      const next: ColorMode = prev === "dark" ? "light" : "dark";
+      saveStoredColorMode(next);
+      return next;
+    });
+  }
 
   const [loadingSession, setLoadingSession] = useState<boolean>(() =>
     Boolean(getStoredOperatorToken())
@@ -256,11 +271,25 @@ export function App() {
     }
   }
 
-  async function handleInspectorDataChanged() {
-    setRefreshSignal((prev) => prev + 1);
+  async function refreshWindowsOnly() {
+    if (!token) return;
+    try {
+      const wins = await apiRequest<GateAccessWindowResponse[]>(
+        "/api/v1/access-windows",
+        { token }
+      );
+      setWindows(wins);
+    } catch {
+      // Keep prior windows on transient error
+    }
   }
 
-  // Dedicated 55" HDMI-2 Smart TV Kiosk Wall Screen (self-wrapped in Theme)
+  async function handleInspectorDataChanged() {
+    setRefreshSignal((prev) => prev + 1);
+    await refreshWindowsOnly();
+  }
+
+  // Dedicated 55" HDMI-2 Smart TV Kiosk Wall Screen
   if (route.kind === "WALL") {
     return (
       <GateTvWallScreen
@@ -273,20 +302,22 @@ export function App() {
 
   if (!token || route.kind === "LOGIN") {
     return (
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode={colorMode}>
         <LoginScreen
           onLoginSuccess={handleLoginSuccess}
           onOpenWall={(gateId) =>
             navigateTo(`/wall/${encodeURIComponent(gateId)}`)
           }
+          colorMode={colorMode}
+          onToggleColorMode={handleToggleColorMode}
         />
-      </Theme>
+      </ConsoleProviders>
     );
   }
 
   if (loadingSession) {
     return (
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode={colorMode}>
         <Center minHeight="100vh" padding={6}>
           <Card padding={6} maxWidth={420}>
             <VStack gap={3} hAlign="center">
@@ -300,13 +331,13 @@ export function App() {
             </VStack>
           </Card>
         </Center>
-      </Theme>
+      </ConsoleProviders>
     );
   }
 
   if (sessionError || !me) {
     return (
-      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <ConsoleProviders mode={colorMode}>
         <Center minHeight="100vh" padding={6}>
           <Card padding={5} maxWidth={480}>
             <VStack gap={3}>
@@ -331,7 +362,7 @@ export function App() {
             </VStack>
           </Card>
         </Center>
-      </Theme>
+      </ConsoleProviders>
     );
   }
 
@@ -354,7 +385,7 @@ export function App() {
     me.role === "GATE_SENTRY" && !sentryNoTicketAllowed;
 
   return (
-    <Theme theme={themes[defaultThemeSlug]} mode="dark">
+    <ConsoleProviders mode={colorMode}>
       <StationShell
         me={me}
         token={token}
@@ -364,6 +395,8 @@ export function App() {
         onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
         onInspectEntity={setInspectedEntity}
         onLogout={handleLogout}
+        colorMode={colorMode}
+        onToggleColorMode={handleToggleColorMode}
       >
         {effectiveTab === "command" && (
           <CommandDashboardTab
@@ -436,8 +469,9 @@ export function App() {
         onClose={() => setInspectedEntity(null)}
         onEntityUpdated={setInspectedEntity}
         onDataChanged={handleInspectorDataChanged}
+        onWindowsChanged={refreshWindowsOnly}
       />
-    </Theme>
+    </ConsoleProviders>
   );
 }
 export default App;
