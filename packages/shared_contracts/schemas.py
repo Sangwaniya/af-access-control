@@ -392,6 +392,7 @@ class OperatorPublicView(_ResponseContract):
     full_name: str
     role: SystemRole
     can_approve_passes: bool
+    device_pin: int | None = None
     is_active: bool
 
 
@@ -668,7 +669,13 @@ class GatePermissionInput(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id").upper()
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized in {"PASS_SECTION", "G1_PASS"}:
+            raise ValueError(
+                "Pass Section is an indoor desk inside G2 Main Gate and cannot be assigned "
+                "as an entry gate; select G2_MAIN instead"
+            )
+        return normalized
 
     @field_validator("window_code")
     @classmethod
@@ -2162,6 +2169,31 @@ class SentryCooldownOverrideResponse(_ImmutableContract):
     approver_stamp: ApproverStampRecord
 
 
+class ZoneOccupancyItem(_ImmutableContract):
+    """Live station zone occupancy split across personnel, visitors, vehicles, and alerts."""
+
+    zone_id: str
+    label: str
+    tone: str
+    people_inside: int = 0
+    visitors_inside: int = 0
+    vehicles_inside: int = 0
+    total_inside: int = 0
+    overstays: int = 0
+
+
+class GateLiveTelemetryItem(_ImmutableContract):
+    """Per-gate / indoor Pass Section live movement and terminal telemetry."""
+
+    gate_id: str
+    entries_today: int = 0
+    exits_today: int = 0
+    inside_now: int = 0
+    vehicles_today: int = 0
+    active_frts: int = 0
+    online_frts: int = 0
+
+
 class LivePresenceSummaryResponse(_ImmutableContract):
     """Real-time base headcount split by 12 categories, residency, visitors, and vehicles."""
 
@@ -2175,6 +2207,8 @@ class LivePresenceSummaryResponse(_ImmutableContract):
     vehicles_inside: int
     open_watchdog_alerts: int
     critical_watchdog_alerts: int
+    zone_occupancy: dict[str, ZoneOccupancyItem] = Field(default_factory=dict)
+    gate_occupancy: dict[str, GateLiveTelemetryItem] = Field(default_factory=dict)
 
 
 class EnteredNotExitedItem(_ImmutableContract):
@@ -3499,3 +3533,188 @@ class HaClusterStatusResponse(_ImmutableContract):
     workstations: list[HaWorkstationMirrorStatus]
     mirrored_workstations_count: int
     total_workstations_count: int
+
+
+class CancelRemoteEnrollRequest(_ImmutableContract):
+    """Stop or close active remote biometric capture mode on an enrollment terminal."""
+
+    identity_id: UUID | None = None
+    operator_id: UUID | None = None
+    reason: str = "OPERATOR_CANCELLED"
+
+    @model_validator(mode="after")
+    def _validate_target(self) -> "CancelRemoteEnrollRequest":
+        if (self.identity_id is None) == (self.operator_id is None):
+            raise ValueError("Specify exactly one of identity_id or operator_id")
+        return self
+
+
+class CancelRemoteEnrollResponse(_ImmutableContract):
+    """Confirmation that pending/active FRT capture mode was cancelled on server and reader."""
+
+    serial_number: str
+    cancelled_queue_rows: int
+    cancel_cmd_id: int | None
+    status: str
+
+
+class RemoteEnrollStatusResponse(_ImmutableContract):
+    """Live polling state for timed Face/Finger FRT capture popups."""
+
+    serial_number: str
+    subject_id: UUID
+    subject_kind: Literal["IDENTITY", "OPERATOR"]
+    device_pin: int | None
+    face_enrolled: bool
+    fingerprint_enrolled: bool
+    captured_since_start: bool
+    captured_kinds: list[BiometricCredentialKind]
+    queue_status: str | None
+    last_error: str | None = None
+    credentials: list[BiometricCredentialSummary] = Field(default_factory=list)
+
+
+class BiometricClearResponse(_ImmutableContract):
+    """Confirmation of deleted Face/Finger templates and queued terminal delete commands."""
+
+    subject_id: UUID
+    device_pin: int | None
+    cleared_count: int
+    cleared_kinds: list[BiometricCredentialKind]
+    queued_delete_commands: int
+
+
+class OperatorBiometricCredentialSummary(_ResponseContract):
+    """Safe metadata summary of an encrypted verifying officer biometric credential."""
+
+    id: UUID
+    operator_id: UUID
+    credential_kind: BiometricCredentialKind
+    slot_no: int
+    bio_type_code: int
+    major_ver: int
+    minor_ver: int
+    is_duress: bool
+    payload_sha256: str
+    byte_size: int
+    captured_by_device_serial: str
+    captured_at: datetime
+    updated_at: datetime
+
+
+class OperatorDetailResponse(_ResponseContract):
+    """Operator / Verifying Officer view hydrated with desk PIN and FRT biometric status."""
+
+    id: UUID
+    service_no: str
+    rank: str
+    full_name: str
+    role: SystemRole
+    can_approve_passes: bool
+    device_pin: int | None = None
+    is_active: bool
+    face_enrolled: bool = False
+    fingerprint_enrolled: bool = False
+    biometric_count: int = 0
+    credentials: list[OperatorBiometricCredentialSummary] = Field(default_factory=list)
+    created_at: datetime
+
+
+class OperatorCreateRequest(_ImmutableContract):
+    """Register a Verifying Officer / operator account with optional desk FRT PIN."""
+
+    service_no: str = Field(min_length=2, max_length=64)
+    rank: str = Field(min_length=2, max_length=64)
+    full_name: str = Field(min_length=2, max_length=160)
+    role: SystemRole = SystemRole.PASS_AUTHORIZER
+    password: str = Field(min_length=8, max_length=128)
+    can_approve_passes: bool = True
+    enroll_on_frt: bool = True
+
+    @field_validator("service_no", "rank", "full_name")
+    @classmethod
+    def _validate_operator_text(cls, value: str, info: Any) -> str:
+        normalized = _normalize_required_text(value, str(info.field_name))
+        if str(info.field_name) == "service_no":
+            normalized = normalized.upper()
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class OperatorTriggerEnrollRequest(_ImmutableContract):
+    """Trigger Face or Finger enrollment for a Verifying Officer on a Pass Desk FRT."""
+
+    device_serial: str
+    bio_type: Literal[1, 9] = 9
+    slot_no: int = Field(default=0, ge=0, le=9)
+    overwrite: bool = True
+
+    @field_validator("device_serial")
+    @classmethod
+    def _validate_device_serial(cls, value: str) -> str:
+        return _normalize_serial(value)
+
+
+_ALLOWED_SUPPORTING_DOC_MIMES = frozenset(
+    {"application/pdf", "image/png", "image/jpeg", "image/webp"}
+)
+_MAX_SUPPORTING_DOC_BYTES = 5_242_880
+
+
+class IdentityDocumentUploadRequest(_ImmutableContract):
+    """Upload a scanned/attached supporting document to encrypted CryptoVault storage."""
+
+    doc_title: str = Field(min_length=2, max_length=160)
+    doc_kind: str = Field(default="SUPPORTING_DOC", min_length=2, max_length=48)
+    original_filename: str = Field(min_length=1, max_length=180)
+    mime_type: str
+    content_b64: str
+
+    @field_validator("doc_title", "doc_kind", "original_filename")
+    @classmethod
+    def _validate_doc_text(cls, value: str, info: Any) -> str:
+        normalized = _normalize_required_text(value, str(info.field_name))
+        if str(info.field_name) == "doc_kind":
+            normalized = normalized.upper()
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("mime_type")
+    @classmethod
+    def _validate_mime(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "mime_type").lower()
+        if cleaned not in _ALLOWED_SUPPORTING_DOC_MIMES:
+            raise ValueError(
+                f"Unsupported mime_type {cleaned!r}; allowed: "
+                f"{', '.join(sorted(_ALLOWED_SUPPORTING_DOC_MIMES))}"
+            )
+        return cleaned
+
+    @field_validator("content_b64")
+    @classmethod
+    def _validate_content_b64(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "," in cleaned and cleaned.lower().startswith("data:"):
+            cleaned = cleaned.split(",", 1)[1].strip()
+        try:
+            raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("content_b64 must be valid base64") from exc
+        if len(raw) < 1 or len(raw) > _MAX_SUPPORTING_DOC_BYTES:
+            raise ValueError(
+                f"Supporting document must be between 1 byte and {_MAX_SUPPORTING_DOC_BYTES} bytes"
+            )
+        return cleaned
+
+
+class IdentityDocumentSummaryResponse(_ResponseContract):
+    """Metadata summary for an encrypted supporting document bound to a pass holder."""
+
+    id: UUID
+    identity_id: UUID
+    doc_title: str
+    doc_kind: str
+    original_filename: str
+    mime_type: str
+    byte_size: int
+    payload_sha256: str
+    uploaded_by_service_no: str
+    uploaded_at: datetime

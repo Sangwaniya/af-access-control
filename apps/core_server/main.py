@@ -21,6 +21,7 @@ from core_server.api.health import router as health_router
 from core_server.api.iclock import router as iclock_router
 from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
+from core_server.api.operators import router as operators_router
 from core_server.api.policies import router as policies_router
 from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
@@ -41,6 +42,7 @@ from core_server.services.command_watchdog_service import CommandWatchdogService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.edge_sync_service import EdgeSyncService
 from core_server.services.ha_backup_service import HaBackupService
+from core_server.services.identity_document_service import IdentityDocumentService
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
@@ -146,6 +148,10 @@ def create_app(
         vault=vault,
         audit_service=audit_service,
     )
+    identity_document_service = IdentityDocumentService(
+        vault=vault,
+        audit_service=audit_service,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -171,6 +177,7 @@ def create_app(
         application.state.edge_sync_service = edge_sync_service
         application.state.boot_reconciler = boot_reconciler
         application.state.ha_backup_service = ha_backup_service
+        application.state.identity_document_service = identity_document_service
         if resolved_settings.AUTO_BOOT_RECONCILE:
             async with resolved_infra.session_factory() as boot_session:
                 await boot_reconciler.run_cold_boot_reconciliation(boot_session)
@@ -207,11 +214,12 @@ def create_app(
     application.state.edge_sync_service = edge_sync_service
     application.state.boot_reconciler = boot_reconciler
     application.state.ha_backup_service = ha_backup_service
+    application.state.identity_document_service = identity_document_service
 
     _ui_csp = (
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; "
-        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+        "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
     )
 
     @application.middleware("http")
@@ -233,6 +241,7 @@ def create_app(
     application.include_router(devices_router)
     application.include_router(access_windows_router)
     application.include_router(identities_router)
+    application.include_router(operators_router)
     application.include_router(lifecycle_router)
     application.include_router(vehicles_router)
     application.include_router(biometrics_router)

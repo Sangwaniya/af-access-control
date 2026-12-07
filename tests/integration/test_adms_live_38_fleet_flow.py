@@ -290,7 +290,7 @@ async def test_adms_live_38_fleet_wire_flow(
     assert contractor["display_pass_code"] == "MES-SUP-104"  # noqa: S105
     assert contractor_pin == 100002
     assert contractor["presence_state"] == PresenceState.INSIDE.value
-    assert contractor["last_gate_id"] == "G1_PASS"
+    assert contractor["last_gate_id"] == "PASS_SECTION"
 
     # 3. Remote Camera Trigger (ENROLL_BIO) & Automatic Fan-Out
     trig_resp = await client.post(

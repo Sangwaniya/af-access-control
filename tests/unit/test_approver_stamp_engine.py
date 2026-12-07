@@ -222,7 +222,7 @@ async def approver_api_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient
                     serial_number="PASSGATE01",
                     mac_address="AA:BB:CC:DD:EE:01",
                     display_name="Pass Gate - Counter 1",
-                    gate_id="G1_PASS",
+                    gate_id="PASS_SECTION",
                     lane_type=LaneType.PASS_COUNTER,
                     operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
                     is_enabled=True,

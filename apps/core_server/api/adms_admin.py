@@ -2,6 +2,7 @@
 
 from datetime import UTC, datetime
 from typing import Annotated, cast
+from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Request, status
@@ -45,9 +46,12 @@ from shared_contracts.schemas import (
     APPROVER_ACTION_DEVICE_MODE,
     APPROVER_ACTION_PASS,
     ApproverStampRecord,
+    CancelRemoteEnrollRequest,
+    CancelRemoteEnrollResponse,
     DeskLatestApproverTicketResponse,
     DeviceQueueStatusResponse,
     DeviceResyncResponse,
+    RemoteEnrollStatusResponse,
     SentryCooldownOverrideRequest,
     SentryCooldownOverrideResponse,
     TriggerRemoteEnrollRequest,
@@ -215,6 +219,76 @@ async def trigger_remote_biometric_enroll(
         AdmsConflictError,
         AdmsValidationError,
     ) as exc:
+        raise _translate_adms_error(exc) from exc
+
+
+@router.post(
+    "/devices/{serial_number}/cancel-enroll",
+    response_model=CancelRemoteEnrollResponse,
+)
+async def cancel_remote_biometric_enroll(
+    serial_number: str,
+    payload: CancelRemoteEnrollRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+) -> CancelRemoteEnrollResponse:
+    """Stop active remote FRT enrollment and close terminal registration mode immediately."""
+    try:
+        response = await orchestrator.cancel_remote_enroll(
+            session,
+            serial_number,
+            payload,
+            principal,
+        )
+        await session.commit()
+        return response
+    except (AdmsDeviceNotFoundError, AdmsIdentityNotFoundError, AdmsValidationError) as exc:
+        raise _translate_adms_error(exc) from exc
+
+
+@router.get(
+    "/devices/{serial_number}/enroll-status",
+    response_model=RemoteEnrollStatusResponse,
+)
+async def get_remote_biometric_enroll_status(
+    serial_number: str,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+    identity_id: UUID | None = None,
+    operator_id: UUID | None = None,
+    since: datetime | None = None,
+) -> RemoteEnrollStatusResponse:
+    """Poll captured Face/Finger templates and queue progress for a timed FRT popup."""
+    del principal
+    try:
+        return await orchestrator.get_remote_enroll_status(
+            session,
+            serial_number,
+            identity_id=identity_id,
+            operator_id=operator_id,
+            since=since,
+        )
+    except (AdmsDeviceNotFoundError, AdmsIdentityNotFoundError, AdmsValidationError) as exc:
         raise _translate_adms_error(exc) from exc
 
 

@@ -1070,8 +1070,80 @@ class AdmsIngestionService:
                 )
                 return True
 
-        # Rule B — ENROLLMENT_DESK Isolation
-        if device.operational_mode is DeviceOperationalMode.ENROLLMENT_DESK:
+        # Rule B — Indoor Pass Section Counting (Pass Section sits INSIDE G2 Main Gate:
+        # punching here counts active holders INSIDE and never flips OUTSIDE)
+        if device.gate_id == "PASS_SECTION" or device.operational_mode in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            pass_identity = (
+                await session.execute(
+                    select(IdentityProfile).where(IdentityProfile.device_pin == pin).limit(1)
+                )
+            ).scalar_one_or_none()
+            if pass_identity is None:
+                await self._queue_terminal_delete_pin(
+                    session,
+                    device_serial=device.serial_number,
+                    identity_id=None,
+                    pin=pin,
+                )
+                return True
+            pass_lineage = await self._build_identity_lineage_snapshot(pass_identity)
+            if (
+                pass_identity.status is IdentityStatus.EXPIRED
+                or punch_date > pass_identity.valid_until
+                or punch_date < pass_identity.valid_from
+            ):
+                pass_decision = PunchDecision.DENIED_EXPIRED
+                resulting_state = pass_identity.presence_state
+            elif pass_identity.status is not IdentityStatus.ACTIVE:
+                pass_decision = PunchDecision.DENIED_SUSPENDED
+                resulting_state = pass_identity.presence_state
+            elif pass_identity.presence_state is PresenceState.OUTSIDE:
+                pass_identity.presence_state = PresenceState.INSIDE
+                pass_identity.last_accepted_punch_at = punch_time_utc
+                pass_identity.last_gate_id = device.gate_id
+                pass_identity.last_device_serial = device.serial_number
+                pass_identity.updated_at = now_utc
+                pass_decision = PunchDecision.ACCEPTED_IN
+                resulting_state = PresenceState.INSIDE
+                await session.flush()
+            else:
+                pass_decision = PunchDecision.DUPLICATE_IGNORED
+                resulting_state = PresenceState.INSIDE
+
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=pass_decision,
+                resulting_presence=resulting_state,
+                identity_id=pass_identity.id,
+                service_no_snapshot=pass_identity.display_pass_code,
+                full_name_snapshot=pass_identity.full_name,
+                category_snapshot=pass_identity.category.value,
+                approver_lineage=pass_lineage,
+                raw_payload=raw_line,
+            )
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=pass_identity.display_pass_code,
+                    full_name=pass_identity.full_name,
+                    rank_or_title=pass_identity.rank_or_title,
+                    category=pass_identity.category,
+                    unit_or_org=pass_identity.unit_or_org,
+                    decision=pass_decision,
+                    resulting_presence=resulting_state,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
+            )
             return True
 
         identity = (
@@ -1457,6 +1529,56 @@ class AdmsIngestionService:
             )
         ).scalar_one_or_none()
         if identity is None:
+            operator = (
+                await session.execute(
+                    select(SystemOperator)
+                    .where(SystemOperator.device_pin == pin, SystemOperator.is_active.is_(True))
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if operator is None:
+                return None
+            op_principal = OperatorPrincipal(
+                id=operator.id,
+                service_no=operator.service_no,
+                rank=operator.rank,
+                full_name=operator.full_name,
+                role=operator.role,
+                can_approve_passes=operator.can_approve_passes,
+                jti=f"adms-op-capture-{device.serial_number}",
+                issued_at=now_utc,
+                expires_at=now_utc + timedelta(minutes=5),
+            )
+            try:
+                op_payload = BiometricCredentialUpsertRequest(
+                    credential_kind=credential_kind,
+                    slot_no=slot_no,
+                    bio_type_code=bio_type_code,
+                    major_ver=major_ver,
+                    minor_ver=minor_ver,
+                    is_duress=is_duress,
+                    template_b64=template_b64,
+                    captured_by_device_serial=device.serial_number,
+                    captured_at=now_utc,
+                )
+                await self._biometric_vault_service.upsert_operator_credential(
+                    session,
+                    operator_id=operator.id,
+                    payload=op_payload,
+                    principal=op_principal,
+                )
+            except (IdentityConflictError, IdentityValidationError, ValueError) as exc:
+                _logger.warning(
+                    "adms_operator_biometric_capture_skipped",
+                    **scrub_value(
+                        {
+                            "serial_number": device.serial_number,
+                            "device_pin": pin,
+                            "credential_kind": credential_kind.value,
+                            "reason": str(exc),
+                        }
+                    ),
+                )
             return None
 
         approver_stamp = ApproverStampRecord.model_validate(

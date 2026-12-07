@@ -51,6 +51,7 @@ import {
   type VehicleCategory,
   type VerificationMethod,
 } from "../api/types";
+import { AuditIntegrityBadge } from "../components/AuditIntegrityBadge";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import { ClockIcon, RefreshIcon, ShieldIcon, SlidersIcon } from "../components/Icons";
@@ -583,6 +584,7 @@ export function PolicyAndRuleStudioTab({
             label={`Shift Windows (${serverWindows.length})`}
             onClick={() => setShiftManagerOpen(true)}
           />
+          <AuditIntegrityBadge token={token} canVerify />
           <Button
             size="sm"
             variant="secondary"

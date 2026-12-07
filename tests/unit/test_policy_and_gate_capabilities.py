@@ -74,7 +74,7 @@ async def gov_env(
 
     topology = {spec.serial_number: spec for spec in build_afs_sulur_38_topology()}
     selected = (
-        "ESSL-SULUR-001",  # G1_PASS (PASS_GATE_ENROLL_IN)
+        "ESSL-SULUR-001",  # PASS_SECTION (PASS_GATE_ENROLL_IN)
         "ESSL-SULUR-003",  # G2_MAIN (BIDIRECTIONAL_GATE)
         "ESSL-SULUR-015",  # G5_TECH (BIDIRECTIONAL_GATE)
         "ESSL-SULUR-021",  # G4_KV_SCHOOL (BIDIRECTIONAL_GATE)
@@ -222,7 +222,13 @@ def test_alembic_0008_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
         assert expected_tables.issubset(tables_at_head)
         assert (
             set(Base.metadata.tables.keys())
-            - {"workstation_nodes", "edge_reconciled_events", "backup_snapshots"}
+            - {
+                "workstation_nodes",
+                "edge_reconciled_events",
+                "backup_snapshots",
+                "operator_biometric_credentials",
+                "identity_documents",
+            }
         ).issubset(tables_at_head)
 
         with engine.begin() as conn:
@@ -430,7 +436,7 @@ async def test_aoc_policies_and_thresholds_end_to_end(
             "host_quarter_or_unit": "QTR-A12",
             "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
             "purpose_of_visit": "Quarter plumbing",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert vis_blue_ok.status_code == 201, vis_blue_ok.text
@@ -537,7 +543,7 @@ async def test_aoc_policies_and_thresholds_end_to_end(
             "host_quarter_or_unit": "QTR-A12",
             "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
             "purpose_of_visit": "Quarter repair",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert vis_blue_fail.status_code == 422

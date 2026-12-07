@@ -49,7 +49,6 @@ import {
   type SponsorType,
   type StationCategory,
   type StationPolicyPayload,
-  type TriggerRemoteEnrollResponse,
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
@@ -63,7 +62,14 @@ import {
   RefreshIcon,
 } from "../components/Icons";
 import { IdentityPickerField } from "../components/IdentityPickerField";
+import { OfflineQrFetchDialog } from "../components/OfflineQrFetchDialog";
 import { ShiftManagerDialog } from "../components/ShiftManagerDialog";
+import {
+  SupportingDocsPanel,
+  type StagedSupportingDocument,
+} from "../components/SupportingDocsPanel";
+import { TimedFrtCaptureDialog } from "../components/TimedFrtCaptureDialog";
+import { VerifyingOfficersModal } from "../components/VerifyingOfficersModal";
 import {
   buildGateShiftOptions,
   getAllAvailableLocalShifts,
@@ -128,6 +134,15 @@ const MODULE_CATEGORIES: Record<EnrollmentModule, StationCategory[]> = {
   SCHOOL_AND_VETERAN: ["SCHOOL_GUARDIAN_STUDENT", "EX_SERVICEMAN"],
 };
 
+const FAMILY_RELATION_PRESETS = [
+  { value: "SPOUSE", label: "Spouse (Husband / Wife)" },
+  { value: "SON", label: "Son" },
+  { value: "DAUGHTER", label: "Daughter" },
+  { value: "FATHER", label: "Father" },
+  { value: "MOTHER", label: "Mother" },
+  { value: "OTHER_DEPENDENT", label: "Other Dependent / Relative" },
+] as const;
+
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
@@ -148,10 +163,10 @@ function defaultGatesForModule(mod: EnrollmentModule): Record<string, GatePermis
   const map: Record<string, GatePermissionInput> = {};
   const defaults =
     mod === "MASTER_PERSONNEL"
-      ? new Set(["G1_PASS", "G2_MAIN", "G3_KADAMPADI", "G5_TECH"])
+      ? new Set(["G2_MAIN", "G3_KADAMPADI", "G5_TECH"])
       : mod === "SCHOOL_AND_VETERAN"
-      ? new Set(["G1_PASS", "G2_MAIN", "G4_KV_SCHOOL", "G6_WELFARE"])
-      : new Set(["G1_PASS", "G2_MAIN", "G3_KADAMPADI"]);
+      ? new Set(["G2_MAIN", "G4_KV_SCHOOL", "G6_WELFARE"])
+      : new Set(["G2_MAIN", "G3_KADAMPADI"]);
   for (const gateId of STATION_GATES) {
     map[gateId] = {
       gate_id: gateId,
@@ -197,10 +212,15 @@ export function EnrollmentAndQrRenewTab({
   const [validUntil, setValidUntil] = useState<string>(() => addDaysIso(1827));
 
   const [sponsorId, setSponsorId] = useState("");
+  const [selectedSponsor, setSelectedSponsor] =
+    useState<IdentityDetailResponse | null>(null);
   const [sponsorType, setSponsorType] = useState<SponsorType>("AF_PERSONNEL");
+  const [familyRelationPreset, setFamilyRelationPreset] =
+    useState<string>("SPOUSE");
   const [relationshipLabel, setRelationshipLabel] = useState("SPOUSE");
   const [quarterNo, setQuarterNo] = useState("");
   const [isGovtEmployee, setIsGovtEmployee] = useState(false);
+  const [qrFetchOpen, setQrFetchOpen] = useState(false);
 
   const [pvStatus, setPvStatus] = useState<PoliceVerificationStatus>("VERIFIED");
   const [pvReferenceNo, setPvReferenceNo] = useState("");
@@ -223,7 +243,10 @@ export function EnrollmentAndQrRenewTab({
   const [selectedDeskSerial, setSelectedDeskSerial] = useState<string>("ESSL-SULUR-001");
   const [lastCreatedIdentity, setLastCreatedIdentity] =
     useState<IdentityDetailResponse | null>(null);
-  const [triggerBusy, setTriggerBusy] = useState(false);
+  const [stagedDocs, setStagedDocs] = useState<StagedSupportingDocument[]>([]);
+  const [frtModalFactor, setFrtModalFactor] = useState<"FACE" | "FINGERPRINT" | null>(null);
+  const [frtModalOpen, setFrtModalOpen] = useState(false);
+  const [officersModalOpen, setOfficersModalOpen] = useState(false);
 
   const [qrScanInput, setQrScanInput] = useState("");
   const [qrResolving, setQrResolving] = useState(false);
@@ -351,6 +374,15 @@ export function EnrollmentAndQrRenewTab({
       setResidencyType("OUTSIDE_CIVIL");
     }
 
+    if (nextMod === "DEPENDENT_FAMILY") {
+      setRankOrTitle("");
+      setUnitOrOrg("");
+      setTradeOrBranch("");
+      setSponsorType("AF_PERSONNEL");
+      setFamilyRelationPreset("SPOUSE");
+      setRelationshipLabel("SPOUSE");
+    }
+
     setGatePerms(defaultGatesForModule(nextMod));
   }
 
@@ -366,8 +398,17 @@ export function EnrollmentAndQrRenewTab({
   }
 
   function handleValidateStep0(): string | null {
+    if (module === "DEPENDENT_FAMILY" && !sponsorId.trim()) {
+      return "Search and select the linked Sponsor Employee before continuing.";
+    }
+    if (module === "DEPENDENT_FAMILY" && !relationshipLabel.trim()) {
+      return "Select or specify how the dependent is connected with the employee.";
+    }
     if (!fullName.trim()) {
       return "Enter the pass holder's full name before continuing.";
+    }
+    if (module === "DEPENDENT_FAMILY" && !quarterOrAddress.trim()) {
+      return "Enter or fetch the dependent's Permanent Address before continuing.";
     }
     if (module === "MASTER_PERSONNEL" && !serviceNo.trim()) {
       return "Service Number or Employee ID is mandatory for Station Personnel.";
@@ -466,13 +507,16 @@ export function EnrollmentAndQrRenewTab({
     if (module === "DEPENDENT_FAMILY") {
       return {
         ...base,
+        rank_or_title: null,
+        unit_or_org: null,
+        trade_or_branch: null,
         enrollment_module: module,
         category: "FAMILY_DEPENDENT",
         sponsor_identity_id: sponsorId.trim(),
         sponsor_type: sponsorType,
         relationship_label: relationshipLabel.trim() || "DEPENDENT",
         quarter_no: quarterNo.trim() || null,
-        service_or_emp_no: serviceNo.trim() || null,
+        service_or_emp_no: null,
         is_govt_employee: isGovtEmployee,
       };
     }
@@ -544,11 +588,29 @@ export function EnrollmentAndQrRenewTab({
           approverTicket: ticket,
           body: buildEnrollPayload(),
         });
+        for (const doc of stagedDocs) {
+          await apiRequest(`/api/v1/identities/${created.id}/documents`, {
+            method: "POST",
+            token,
+            body: {
+              doc_title: doc.doc_title,
+              doc_kind: doc.doc_kind,
+              original_filename: doc.original_filename,
+              mime_type: doc.mime_type,
+              content_b64: doc.content_b64,
+            },
+          });
+        }
+        setStagedDocs([]);
         setLastCreatedIdentity(created);
         setStatusMsg(
-          `Pass ${created.display_pass_code} (${created.full_name}) enrolled and sealed (PIN ${created.device_pin ?? "Pending"}).`
+          `Pass ${created.display_pass_code} (${created.full_name}) enrolled & counted INSIDE at Pass Section (PIN ${created.device_pin ?? "Pending"}). Timed FRT Capture ready below.`
         );
         setBioAction(null);
+        if (created.device_pin !== null) {
+          setFrtModalFactor("FACE");
+          setFrtModalOpen(true);
+        }
         void loadDirectory();
         return;
       }
@@ -576,35 +638,6 @@ export function EnrollmentAndQrRenewTab({
     } catch (err) {
       setBioAction(null);
       setErrorMsg(formatOperatorError(err, "Biometric sealed operation failed"));
-    }
-  }
-
-  async function handleTriggerRemoteEnroll(bioType: 1 | 9) {
-    if (!lastCreatedIdentity) return;
-    setTriggerBusy(true);
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      const resp = await apiRequest<TriggerRemoteEnrollResponse>(
-        `/api/v1/adms/devices/${encodeURIComponent(selectedDeskSerial)}/trigger-enroll`,
-        {
-          method: "POST",
-          token,
-          body: {
-            identity_id: lastCreatedIdentity.id,
-            bio_type: bioType,
-            slot_no: 0,
-            overwrite: true,
-          },
-        }
-      );
-      setStatusMsg(
-        `Queued ${bioType === 9 ? "Face Camera" : "Fingerprint"} capture on ${resp.serial_number} for ${lastCreatedIdentity.display_pass_code} (PIN ${resp.device_pin}).`
-      );
-    } catch (err) {
-      setErrorMsg(formatOperatorError(err, "Failed to queue remote biometric capture"));
-    } finally {
-      setTriggerBusy(false);
     }
   }
 
@@ -673,32 +706,46 @@ export function EnrollmentAndQrRenewTab({
     <VStack gap={4}>
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
-          <Heading level={2}>Pass Gate Enrollment &amp; Month-End QR Renewal</Heading>
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Heading level={2}>Pass Section &amp; Enrollment</Heading>
+            <Badge
+              variant="blue"
+              label="Inside G2 Main Gate · Auto-IN Desk"
+            />
+          </HStack>
           <Text type="supporting" color="secondary">
-            Zero-training guided enrollment with dual-ID biometric approval lineage and USB QR batch scanner
+            Zero-training guided enrollment inside Main Gate with Verifying Officer FRT custody, supporting docs vault, and timed biometric capture
           </Text>
         </VStack>
-        <SegmentedControl
-          label="Enrollment workspace view"
-          value={workspaceMode}
-          onChange={(v) => setWorkspaceMode(v as WorkspaceMode)}
-          size="md"
-        >
-          <SegmentedControlItem
-            value="WIZARD"
-            label="Guided Wizard"
-            icon={<IdBadgeIcon width={14} height={14} />}
+        <HStack gap={2} wrap="wrap" vAlign="center">
+          <Button
+            size="sm"
+            variant="secondary"
+            label="Verifying Officers (Face & Finger)"
+            onClick={() => setOfficersModalOpen(true)}
           />
-          <SegmentedControlItem
-            value="QR_RENEWAL"
-            label={`QR Scanner Mode (${scannedQueue.length})`}
-            icon={<QrCodeIcon width={14} height={14} />}
-          />
-          <SegmentedControlItem
-            value="DIRECTORY"
-            label="Pass Directory"
-          />
-        </SegmentedControl>
+          <SegmentedControl
+            label="Enrollment workspace view"
+            value={workspaceMode}
+            onChange={(v) => setWorkspaceMode(v as WorkspaceMode)}
+            size="md"
+          >
+            <SegmentedControlItem
+              value="WIZARD"
+              label="Guided Wizard"
+              icon={<IdBadgeIcon width={14} height={14} />}
+            />
+            <SegmentedControlItem
+              value="QR_RENEWAL"
+              label={`QR Scanner Mode (${scannedQueue.length})`}
+              icon={<QrCodeIcon width={14} height={14} />}
+            />
+            <SegmentedControlItem
+              value="DIRECTORY"
+              label="Pass Directory"
+            />
+          </SegmentedControl>
+        </HStack>
       </HStack>
 
       <FeedbackBanner
@@ -733,13 +780,29 @@ export function EnrollmentAndQrRenewTab({
             >
               <Step
                 step={0}
-                label="Category & Identity"
-                description="Select module & pass holder"
+                label={
+                  module === "DEPENDENT_FAMILY"
+                    ? "Sponsor & Dependent Details"
+                    : "Category & Identity"
+                }
+                description={
+                  module === "DEPENDENT_FAMILY"
+                    ? "Link employee, relationship & address"
+                    : "Select module & pass holder"
+                }
               />
               <Step
                 step={1}
-                label="Sponsor & Gate Matrix"
-                description="Quarter link & shift hours"
+                label={
+                  module === "DEPENDENT_FAMILY"
+                    ? "Gate & Shift Matrix"
+                    : "Sponsor & Gate Matrix"
+                }
+                description={
+                  module === "DEPENDENT_FAMILY"
+                    ? "Permitted gates & shift timings"
+                    : "Quarter link & shift hours"
+                }
               />
               <Step
                 step={2}
@@ -785,133 +848,273 @@ export function EnrollmentAndQrRenewTab({
                 </VStack>
               </Card>
 
+              {module === "DEPENDENT_FAMILY" && (
+                <Card padding={4}>
+                  <VStack gap={3}>
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                      <VStack gap={0.5}>
+                        <Text weight="semibold">
+                          2. Link to Station Employee (Sponsor Lookup)
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          Type the employee&apos;s Service / ID No or name to search live and select who this family member is linked with
+                        </Text>
+                      </VStack>
+                      <Badge
+                        label="Rank / Unit / Trade Auto-Inherited"
+                        variant="info"
+                      />
+                    </HStack>
+
+                    <IdentityPickerField
+                      searchFirstMode
+                      label="Search Employee by ID No or Name"
+                      value={sponsorId}
+                      selectedIdentity={selectedSponsor}
+                      onChange={(v, picked) => {
+                        setSponsorId(v);
+                        if (picked) {
+                          setSelectedSponsor(picked);
+                          if (picked.quarter_or_address && !quarterNo) {
+                            setQuarterNo(picked.quarter_or_address);
+                          }
+                        } else if (!v) {
+                          setSelectedSponsor(null);
+                        }
+                      }}
+                      token={token}
+                      isRequired
+                      placeholder="Enter Service / Employee ID No (e.g. 11111, IAF-31892) or Name..."
+                    />
+
+                    <Grid columns={{ minWidth: 230, max: 3 }} gap={3}>
+                      <Selector
+                        label="Relationship with Selected Employee"
+                        isRequired
+                        value={familyRelationPreset}
+                        onChange={(v) => {
+                          const nextPreset = v || "SPOUSE";
+                          setFamilyRelationPreset(nextPreset);
+                          if (nextPreset === "OTHER_DEPENDENT") {
+                            setRelationshipLabel("");
+                          } else {
+                            setRelationshipLabel(nextPreset);
+                          }
+                        }}
+                        options={FAMILY_RELATION_PRESETS.map((opt) => ({
+                          label: opt.label,
+                          value: opt.value,
+                        }))}
+                      />
+                      {familyRelationPreset === "OTHER_DEPENDENT" && (
+                        <TextInput
+                          label="Specify Connection / Relationship"
+                          value={relationshipLabel}
+                          onChange={setRelationshipLabel}
+                          isRequired
+                          placeholder="e.g., SISTER, DEPENDENT GUARDIAN"
+                        />
+                      )}
+                      <TextInput
+                        label="Station Quarter Number"
+                        value={quarterNo}
+                        onChange={setQuarterNo}
+                        isOptional
+                        placeholder="e.g., 14-B (auto-filled if linked)"
+                      />
+                    </Grid>
+                  </VStack>
+                </Card>
+              )}
+
               <Card padding={4}>
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                    <Text weight="semibold">2. Identity Details &amp; Validity</Text>
-                    <Badge
-                      label={`Station Policy Max: ${policyMaxDays} days`}
-                      variant="cyan"
-                    />
+                    <Text weight="semibold">
+                      {module === "DEPENDENT_FAMILY"
+                        ? "3. Dependent Personal Details & Validity"
+                        : "2. Identity Details & Validity"}
+                    </Text>
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<QrCodeIcon width={14} height={14} />}
+                        label="Fetch Details from Card / QR"
+                        onClick={() => setQrFetchOpen(true)}
+                      />
+                      <Badge
+                        label={`Station Policy Max: ${policyMaxDays} days`}
+                        variant="cyan"
+                      />
+                    </HStack>
                   </HStack>
 
-                  <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                    <Selector
-                      label="Station Category"
-                      value={category}
-                      onChange={(v) => handleSelectCategory(v as StationCategory)}
-                      options={MODULE_CATEGORIES[module].map((cat) => ({
-                        label: humanCategoryLabel(cat),
-                        value: cat,
-                      }))}
-                    />
-                    <TextInput
-                      label="Full Legal Name"
-                      value={fullName}
-                      onChange={setFullName}
-                      isRequired
-                      placeholder="As verified on offline ID / service record"
-                    />
-                    <TextInput
-                      label={
-                        module === "CONTRACTOR_INSTITUTIONAL"
-                          ? "Contractor / Permit No"
-                          : "Service / Employee No"
-                      }
-                      value={serviceNo}
-                      onChange={setServiceNo}
-                      isRequired={
-                        module === "MASTER_PERSONNEL" ||
-                        module === "CONTRACTOR_INSTITUTIONAL"
-                      }
-                      isOptional={
-                        module !== "MASTER_PERSONNEL" &&
-                        module !== "CONTRACTOR_INSTITUTIONAL"
-                      }
-                      placeholder="e.g., IAF-31892 or MES-4421"
-                    />
-                    <TextInput
-                      label="Rank or Role Title"
-                      value={rankOrTitle}
-                      onChange={setRankOrTitle}
-                      isOptional
-                      placeholder="e.g., Sqn Ldr, Helper, Mason"
-                    />
-                    <TextInput
-                      label="Unit / Squadron / Organization"
-                      value={unitOrOrg}
-                      onChange={setUnitOrOrg}
-                      isOptional
-                      placeholder="e.g., 43 WING OPS, MES SULUR"
-                    />
-                    <TextInput
-                      label="Trade / Branch / Skill"
-                      value={tradeOrBranch}
-                      onChange={setTradeOrBranch}
-                      isOptional
-                      placeholder="e.g., F(P), Electrician, Cook"
-                    />
-                    <Selector
-                      label="Residency Classification"
-                      value={residencyType}
-                      onChange={(v) => setResidencyType(v as ResidencyType)}
-                      options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
-                        (rt) => ({
-                          label: RESIDENCY_LABELS[rt],
-                          value: rt,
-                        })
-                      )}
-                    />
-                    <TextInput
-                      label="Quarter No or Local Locality"
-                      value={quarterOrAddress}
-                      onChange={setQuarterOrAddress}
-                      isOptional
-                      placeholder="e.g., Qtr 14-B or Sulur Town"
-                    />
-                    <TextInput
-                      label="Contact Phone"
-                      value={phone}
-                      onChange={setPhone}
-                      isOptional
-                      placeholder="10-digit station/mobile number"
-                    />
-                    <DateInput
-                      label="Valid From"
-                      value={toIsoDateString(validFrom)}
-                      onChange={(v) => v && setValidFrom(v)}
-                      format="system_date"
-                      presentation="native"
-                      isRequired
-                    />
-                    <DateInput
-                      label="Valid Until (Auto-calculated from Policy)"
-                      value={toIsoDateString(validUntil)}
-                      onChange={(v) => v && setValidUntil(v)}
-                      format="system_date"
-                      presentation="native"
-                      isRequired
-                    />
-                    <TextInput
-                      label="Assigned RFID Token (if any)"
-                      value={rfidCardNo}
-                      onChange={setRfidCardNo}
-                      isOptional
-                      placeholder="Optional card serial"
-                    />
-                  </Grid>
+                  {module === "DEPENDENT_FAMILY" ? (
+                    <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                      <TextInput
+                        label="Full Legal Name"
+                        value={fullName}
+                        onChange={setFullName}
+                        isRequired
+                        placeholder="As printed on Card / Offline QR"
+                      />
+                      <TextInput
+                        label="Permanent Address"
+                        value={quarterOrAddress}
+                        onChange={setQuarterOrAddress}
+                        isRequired
+                        placeholder="Permanent home address (or Fetch from Card/QR)"
+                      />
+                      <TextInput
+                        label="Contact Phone"
+                        value={phone}
+                        onChange={setPhone}
+                        isOptional
+                        placeholder="10-digit station/mobile number"
+                      />
+                      <DateInput
+                        label="Valid From"
+                        value={toIsoDateString(validFrom)}
+                        onChange={(v) => v && setValidFrom(v)}
+                        format="system_date"
+                        presentation="native"
+                        isRequired
+                      />
+                      <DateInput
+                        label="Valid Until (Auto-calculated from Policy)"
+                        value={toIsoDateString(validUntil)}
+                        onChange={(v) => v && setValidUntil(v)}
+                        format="system_date"
+                        presentation="native"
+                        isRequired
+                      />
+                      <TextInput
+                        label="Assigned RFID Token (if any)"
+                        value={rfidCardNo}
+                        onChange={setRfidCardNo}
+                        isOptional
+                        placeholder="Card serial"
+                      />
+                    </Grid>
+                  ) : (
+                    <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                      <Selector
+                        label="Station Category"
+                        value={category}
+                        onChange={(v) => handleSelectCategory(v as StationCategory)}
+                        options={MODULE_CATEGORIES[module].map((cat) => ({
+                          label: humanCategoryLabel(cat),
+                          value: cat,
+                        }))}
+                      />
+                      <TextInput
+                        label="Full Legal Name"
+                        value={fullName}
+                        onChange={setFullName}
+                        isRequired
+                        placeholder="As verified on offline ID / service record"
+                      />
+                      <TextInput
+                        label={
+                          module === "CONTRACTOR_INSTITUTIONAL"
+                            ? "Contractor / Permit No"
+                            : "Service / Employee No"
+                        }
+                        value={serviceNo}
+                        onChange={setServiceNo}
+                        isRequired={
+                          module === "MASTER_PERSONNEL" ||
+                          module === "CONTRACTOR_INSTITUTIONAL"
+                        }
+                        isOptional={
+                          module !== "MASTER_PERSONNEL" &&
+                          module !== "CONTRACTOR_INSTITUTIONAL"
+                        }
+                        placeholder="e.g., IAF-31892 or MES-4421"
+                      />
+                      <TextInput
+                        label="Rank or Role Title"
+                        value={rankOrTitle}
+                        onChange={setRankOrTitle}
+                        isOptional
+                        placeholder="e.g., Sqn Ldr, Helper, Mason"
+                      />
+                      <TextInput
+                        label="Unit / Squadron / Organization"
+                        value={unitOrOrg}
+                        onChange={setUnitOrOrg}
+                        isOptional
+                        placeholder="e.g., 43 WING OPS, MES SULUR"
+                      />
+                      <TextInput
+                        label="Trade / Branch / Skill"
+                        value={tradeOrBranch}
+                        onChange={setTradeOrBranch}
+                        isOptional
+                        placeholder="e.g., F(P), Electrician, Cook"
+                      />
+                      <Selector
+                        label="Residency Classification"
+                        value={residencyType}
+                        onChange={(v) => setResidencyType(v as ResidencyType)}
+                        options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
+                          (rt) => ({
+                            label: RESIDENCY_LABELS[rt],
+                            value: rt,
+                          })
+                        )}
+                      />
+                      <TextInput
+                        label="Quarter No or Local Locality"
+                        value={quarterOrAddress}
+                        onChange={setQuarterOrAddress}
+                        isOptional
+                        placeholder="e.g., Qtr 14-B or Sulur Town"
+                      />
+                      <TextInput
+                        label="Contact Phone"
+                        value={phone}
+                        onChange={setPhone}
+                        isOptional
+                        placeholder="10-digit station/mobile number"
+                      />
+                      <DateInput
+                        label="Valid From"
+                        value={toIsoDateString(validFrom)}
+                        onChange={(v) => v && setValidFrom(v)}
+                        format="system_date"
+                        presentation="native"
+                        isRequired
+                      />
+                      <DateInput
+                        label="Valid Until (Auto-calculated from Policy)"
+                        value={toIsoDateString(validUntil)}
+                        onChange={(v) => v && setValidUntil(v)}
+                        format="system_date"
+                        presentation="native"
+                        isRequired
+                      />
+                      <TextInput
+                        label="Assigned RFID Token (if any)"
+                        value={rfidCardNo}
+                        onChange={setRfidCardNo}
+                        isOptional
+                        placeholder="Card serial"
+                      />
+                    </Grid>
+                  )}
 
                   <Divider />
 
                   <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                     <Switch
                       label="Offline Govt / Service ID Visually Checked"
-                      description="DPDP-23 Notice: Never enter Aadhaar, PAN, or Passport digits anywhere."
                       value={govIdVerifiedOffline}
                       onChange={setGovIdVerifiedOffline}
                     />
                     <TextInput
-                      label="Checked Document Label (No Number)"
+                      label="Checked Document Label"
                       value={govIdType}
                       onChange={setGovIdType}
                       isOptional
@@ -1118,21 +1321,37 @@ export function EnrollmentAndQrRenewTab({
 
           {wizardStep === 1 && (
             <VStack gap={3}>
-              {(module === "DEPENDENT_FAMILY" ||
-                module === "DOMESTIC_AND_GUEST" ||
+              {module === "DEPENDENT_FAMILY" && (
+                <Banner
+                  status="info"
+                  collapsible={false}
+                  title={`Linked Sponsor: ${
+                    selectedSponsor
+                      ? `${selectedSponsor.rank_or_title ? `${selectedSponsor.rank_or_title} ` : ""}${selectedSponsor.full_name} (${selectedSponsor.service_or_emp_no ?? selectedSponsor.display_pass_code})`
+                      : sponsorId
+                  } · Relationship: ${relationshipLabel}`}
+                  description={`Permanent Address: ${quarterOrAddress || "Not specified"}${quarterNo ? ` · Station Quarter: ${quarterNo}` : ""}`}
+                />
+              )}
+              {(module === "DOMESTIC_AND_GUEST" ||
                 module === "CONTRACTOR_INSTITUTIONAL") && (
                 <Card padding={4}>
                   <VStack gap={3}>
                     <Text weight="semibold">Sponsor Linkage</Text>
-                    {(module === "DEPENDENT_FAMILY" ||
-                      module === "DOMESTIC_AND_GUEST") && (
+                    {module === "DOMESTIC_AND_GUEST" && (
                       <IdentityPickerField
                         label="Primary Quarter / Personnel Sponsor"
                         value={sponsorId}
+                        selectedIdentity={selectedSponsor}
                         onChange={(v, picked) => {
                           setSponsorId(v);
-                          if (picked?.quarter_or_address && !quarterNo) {
-                            setQuarterNo(picked.quarter_or_address);
+                          if (picked) {
+                            setSelectedSponsor(picked);
+                            if (picked.quarter_or_address && !quarterNo) {
+                              setQuarterNo(picked.quarter_or_address);
+                            }
+                          } else if (!v) {
+                            setSelectedSponsor(null);
                           }
                         }}
                         token={token}
@@ -1157,8 +1376,7 @@ export function EnrollmentAndQrRenewTab({
                         onChange={setRelationshipLabel}
                         isRequired
                       />
-                      {(module === "DEPENDENT_FAMILY" ||
-                        module === "DOMESTIC_AND_GUEST") && (
+                      {module === "DOMESTIC_AND_GUEST" && (
                         <TextInput
                           label="Quarter Number"
                           value={quarterNo}
@@ -1301,7 +1519,11 @@ export function EnrollmentAndQrRenewTab({
                   <HStack hAlign="between">
                     <Button
                       variant="secondary"
-                      label="Back: Category & Identity"
+                      label={
+                        module === "DEPENDENT_FAMILY"
+                          ? "Back: Sponsor & Dependent Details"
+                          : "Back: Category & Identity"
+                      }
                       onClick={() => setWizardStep(0)}
                     />
                     <Button
@@ -1322,26 +1544,51 @@ export function EnrollmentAndQrRenewTab({
                   <Heading level={3}>Review &amp; Authorizer Biometric Seal</Heading>
                   <MetadataList columns={2}>
                     <MetadataListItem label="Full Name">
-                      {rankOrTitle.trim()
+                      {module !== "DEPENDENT_FAMILY" && rankOrTitle.trim()
                         ? `${rankOrTitle.trim()} ${fullName.trim()}`
                         : fullName.trim()}
                     </MetadataListItem>
                     <MetadataListItem label="Station Category">
                       {humanCategoryLabel(category)}
                     </MetadataListItem>
-                    <MetadataListItem label="Service / Ref No">
-                      {serviceNo.trim() || echsOrPpoNo.trim() || "Assigned on save"}
-                    </MetadataListItem>
-                    <MetadataListItem label="Residency">
-                      {RESIDENCY_LABELS[residencyType]}
-                    </MetadataListItem>
+                    {module === "DEPENDENT_FAMILY" ? (
+                      <>
+                        <MetadataListItem label="Linked Employee">
+                          {selectedSponsor
+                            ? `${selectedSponsor.rank_or_title ? `${selectedSponsor.rank_or_title} ` : ""}${selectedSponsor.full_name} (${selectedSponsor.service_or_emp_no ?? selectedSponsor.display_pass_code})`
+                            : sponsorId}
+                        </MetadataListItem>
+                        <MetadataListItem label="Relationship">
+                          {relationshipLabel}
+                        </MetadataListItem>
+                        <MetadataListItem label="Permanent Address">
+                          {quarterOrAddress.trim() || "Not specified"}
+                        </MetadataListItem>
+                      </>
+                    ) : (
+                      <>
+                        <MetadataListItem label="Service / Ref No">
+                          {serviceNo.trim() || echsOrPpoNo.trim() || "Assigned on save"}
+                        </MetadataListItem>
+                        <MetadataListItem label="Residency">
+                          {RESIDENCY_LABELS[residencyType]}
+                        </MetadataListItem>
+                      </>
+                    )}
                     <MetadataListItem label="Validity Period">
                       {`${validFrom} → ${validUntil}`}
                     </MetadataListItem>
                     <MetadataListItem label="Permitted Gates">
-                      {`${permittedGateCount} of ${STATION_GATES.length} station corridors`}
+                      {`${permittedGateCount} of ${STATION_GATES.length} perimeter gates`}
                     </MetadataListItem>
                   </MetadataList>
+
+                  <SupportingDocsPanel
+                    token={token}
+                    identityId={lastCreatedIdentity?.id ?? null}
+                    stagedDocs={stagedDocs}
+                    onStagedDocsChange={setStagedDocs}
+                  />
 
                   <Divider />
 
@@ -1402,16 +1649,20 @@ export function EnrollmentAndQrRenewTab({
                           size="sm"
                           variant="primary"
                           icon={<CameraIcon width={14} height={14} />}
-                          label="Trigger Face Scan (FRT)"
-                          isLoading={triggerBusy}
-                          onClick={() => handleTriggerRemoteEnroll(9)}
+                          label="Timed Face / Finger FRT Capture (60s)"
+                          onClick={() => {
+                            setFrtModalFactor("FACE");
+                            setFrtModalOpen(true);
+                          }}
                         />
                         <Button
                           size="sm"
                           variant="secondary"
-                          label="Trigger Fingerprint Scan"
-                          isLoading={triggerBusy}
-                          onClick={() => handleTriggerRemoteEnroll(1)}
+                          label="Scan Fingerprint (60s)"
+                          onClick={() => {
+                            setFrtModalFactor("FINGERPRINT");
+                            setFrtModalOpen(true);
+                          }}
                         />
                         {onInspectEntity && (
                           <Button
@@ -1758,6 +2009,49 @@ export function EnrollmentAndQrRenewTab({
           }
         }}
         onServerWindowsChanged={loadReferenceData}
+      />
+
+      <OfflineQrFetchDialog
+        isOpen={qrFetchOpen}
+        onClose={() => setQrFetchOpen(false)}
+        token={token}
+        onApplyDetails={(details) => {
+          setFullName(details.fullName);
+          if (details.permanentAddress) {
+            setQuarterOrAddress(details.permanentAddress);
+          }
+          setGovIdVerifiedOffline(true);
+          setGovIdType("Offline Card / Aadhaar QR");
+          setStatusMsg(
+            `${details.redactionMarker} Loaded details for "${details.fullName}" from Card/QR.`
+          );
+        }}
+      />
+
+      {lastCreatedIdentity && (
+        <TimedFrtCaptureDialog
+          isOpen={frtModalOpen}
+          token={token}
+          subjectKind="IDENTITY"
+          subjectId={lastCreatedIdentity.id}
+          subjectLabel={`${lastCreatedIdentity.full_name} (${lastCreatedIdentity.display_pass_code})`}
+          subjectPin={lastCreatedIdentity.device_pin}
+          devices={devices}
+          initialFactor={frtModalFactor}
+          onClose={() => {
+            setFrtModalOpen(false);
+            setFrtModalFactor(null);
+          }}
+          onCredentialsChanged={loadDirectory}
+        />
+      )}
+
+      <VerifyingOfficersModal
+        isOpen={officersModalOpen}
+        token={token}
+        canCreateOperator={me.role === "MASTER_ADMIN"}
+        devices={devices}
+        onClose={() => setOfficersModalOpen(false)}
       />
     </VStack>
   );

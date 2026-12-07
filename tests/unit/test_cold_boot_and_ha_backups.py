@@ -160,7 +160,7 @@ async def _seed_station_baseline(
     for serial, gate_id, name, mode, ip in (
         (
             "ESSL-SULUR-001",
-            "G1_PASS",
+            "PASS_SECTION",
             "Pass Desk FRT",
             DeviceOperationalMode.ENROLLMENT_DESK,
             "10.48.0.1",
@@ -661,7 +661,7 @@ async def test_five_workstation_hdd_mirror_pull_cluster_status_and_bg_loop(
     workstations = (
         ("WKS-G2-MAIN", "Main Gate Workstation", "G2_MAIN", True, "10.43.0.21"),
         ("WKS-G5-TECH", "Tech Gate Workstation", "G5_TECH", True, "10.43.0.22"),
-        ("WKS-G1-PASS", "Pass Gate Workstation", "G1_PASS", False, "10.43.0.23"),
+        ("WKS-G1-PASS", "Pass Section Workstation", "PASS_SECTION", False, "10.43.0.23"),
         ("WKS-G4-SCHOOL", "KV School Gate Workstation", "G4_KV_SCHOOL", False, "10.43.0.24"),
         ("WKS-G6-WELFARE", "Welfare Gate Workstation", "G6_WELFARE", False, "10.43.0.25"),
     )
@@ -796,7 +796,7 @@ async def test_five_workstation_hdd_mirror_pull_cluster_status_and_bg_loop(
     bad_cfg = EdgeSettings(
         APP_ENV="test",
         WORKSTATION_CODE="WKS-G1-PASS",
-        ASSIGNED_GATE_ID="G1_PASS",
+        ASSIGNED_GATE_ID="PASS_SECTION",
         LOCAL_DB_PATH=str(tmp_path / "bad_mirror" / "edge.sqlite3"),
         HDD_BACKUP_MIRROR_DIR=str(corrupt_dir),
         EDGE_NODE_TOKEN=tokens_by_code["WKS-G1-PASS"],
@@ -880,6 +880,7 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
         "0008_dynamic_policies_capabilities_and_rules.py",
         "0009_workstation_nodes_and_edge_sync.py",
         "0010_ha_backups_and_standby_telemetry.py",
+        "0011_remap_g1_pass_section_verifier_and_docs.py",
     )
     modules: list[Any] = []
     for idx, fname in enumerate(filenames, start=1):
@@ -900,6 +901,8 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
         inspector = inspect(engine)
         tables_at_head = set(inspector.get_table_names())
         assert "backup_snapshots" in tables_at_head
+        assert "operator_biometric_credentials" in tables_at_head
+        assert "identity_documents" in tables_at_head
         assert set(Base.metadata.tables.keys()).issubset(tables_at_head)
         wks_cols = {col["name"] for col in inspector.get_columns("workstation_nodes")}
         assert {"replication_lag_ms", "last_mirrored_backup_id", "last_mirrored_at"}.issubset(
@@ -910,9 +913,11 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 modules[-1].downgrade()
+                modules[-2].downgrade()
 
         inspector_down = inspect(engine)
         assert "backup_snapshots" not in set(inspector_down.get_table_names())
+        assert "identity_documents" not in set(inspector_down.get_table_names())
         wks_cols_down = {col["name"] for col in inspector_down.get_columns("workstation_nodes")}
         assert not (
             {"replication_lag_ms", "last_mirrored_backup_id", "last_mirrored_at"} & wks_cols_down
@@ -921,8 +926,10 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
+                modules[-2].upgrade()
                 modules[-1].upgrade()
         assert "backup_snapshots" in set(inspect(engine).get_table_names())
+        assert "identity_documents" in set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
 

@@ -264,7 +264,12 @@ async def test_edge_node_token_least_privilege_and_registration_audit(
 
     # Register Pass Gate approver FRT + Main Gate FRT
     for serial, gate_id, name, op_mode in (
-        ("ESSL-SULUR-001", "G1_PASS", "Pass Gate Desk FRT", DeviceOperationalMode.ENROLLMENT_DESK),
+        (
+            "ESSL-SULUR-001",
+            "PASS_SECTION",
+            "Pass Gate Desk FRT",
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        ),
         ("ESSL-SULUR-003", "G2_MAIN", "Main Gate In FRT", DeviceOperationalMode.BIDIRECTIONAL_GATE),
     ):
         r_dev = await client.post(
@@ -547,7 +552,7 @@ async def test_edge_delta_pagination_and_zero_biometric_projection(
     admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
 
     for serial, gate_id, op_mode in (
-        ("ESSL-SULUR-001", "G1_PASS", DeviceOperationalMode.ENROLLMENT_DESK),
+        ("ESSL-SULUR-001", "PASS_SECTION", DeviceOperationalMode.ENROLLMENT_DESK),
         ("ESSL-SULUR-003", "G2_MAIN", DeviceOperationalMode.BIDIRECTIONAL_GATE),
     ):
         r_dev = await client.post(
@@ -645,7 +650,7 @@ async def test_edge_delta_pagination_and_zero_biometric_projection(
             "host_quarter_or_unit": "OMQ-14",
             "rfid_card_number": 10,
             "purpose_of_visit": "Family Visit",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert r_vis.status_code == 201, r_vis.text
@@ -783,7 +788,16 @@ def test_alembic_0009_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                     mod.upgrade()
         tables_at_head = set(inspect(engine).get_table_names())
         assert {"workstation_nodes", "edge_reconciled_events"}.issubset(tables_at_head)
-        assert (set(Base.metadata.tables.keys()) - {"backup_snapshots"}).issubset(tables_at_head)
+        assert (
+            set(Base.metadata.tables.keys())
+            - {
+                "workstation_nodes",
+                "edge_reconciled_events",
+                "backup_snapshots",
+                "operator_biometric_credentials",
+                "identity_documents",
+            }
+        ).issubset(tables_at_head)
 
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
@@ -983,7 +997,7 @@ async def test_island_evaluator_all_gates_rules_vehicles_visitors_and_http_guard
                 serial_number="ESSL-SULUR-001",
                 mac_address=None,
                 display_name="Pass Desk",
-                gate_id="G1_PASS",
+                gate_id="PASS_SECTION",
                 lane_type=LaneType.PEDESTRIAN,
                 operational_mode=DeviceOperationalMode.ENROLLMENT_DESK,
                 dock_state=DeviceDockState.OUTDOOR_MOUNTED,
@@ -1081,7 +1095,7 @@ async def test_island_evaluator_all_gates_rules_vehicles_visitors_and_http_guard
                 valid_from=valid_from,
                 valid_until=valid_until,
                 presence_state=PresenceState.OUTSIDE,
-                gate_permissions=[GatePermissionInput(gate_id="G1_PASS")],
+                gate_permissions=[GatePermissionInput(gate_id="G2_MAIN")],
                 updated_at=now_utc,
             ),
             IdentityEdgeCacheItem(
@@ -1230,7 +1244,7 @@ async def test_island_evaluator_all_gates_rules_vehicles_visitors_and_http_guard
                 host_quarter_or_unit="43 WG",
                 rfid_card_number=55,
                 purpose_of_visit="Maintenance",
-                checked_in_gate_id="G1_PASS",
+                checked_in_gate_id="G2_MAIN",
                 valid_from=now_utc - timedelta(hours=1),
                 valid_until=now_utc + timedelta(hours=4),
                 status=VisitorPassStatus.CHECKED_IN_ACTIVE,

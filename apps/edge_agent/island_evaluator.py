@@ -569,13 +569,48 @@ class IslandEvaluator:
         except ValueError:
             return False
 
-        if device.operational_mode is DeviceOperationalMode.ENROLLMENT_DESK:
-            return True
-
         punch_ist = punch_time_utc.astimezone(_IST_TZ)
         punch_date = punch_ist.date()
 
         identity = await self._store.get_identity_by_pin(pin)
+        scrubbed_line = str(
+            scrub_sensitive_identifiers(None, "edge_attlog", {"line": raw_line}).get("line", "")
+        )
+
+        if device.gate_id == "PASS_SECTION" or device.operational_mode in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            if identity is None:
+                return True
+            if (
+                identity.status is IdentityStatus.EXPIRED
+                or punch_date > identity.valid_until
+                or punch_date < identity.valid_from
+            ):
+                pass_decision = PunchDecision.DENIED_EXPIRED
+                next_state = identity.presence_state
+            elif identity.status is not IdentityStatus.ACTIVE:
+                pass_decision = PunchDecision.DENIED_SUSPENDED
+                next_state = identity.presence_state
+            elif identity.presence_state is PresenceState.OUTSIDE:
+                pass_decision = PunchDecision.ACCEPTED_IN
+                next_state = PresenceState.INSIDE
+            else:
+                pass_decision = PunchDecision.DUPLICATE_IGNORED
+                next_state = PresenceState.INSIDE
+            await self._queue_adms_punch(
+                device=device,
+                pin=pin,
+                identity=identity,
+                verify_method=verify_method,
+                decision=pass_decision,
+                resulting_presence=next_state,
+                occurred_at=punch_time_utc,
+                scrubbed_line=scrubbed_line,
+            )
+            return True
+
         active_policy = bundle.active_policy.policy_payload if bundle is not None else None
         gate_profile = self._effective_gate_profile(
             bundle,
@@ -583,10 +618,6 @@ class IslandEvaluator:
             as_of_time=punch_time_utc,
         )
         tv_broadcast_ok = gate_profile is None or gate_profile.tv_wall_broadcast_enabled
-
-        scrubbed_line = str(
-            scrub_sensitive_identifiers(None, "edge_attlog", {"line": raw_line}).get("line", "")
-        )
 
         if device.operational_mode is DeviceOperationalMode.DORMANT_STANDBY:
             decision = PunchDecision.DENIED_GATE_UNAUTHORIZED

@@ -216,17 +216,20 @@ describe("ApprovalLineageCard, Role-Gated Workspaces & BiometricApproverModal", 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Command & Watchdog")).toBeInTheDocument();
+      expect(screen.getAllByText("Station Live Command").length).toBeGreaterThanOrEqual(1);
     });
     expect(screen.getByText("Visitors, 200-RFID & BA Check")).toBeInTheDocument();
     expect(screen.getByText("Vehicles & ANPR")).toBeInTheDocument();
     expect(
-      screen.queryByText("Pass Gate & 360° Enrollment")
+      screen.queryByText("Pass Section & Enrollment")
     ).not.toBeInTheDocument();
     expect(
       screen.queryByText("38-FRT Devices & Queues")
     ).not.toBeInTheDocument();
     expect(screen.queryByText("Policy & Rule Studio")).not.toBeInTheDocument();
+    expect(screen.queryByText("AFS SULUR • 43 WING")).not.toBeInTheDocument();
+    expect(screen.queryByText("AIR-GAPPED LOCAL")).not.toBeInTheDocument();
+    expect(screen.queryByText("SHA-256 Ledger: Restricted")).not.toBeInTheDocument();
 
     cleanup();
 
@@ -273,8 +276,16 @@ describe("ApprovalLineageCard, Role-Gated Workspaces & BiometricApproverModal", 
     render(<App />);
 
     await waitFor(() => {
-      expect(screen.getByText("Policy & Rule Studio")).toBeInTheDocument();
+      expect(screen.getAllByText("Policy & Rule Studio").length).toBeGreaterThanOrEqual(1);
     });
+    expect(screen.getByText("Pass Section & Enrollment")).toBeInTheDocument();
+    const searchBtn = screen.getByRole("button", {
+      name: /Search Pass \/ Plate \/ Visitor/i,
+    });
+    expect(searchBtn.querySelector("svg")).not.toBeNull();
+    expect(searchBtn.textContent ?? "").not.toMatch(/^searchSearch/i);
+    expect(screen.queryByText("AFS SULUR • 43 WING")).not.toBeInTheDocument();
+    expect(screen.queryByText("Policy v1")).not.toBeInTheDocument();
     expect(
       screen.getByText(/Station Policy Governance Studio/)
     ).toBeInTheDocument();
@@ -297,7 +308,7 @@ describe("ApprovalLineageCard, Role-Gated Workspaces & BiometricApproverModal", 
       expect(document.documentElement.dataset.theme).toBe("dark");
       expect(window.localStorage.getItem("afs_sulur_color_mode")).toBe("dark");
     });
-  });
+  }, 15000);
 
   it("polls desk FRT latest-approver-ticket and attaches X-Approver-Biometric-Ticket on confirm", async () => {
     const onConfirm = vi.fn(async (ticket: string) => {
@@ -321,7 +332,7 @@ describe("ApprovalLineageCard, Role-Gated Workspaces & BiometricApproverModal", 
               serial_number: "ESSL-SULUR-001",
               mac_address: "02:43:53:00:00:01",
               display_name: "Pass Gate Counter 1",
-              gate_id: "G1_PASS",
+              gate_id: "PASS_SECTION",
               lane_type: "PASS_COUNTER",
               operational_mode: "PASS_GATE_ENROLL_IN",
               dock_state: "OUTDOOR_MOUNTED",

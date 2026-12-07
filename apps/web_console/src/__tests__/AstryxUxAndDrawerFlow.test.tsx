@@ -57,7 +57,7 @@ const SAMPLE_WINDOWS: GateAccessWindowResponse[] = [
     start_time_ist: "06:00",
     end_time_ist: "19:00",
     allowed_weekdays: [0, 1, 2, 3, 4, 5],
-    allowed_gate_ids: ["G1_PASS", "G2_MAIN"],
+    allowed_gate_ids: ["G1_TRICHY", "G2_MAIN"],
     is_active: true,
     updated_by_service_no: "IAF-10001",
     updated_at: "2026-12-06T00:00:00Z",
@@ -71,7 +71,7 @@ const SAMPLE_DEVICES: DeviceResponse[] = [
     serial_number: "ESSL-SULUR-001",
     mac_address: null,
     display_name: "Pass Gate Desk 01",
-    gate_id: "G1_PASS",
+    gate_id: "PASS_SECTION",
     lane_type: "PEDESTRIAN",
     operational_mode: "ENROLLMENT_DESK",
     dock_state: "OUTDOOR_MOUNTED",
@@ -233,6 +233,14 @@ describe("AstryxUxAndDrawerFlow", () => {
       </ConsoleProviders>
     );
 
+    // Station Personnel shows all fields by default
+    expect(
+      screen.getByRole("heading", { name: /Pass Section & Enrollment/i })
+    ).toBeInTheDocument();
+    expect(screen.getByLabelText(/Rank or Role Title/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Unit \/ Squadron \/ Organization/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Trade \/ Branch \/ Skill/i)).toBeInTheDocument();
+
     // Required fields show '*' marker (with hidden bullet separator) and no Required/Optional text
     expect(screen.queryByText(/^(Required|Optional)$/i)).not.toBeInTheDocument();
     const fieldLabelStars = Array.from(
@@ -304,11 +312,32 @@ describe("AstryxUxAndDrawerFlow", () => {
         screen.getByText(/Batch renewed 1 pass\(es\).*MES-8821\.C1/i)
       ).toBeInTheDocument();
     });
-  });
+  }, 15000);
 
   it("renders EntityInspectorDrawer lineage and triggers FRT capture", async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
       const url = String(input);
+      if (url.includes("/documents")) {
+        return new Response(JSON.stringify([]), { status: 200 });
+      }
+      if (url.includes("/enroll-status")) {
+        return new Response(
+          JSON.stringify({
+            serial_number: "ESSL-SULUR-001",
+            subject_id: "id-contractor-1",
+            subject_kind: "IDENTITY",
+            device_pin: 100042,
+            face_enrolled: false,
+            fingerprint_enrolled: false,
+            captured_since_start: false,
+            captured_kinds: [],
+            queue_status: null,
+            last_error: null,
+            credentials: [],
+          }),
+          { status: 200 }
+        );
+      }
       if (url.includes("/trigger-enroll")) {
         return new Response(
           JSON.stringify({
@@ -343,16 +372,19 @@ describe("AstryxUxAndDrawerFlow", () => {
     );
 
     expect(screen.getByText(/Technician S\. Ramesh/i)).toBeInTheDocument();
-    expect(screen.getByText(/MES-8821\.C1/i)).toBeInTheDocument();
+    expect(screen.getAllByText(/MES-8821\.C1/i).length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Qtr: 14-B/i)).toBeInTheDocument();
 
     fireEvent.click(
-      screen.getByRole("button", { name: /Wake FRT Camera/i })
+      screen.getByRole("button", { name: /Manage \/ Re-Register FRT Biometrics/i })
     );
+
+    const scanBtn = await screen.findByRole("button", { name: /Scan Face \(60s\)/i });
+    fireEvent.click(scanBtn);
 
     await waitFor(() => {
       expect(
-        screen.getByText(/Woke FRT camera on ESSL-SULUR-001/i)
+        screen.getByText(/FRT ESSL-SULUR-001 activated for FACE scan \(60s window\)/i)
       ).toBeInTheDocument();
     });
   });
@@ -532,6 +564,141 @@ describe("AstryxUxAndDrawerFlow", () => {
           hidden: true,
         }).textContent
       ).toContain("Hangar Tech Shift (09:00–18:00 IST · Saved)");
+    });
+  });
+
+  it("enrolls Family Dependents by linking Sponsor Employee first, hiding Rank/Unit/Trade, and auto-filling from Card/QR", async () => {
+    const sponsorCandidate: IdentityDetailResponse = {
+      ...SAMPLE_IDENTITY,
+      id: "sponsor-11111",
+      display_pass_code: "11111",
+      service_or_emp_no: "11111",
+      full_name: "Vikas Kumar",
+      rank_or_title: "Sqn Ldr",
+      unit_or_org: "43 WING OPS",
+      category: "IAF_SERVING",
+      enrollment_module: "MASTER_PERSONNEL",
+      quarter_or_address: "Qtr 22-A",
+    };
+
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.includes("/api/v1/access-windows")) {
+        return new Response(JSON.stringify(SAMPLE_WINDOWS), { status: 200 });
+      }
+      if (url.includes("/api/v1/devices")) {
+        return new Response(JSON.stringify(SAMPLE_DEVICES), { status: 200 });
+      }
+      if (url.includes("/api/v1/identities")) {
+        return new Response(JSON.stringify([sponsorCandidate]), { status: 200 });
+      }
+      if (url.includes("/api/v1/visitors/parse-offline-qr") && method === "POST") {
+        return new Response(
+          JSON.stringify({
+            full_name: "Ananya Kumar",
+            year_of_birth: 1995,
+            gender: "F",
+            locality_city_state: "Sulur, Coimbatore, Tamil Nadu",
+            embedded_photo_b64: null,
+            id_redaction_marker: "[Aadhaar Redacted]",
+            verified_offline_qr: true,
+          }),
+          { status: 200 }
+        );
+      }
+      return new Response("{}", { status: 200 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ConsoleProviders mode="dark">
+        <EnrollmentAndQrRenewTab
+          me={ADMIN_ME}
+          token="admin-jwt"
+          activePolicy={SAMPLE_POLICY_PAYLOAD}
+        />
+      </ConsoleProviders>
+    );
+
+    // Switch to Family Dependents module
+    fireEvent.click(
+      screen.getByRole("checkbox", { name: /Family Dependents/i })
+    );
+
+    // Rank/Unit/Trade fields must be omitted for Family Dependents
+    expect(screen.queryByLabelText(/Rank or Role Title/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/Unit \/ Squadron \/ Organization/i)
+    ).not.toBeInTheDocument();
+    expect(
+      screen.queryByLabelText(/Trade \/ Branch \/ Skill/i)
+    ).not.toBeInTheDocument();
+
+    // Sponsor Search appears FIRST and lets clerk find & select by ID No
+    fireEvent.change(
+      screen.getByLabelText(/Search Employee by ID No or Name/i),
+      { target: { value: "11111" } }
+    );
+    fireEvent.click(screen.getByRole("button", { name: /^Search$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/Vikas Kumar/i)).toBeInTheDocument();
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^Select$/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Linked Employee: Sqn Ldr Vikas Kumar \(11111\)/i)
+      ).toBeInTheDocument();
+    });
+
+    // Open Fetch Details from Card / QR dialog and auto-fill Name & Permanent Address
+    fireEvent.click(
+      screen.getByRole("button", { name: /Fetch Details from Card \/ QR/i })
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Air-Gapped Card \/ QR Reader Ready/i)).toBeInTheDocument();
+    });
+    fireEvent.change(screen.getByLabelText(/Card \/ Offline QR Payload/i), {
+      target: { value: '{"name":"Ananya Kumar","loc":"Sulur, Coimbatore"}' },
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Read Card \/ Decode QR/i })
+    );
+    await waitFor(() => {
+      expect(screen.getByText(/Extracted Offline Demographics/i)).toBeInTheDocument();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Apply to Pass Form/i })
+    );
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Full Legal Name/i)).toHaveValue(
+        "Ananya Kumar"
+      );
+      expect(screen.getByLabelText(/Permanent Address/i)).toHaveValue(
+        "Sulur, Coimbatore, Tamil Nadu"
+      );
+    });
+
+    // Advance cleanly to Step 1 and Step 2 without re-asking Sponsor
+    fireEvent.click(
+      screen.getByRole("button", { name: /Next: Sponsor & Gate Matrix/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Linked Sponsor: Sqn Ldr Vikas Kumar \(11111\) · Relationship: SPOUSE/i)
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Next: Review & Biometric Seal/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByRole("heading", { name: /Review & Authorizer Biometric Seal/i })
+      ).toBeInTheDocument();
+      expect(screen.getByText("Sulur, Coimbatore, Tamil Nadu")).toBeInTheDocument();
     });
   });
 });

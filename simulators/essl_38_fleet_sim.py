@@ -517,6 +517,10 @@ class SimulatedEarthFaceTerminal:
             await self._post_device_ack(cmd_id=cmd_id, return_code=ret, cmd_name="ENROLL_BIO")
             return {"cmd_id": cmd_id, "return_code": ret, "cmd": "ENROLL_BIO"}
 
+        if verb == "CANCEL_ENROLL" and len(header_tokens) == 1:
+            await self._post_device_ack(cmd_id=cmd_id, return_code=0, cmd_name="CANCEL_ENROLL")
+            return {"cmd_id": cmd_id, "return_code": 0, "cmd": "CANCEL_ENROLL"}
+
         await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name=verb)
         return {"cmd_id": cmd_id, "return_code": -1, "cmd": verb}
 

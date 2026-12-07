@@ -130,7 +130,7 @@ export function VisitorRfidAndBaTab({
   const [hostQuarterOrUnit, setHostQuarterOrUnit] = useState("");
   const [escortIdentityId, setEscortIdentityId] = useState("");
   const [purposeOfVisit, setPurposeOfVisit] = useState("Official / Domestic Visit");
-  const [checkedInGate, setCheckedInGate] = useState("G1_PASS");
+  const [checkedInGate, setCheckedInGate] = useState("G2_MAIN");
 
   const [rfidFilter, setRfidFilter] = useState<RfidGridFilter>("MATCH_ZONE");
   const [selectedRfidCard, setSelectedRfidCard] = useState<number | null>(null);

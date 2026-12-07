@@ -248,8 +248,8 @@ async def test_air_gapped_ui_dist_zero_cdn_audit_and_spa_csp(
     # Verify FastAPI serves SPA entrypoints & compiled assets with hardened offline CSP
     expected_csp = (
         "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data:; font-src 'self'; connect-src 'self' ws: wss:; "
-        "object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+        "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
     )
     for spa_route in ("/", "/login", "/app/command", "/wall/G2_MAIN"):
         resp = await client.get(spa_route)
@@ -279,10 +279,10 @@ async def test_stage3_v080_governance_to_wall_end_to_end_gate(
     admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
     sentry_hdrs = {"Authorization": f"Bearer {sentry_tok}"}
 
-    # 1. Register key station terminals (G1_PASS, G2_MAIN, G5_TECH, G7_TARANG)
+    # 1. Register key station terminals (PASS_SECTION, G2_MAIN, G5_TECH, G7_TARANG)
     topology = {spec.serial_number: spec for spec in build_afs_sulur_38_topology()}
     selected_specs = [
-        topology["ESSL-SULUR-001"],  # G1_PASS
+        topology["ESSL-SULUR-001"],  # PASS_SECTION
         topology["ESSL-SULUR-003"],  # G2_MAIN
         topology["ESSL-SULUR-015"],  # G5_TECH
         topology["ESSL-SULUR-026"],  # G7_TARANG

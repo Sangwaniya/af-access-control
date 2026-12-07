@@ -77,7 +77,7 @@ _MAX_TEMP_BYPASS_DAYS = 30
 _TARANG_GATE_ID = "G7_TARANG"
 
 STATION_GATES: tuple[str, ...] = (
-    "G1_PASS",
+    "G1_TRICHY",
     "G2_MAIN",
     "G3_KADAMPADI",
     "G4_KV_SCHOOL",

@@ -752,7 +752,7 @@ async def test_role_capability_toggles_and_ticket_preservation(
             "host_quarter_or_unit": "QTR-B4",
             "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
             "purpose_of_visit": "Blocked",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert r_vis_403.status_code == 403

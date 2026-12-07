@@ -56,6 +56,32 @@ html[data-astryx-scheme="dark"] {
   display: none;
 }
 
+/* ---------- Drawer Header Breathing Room ---------- */
+
+.astryx-drawer-header.astryx-drawer-header {
+  margin-block: 0;
+  padding-block: var(--spacing-3, 12px) var(--spacing-3, 12px);
+  min-height: auto;
+  overflow: visible;
+}
+
+.astryx-layout-header {
+  overflow: visible;
+  z-index: 2;
+  background: var(--color-background-surface, #0f172a);
+}
+
+.astryx-layout-header[data-divider="true"] {
+  margin-block-end: var(--spacing-4, 16px);
+  padding-block-end: var(--spacing-2, 8px);
+}
+
+.astryx-drawer-header-title-block {
+  min-height: auto;
+  overflow: visible;
+  line-height: 1.35;
+}
+
 /* ---------- Fluid Surface Elevation & Interactive Polish ---------- */
 
 .astryx-card {
@@ -388,4 +414,55 @@ html[data-astryx-scheme="dark"] {
 
 .tv-cert-card.tier-red {
   border-color: #ef4444;
+}
+
+/* ---------- AFS Sulur Perimeter Topology SVG Map & Document Preview ---------- */
+
+.afs-map-stage {
+  border-radius: var(--radius-element, 10px);
+  background: var(--color-background-muted, #0b1322);
+  border: 1px solid var(--color-border, #263650);
+  padding: 0.75rem;
+}
+
+.afs-station-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.afs-gate-node {
+  cursor: pointer;
+  transition: opacity 150ms ease;
+}
+
+.afs-gate-node:hover {
+  opacity: 0.92;
+}
+
+.afs-doc-thumb-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.45rem;
+  padding: 0.38rem 0.65rem;
+  border-radius: var(--radius-element, 8px);
+  border: 1px solid var(--color-border-emphasized, #3b5073);
+  background: var(--color-background-surface, #0f172a);
+  color: var(--color-text-primary, #f8fafc);
+  cursor: pointer;
+  font-size: 0.82rem;
+  font-weight: 600;
+}
+
+[data-theme="light"] .afs-doc-thumb-chip {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+.afs-frt-countdown-ring {
+  font-family: var(--font-mono);
+  font-size: 2rem;
+  font-weight: 900;
+  letter-spacing: 0.04em;
+  font-variant-numeric: tabular-nums;
 }

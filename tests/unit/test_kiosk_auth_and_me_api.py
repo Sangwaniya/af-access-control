@@ -161,7 +161,7 @@ async def kiosk_env(
                 serial_number="ESSL-SULUR-001",
                 mac_address="02:43:53:00:00:01",
                 display_name="Pass Gate Counter 1",
-                gate_id="G1_PASS",
+                gate_id="PASS_SECTION",
                 lane_type=LaneType.PASS_COUNTER,
                 operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
                 is_enabled=True,

@@ -142,7 +142,7 @@ async def test_stage0_release_gate_end_to_end(
     enroll_gate_sn = "ESSL-SULUR-001"
     main_gate_sn = "ESSL-SULUR-003"
 
-    # 2. Mint live FACE approver ticket on G1_PASS and create GateAccessWindow (08:00-17:50)
+    # 2. Mint live FACE approver ticket on PASS_SECTION and create GateAccessWindow (08:00-17:50)
     win_ticket_resp = await core_client.post(
         "/api/v1/auth/approver-tickets",
         headers=auth_headers,
@@ -235,7 +235,7 @@ async def test_stage0_release_gate_end_to_end(
             event_time=enroll_ts,
             device_serial=enroll_gate_sn,
             device_display_name="Pass Gate Counter 1",
-            gate_id="G1_PASS",
+            gate_id="PASS_SECTION",
             device_pin=100001,
             verify_method=VerificationMethod.FACE,
             decision=PunchDecision.ACCEPTED_IN,

@@ -152,7 +152,7 @@ def test_device_registry_spec_validation() -> None:
         serial_number="  clxe221260012 ",
         mac_address="aa-bb-cc-dd-ee-ff",
         display_name="Pass Gate - Main Counter",
-        gate_id="G1_PASS",
+        gate_id="PASS_SECTION",
         lane_type=LaneType.PASS_COUNTER,
         operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
         duplicate_cooldown_sec=90,

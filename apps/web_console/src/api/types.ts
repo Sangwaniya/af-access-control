@@ -1,5 +1,5 @@
 export const STATION_GATES = [
-  "G1_PASS",
+  "G1_TRICHY",
   "G2_MAIN",
   "G3_KADAMPADI",
   "G4_KV_SCHOOL",
@@ -8,6 +8,8 @@ export const STATION_GATES = [
   "G7_TARANG",
   "QRT_HANDHELD",
 ] as const;
+
+export const PASS_SECTION_DESK_ID = "PASS_SECTION";
 
 export type DeviceOperationalMode =
   | "BIDIRECTIONAL_GATE"
@@ -699,6 +701,27 @@ export interface GateWallStateSnapshotResponse {
   recent_events: GateWallLiveEvent[];
 }
 
+export interface ZoneOccupancyItem {
+  zone_id: string;
+  label: string;
+  tone: string;
+  people_inside: number;
+  visitors_inside: number;
+  vehicles_inside: number;
+  total_inside: number;
+  overstays: number;
+}
+
+export interface GateLiveTelemetryItem {
+  gate_id: string;
+  entries_today: number;
+  exits_today: number;
+  inside_now: number;
+  vehicles_today: number;
+  active_frts: number;
+  online_frts: number;
+}
+
 export interface LivePresenceSummaryResponse {
   as_of_utc: string;
   total_identities_inside: number;
@@ -710,6 +733,8 @@ export interface LivePresenceSummaryResponse {
   vehicles_inside: number;
   open_watchdog_alerts: number;
   critical_watchdog_alerts: number;
+  zone_occupancy?: Record<string, ZoneOccupancyItem>;
+  gate_occupancy?: Record<string, GateLiveTelemetryItem>;
 }
 
 export interface EnteredNotExitedItem {
@@ -953,4 +978,118 @@ export interface ActiveGovernanceBootstrapResponse {
     string,
     Record<string, RoleCapabilityGrantResponse>
   >;
+}
+
+export type BiometricCredentialKind =
+  | "VISIBLE_FACE_BIODATA"
+  | "VISIBLE_FACE_BIOPHOTO"
+  | "FINGERPRINT_TMP"
+  | "USER_REFERENCE_PIC";
+
+export interface BiometricCredentialSummary {
+  id: string;
+  identity_id: string;
+  credential_kind: BiometricCredentialKind;
+  slot_no: number;
+  bio_type_code: number;
+  major_ver: number;
+  minor_ver: number;
+  is_duress: boolean;
+  payload_sha256: string;
+  byte_size: number;
+  captured_by_device_serial: string;
+  captured_at: string;
+  updated_at: string;
+}
+
+export interface CancelRemoteEnrollResponse {
+  serial_number: string;
+  cancelled_queue_rows: number;
+  cancel_cmd_id: number | null;
+  status: string;
+}
+
+export interface RemoteEnrollStatusResponse {
+  serial_number: string;
+  subject_id: string;
+  subject_kind: "IDENTITY" | "OPERATOR";
+  device_pin: number | null;
+  face_enrolled: boolean;
+  fingerprint_enrolled: boolean;
+  captured_since_start: boolean;
+  captured_kinds: BiometricCredentialKind[];
+  queue_status: string | null;
+  last_error: string | null;
+  credentials: BiometricCredentialSummary[];
+}
+
+export interface BiometricClearResponse {
+  subject_id: string;
+  device_pin: number | null;
+  cleared_count: number;
+  cleared_kinds: BiometricCredentialKind[];
+  queued_delete_commands: number;
+}
+
+export interface OperatorBiometricCredentialSummary {
+  id: string;
+  operator_id: string;
+  credential_kind: BiometricCredentialKind;
+  slot_no: number;
+  bio_type_code: number;
+  major_ver: number;
+  minor_ver: number;
+  is_duress: boolean;
+  payload_sha256: string;
+  byte_size: number;
+  captured_by_device_serial: string;
+  captured_at: string;
+  updated_at: string;
+}
+
+export interface OperatorDetailResponse {
+  id: string;
+  service_no: string;
+  rank: string;
+  full_name: string;
+  role: SystemRole;
+  can_approve_passes: boolean;
+  device_pin: number | null;
+  is_active: boolean;
+  face_enrolled: boolean;
+  fingerprint_enrolled: boolean;
+  biometric_count: number;
+  credentials: OperatorBiometricCredentialSummary[];
+  created_at: string;
+}
+
+export interface OperatorCreateRequest {
+  service_no: string;
+  rank: string;
+  full_name: string;
+  role: SystemRole;
+  password: string;
+  can_approve_passes: boolean;
+  enroll_on_frt: boolean;
+}
+
+export interface IdentityDocumentUploadRequest {
+  doc_title: string;
+  doc_kind: string;
+  original_filename: string;
+  mime_type: string;
+  content_b64: string;
+}
+
+export interface IdentityDocumentSummaryResponse {
+  id: string;
+  identity_id: string;
+  doc_title: string;
+  doc_kind: string;
+  original_filename: string;
+  mime_type: string;
+  byte_size: number;
+  payload_sha256: string;
+  uploaded_by_service_no: string;
+  uploaded_at: string;
 }

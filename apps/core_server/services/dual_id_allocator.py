@@ -10,9 +10,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.models.identity import MAX_ADMS_PIN, DevicePinAllocator, IdentityProfile
+from core_server.models.operator import SystemOperator
 from core_server.models.vehicle import VehicleRecord
 
 _INITIAL_PIN_BASE = 100000
+_OPERATOR_PIN_MIN = 90001
+_OPERATOR_PIN_MAX = 99999
 _VALID_SUFFIX_LETTERS = frozenset({"F", "S", "G", "W", "P"})
 
 
@@ -81,6 +84,41 @@ class DualIdAllocator:
             if allocated < _INITIAL_PIN_BASE + 1 or allocated > MAX_ADMS_PIN:
                 raise ValueError(f"Allocated device_pin {allocated} out of 32-bit ADMS range")
             return allocated
+
+    async def allocate_next_operator_pin(self, session: AsyncSession) -> int:
+        """Allocate a unique FRT terminal PIN (90001..99999) for a verifying officer."""
+        async with self._pin_lock:
+            op_pins = {
+                int(p)
+                for p in (
+                    await session.execute(
+                        select(SystemOperator.device_pin).where(
+                            SystemOperator.device_pin.is_not(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+                if p is not None
+            }
+            id_pins = {
+                int(p)
+                for p in (
+                    await session.execute(
+                        select(IdentityProfile.device_pin).where(
+                            IdentityProfile.device_pin.is_not(None)
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+                if p is not None
+            }
+            used_pins = op_pins | id_pins
+            for candidate in range(_OPERATOR_PIN_MIN, _OPERATOR_PIN_MAX + 1):
+                if candidate not in used_pins:
+                    return candidate
+            raise ValueError("Exhausted operator desk FRT PIN allocation range")
 
     def build_master_pass_code(self, service_or_org_id: str) -> str:
         """Normalize authentic service or organizational ID for MASTER_PERSONNEL."""

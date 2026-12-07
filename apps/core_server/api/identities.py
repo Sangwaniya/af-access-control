@@ -3,7 +3,7 @@
 from typing import Annotated, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.db import get_db_session
@@ -19,6 +19,10 @@ from core_server.security.auth_rbac import (
     require_roles,
 )
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
+from core_server.services.identity_document_service import (
+    IdentityDocumentNotFoundError,
+    IdentityDocumentService,
+)
 from core_server.services.identity_service import (
     IdentityConflictError,
     IdentityNotFoundError,
@@ -45,6 +49,8 @@ from shared_contracts.schemas import (
     GatePermissionsSyncPlanResponse,
     GatePermissionsUpdateRequest,
     IdentityDetailResponse,
+    IdentityDocumentSummaryResponse,
+    IdentityDocumentUploadRequest,
     IdentityEnrollRequest,
     IdentityRenewRequest,
     SchoolEnrollRequest,
@@ -52,6 +58,10 @@ from shared_contracts.schemas import (
 )
 
 router = APIRouter(prefix="/api/v1/identities", tags=["identities"])
+
+
+def _get_document_service(request: Request) -> IdentityDocumentService:
+    return cast(IdentityDocumentService, request.app.state.identity_document_service)
 
 
 def _get_approver_manager(request: Request) -> ApproverTicketManager:
@@ -460,3 +470,109 @@ async def add_servant_sponsor(
         IdentityValidationError,
     ) as exc:
         raise _translate_identity_error(exc) from exc
+
+
+@router.get("/{identity_id}/documents", response_model=list[IdentityDocumentSummaryResponse])
+async def list_identity_documents(
+    identity_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    document_service: Annotated[IdentityDocumentService, Depends(_get_document_service)],
+) -> list[IdentityDocumentSummaryResponse]:
+    """List encrypted supporting verification documents attached to a pass holder."""
+    del principal
+    try:
+        return await document_service.list_documents(session, identity_id)
+    except IdentityNotFoundError as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.post(
+    "/{identity_id}/documents",
+    response_model=IdentityDocumentSummaryResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_identity_document(
+    identity_id: UUID,
+    payload: IdentityDocumentUploadRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    document_service: Annotated[IdentityDocumentService, Depends(_get_document_service)],
+) -> IdentityDocumentSummaryResponse:
+    """Encrypt and attach a scanned or uploaded supporting verification document."""
+    try:
+        return await document_service.upload_document(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            principal=principal,
+        )
+    except (IdentityNotFoundError, IdentityValidationError) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.get("/{identity_id}/documents/{document_id}/content")
+async def download_identity_document_content(
+    identity_id: UUID,
+    document_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    document_service: Annotated[IdentityDocumentService, Depends(_get_document_service)],
+) -> Response:
+    """Decrypt and stream a supporting verification document inline for offline preview."""
+    del principal
+    try:
+        row, raw_bytes = await document_service.get_document_content(
+            session,
+            identity_id=identity_id,
+            document_id=document_id,
+        )
+    except IdentityDocumentNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except IdentityValidationError as exc:
+        raise _translate_identity_error(exc) from exc
+
+    safe_filename = row.original_filename.replace('"', "").replace("\n", "").replace("\r", "")
+    return Response(
+        content=raw_bytes,
+        media_type=row.mime_type,
+        headers={
+            "Content-Disposition": f'inline; filename="{safe_filename}"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.delete("/{identity_id}/documents/{document_id}", status_code=status.HTTP_204_NO_CONTENT)
+async def delete_identity_document(
+    identity_id: UUID,
+    document_id: UUID,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(require_roles(SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    document_service: Annotated[IdentityDocumentService, Depends(_get_document_service)],
+) -> Response:
+    """Remove an uploaded supporting verification document with forensic audit."""
+    try:
+        await document_service.delete_document(
+            session,
+            identity_id=identity_id,
+            document_id=document_id,
+            principal=principal,
+        )
+    except IdentityDocumentNotFoundError as exc:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc)) from exc
+    except IdentityNotFoundError as exc:
+        raise _translate_identity_error(exc) from exc
+    return Response(status_code=status.HTTP_204_NO_CONTENT)

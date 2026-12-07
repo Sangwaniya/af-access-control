@@ -180,6 +180,14 @@ export async function apiRequestText(
   return await response.text();
 }
 
+export async function apiRequestBlob(
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<Blob> {
+  const response = await performRequest(path, options);
+  return await response.blob();
+}
+
 export function buildGateWallWsUrl(gateId: string, token: string | null): string {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
   const normalizedGate = encodeURIComponent(gateId.trim().toUpperCase());

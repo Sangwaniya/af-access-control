@@ -54,7 +54,7 @@ export function ApprovalLineageCard({
           <Card padding={3}>
             <VStack gap={1.5}>
               <Text type="supporting" weight="bold">
-                AUTHORIZED AT CREATION BY
+                VERIFIED &amp; APPROVED BY
               </Text>
               <Text weight="bold">
                 {created.approver_rank} {created.approver_full_name}

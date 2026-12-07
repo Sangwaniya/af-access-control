@@ -13,6 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.models.biometric import BiometricCredential
 from core_server.models.identity import IdentityProfile
+from core_server.models.operator import SystemOperator
+from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
@@ -27,6 +29,7 @@ from shared_contracts.schemas import (
     ApproverStampRecord,
     BiometricCredentialSummary,
     BiometricCredentialUpsertRequest,
+    OperatorBiometricCredentialSummary,
 )
 
 _MAX_ADMS_CMD_ID = 2_147_483_647
@@ -46,6 +49,33 @@ def build_biometric_aad_context(
 ) -> str:
     """Return the canonical per-slot Associated Authenticated Data binding string."""
     return f"biometric:{identity_id}:{credential_kind.value}:{slot_no}"
+
+
+def build_operator_biometric_aad_context(
+    operator_id: UUID,
+    credential_kind: BiometricCredentialKind,
+    slot_no: int,
+) -> str:
+    """Return canonical AAD context binding an encrypted operator biometric template."""
+    return f"op_biometric:{operator_id}:{credential_kind.value}:{slot_no}"
+
+
+def _resolve_factor_kinds(factor: str) -> set[BiometricCredentialKind]:
+    norm = factor.strip().lower()
+    if norm == "face":
+        return {
+            BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+            BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+        }
+    if norm == "fingerprint":
+        return {BiometricCredentialKind.FINGERPRINT_TMP}
+    if norm == "photo":
+        return {BiometricCredentialKind.USER_REFERENCE_PIC}
+    if norm == "all":
+        return set(BiometricCredentialKind)
+    raise IdentityValidationError(
+        f"Unsupported biometric factor {factor!r}; expected face, fingerprint, photo, or all"
+    )
 
 
 def _credential_audit_metadata(credential: BiometricCredential) -> dict[str, Any]:
@@ -367,3 +397,226 @@ class BiometricVaultService:
             batch_count=len(batches),
             batches=batches,
         )
+
+    async def delete_credentials(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+        principal: OperatorPrincipal,
+        factor: str = "all",
+    ) -> tuple[int | None, list[tuple[BiometricCredentialKind, int]]]:
+        """Clear encrypted face/fingerprint/photo credentials from DB and return cleared slots."""
+        identity = await self._get_identity_or_404(session, identity_id)
+        kinds = _resolve_factor_kinds(factor)
+        rows = (
+            (
+                await session.execute(
+                    select(BiometricCredential).where(
+                        BiometricCredential.identity_id == identity.id,
+                        BiometricCredential.credential_kind.in_(kinds),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        cleared_pairs: list[tuple[BiometricCredentialKind, int]] = []
+        for row in rows:
+            cleared_pairs.append((row.credential_kind, row.slot_no))
+            await session.delete(row)
+        await session.flush()
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="BIOMETRIC_CREDENTIAL_CLEARED",
+            target_type="biometric_credentials",
+            target_id=f"{identity.display_pass_code}:{factor.lower()}",
+            after_state={
+                "factor": factor.lower(),
+                "cleared_count": len(cleared_pairs),
+                "cleared_kinds": [k.value for k, _ in cleared_pairs],
+            },
+        )
+        return (identity.device_pin, cleared_pairs)
+
+    async def _get_operator_or_404(
+        self,
+        session: AsyncSession,
+        operator_id: UUID,
+    ) -> SystemOperator:
+        operator = (
+            await session.execute(
+                select(SystemOperator).where(SystemOperator.id == operator_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if operator is None:
+            raise IdentityNotFoundError(f"Operator {operator_id} not found")
+        return operator
+
+    async def upsert_operator_credential(
+        self,
+        session: AsyncSession,
+        *,
+        operator_id: UUID,
+        payload: BiometricCredentialUpsertRequest,
+        principal: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord | None = None,
+    ) -> OperatorBiometricCredentialSummary:
+        """Encrypt and upsert a Face or Fingerprint template for a Verifying Officer."""
+        operator = await self._get_operator_or_404(session, operator_id)
+        if operator.device_pin is None:
+            raise IdentityValidationError(
+                f"Operator {operator.service_no} has no allocated desk FRT PIN"
+            )
+
+        raw_bytes = base64.b64decode(payload.template_b64.encode("ascii"), validate=True)
+        byte_size = len(raw_bytes)
+        payload_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        bio_type_code = (
+            payload.bio_type_code
+            if payload.bio_type_code is not None
+            else _DEFAULT_BIO_TYPE_CODE[payload.credential_kind]
+        )
+        aad_context = build_operator_biometric_aad_context(
+            operator.id,
+            payload.credential_kind,
+            payload.slot_no,
+        )
+        template_encrypted = self._vault.encrypt_str(payload.template_b64, aad_context=aad_context)
+        now_utc = datetime.now(UTC)
+        captured_at = payload.captured_at or now_utc
+
+        existing = (
+            await session.execute(
+                select(OperatorBiometricCredential)
+                .where(
+                    OperatorBiometricCredential.operator_id == operator.id,
+                    OperatorBiometricCredential.credential_kind == payload.credential_kind,
+                    OperatorBiometricCredential.slot_no == payload.slot_no,
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+
+        if existing is not None:
+            existing.bio_type_code = bio_type_code
+            existing.major_ver = payload.major_ver
+            existing.minor_ver = payload.minor_ver
+            existing.is_duress = payload.is_duress
+            existing.template_encrypted = template_encrypted
+            existing.payload_sha256 = payload_sha256
+            existing.byte_size = byte_size
+            existing.captured_by_device_serial = payload.captured_by_device_serial
+            existing.captured_at = captured_at
+            existing.updated_at = now_utc
+            record = existing
+        else:
+            record = OperatorBiometricCredential(
+                operator_id=operator.id,
+                credential_kind=payload.credential_kind,
+                slot_no=payload.slot_no,
+                bio_type_code=bio_type_code,
+                major_ver=payload.major_ver,
+                minor_ver=payload.minor_ver,
+                is_duress=payload.is_duress,
+                template_encrypted=template_encrypted,
+                payload_sha256=payload_sha256,
+                byte_size=byte_size,
+                captured_by_device_serial=payload.captured_by_device_serial,
+                captured_at=captured_at,
+                updated_at=now_utc,
+            )
+            session.add(record)
+        await session.flush()
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="OPERATOR_BIOMETRIC_UPSERTED",
+            target_type="operator_biometric_credentials",
+            target_id=f"{operator.service_no}:{payload.credential_kind.value}:{payload.slot_no}",
+            after_state={
+                "credential_kind": record.credential_kind.value,
+                "slot_no": record.slot_no,
+                "byte_size": record.byte_size,
+                "payload_sha256": record.payload_sha256,
+                "captured_by_device_serial": record.captured_by_device_serial,
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.flush()
+        return OperatorBiometricCredentialSummary.model_validate(record)
+
+    async def list_operator_credentials(
+        self,
+        session: AsyncSession,
+        operator_id: UUID,
+    ) -> list[OperatorBiometricCredentialSummary]:
+        """Return encrypted biometric credential metadata for a SystemOperator."""
+        await self._get_operator_or_404(session, operator_id)
+        rows = (
+            (
+                await session.execute(
+                    select(OperatorBiometricCredential)
+                    .where(OperatorBiometricCredential.operator_id == operator_id)
+                    .order_by(
+                        OperatorBiometricCredential.credential_kind.asc(),
+                        OperatorBiometricCredential.slot_no.asc(),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        return [OperatorBiometricCredentialSummary.model_validate(row) for row in rows]
+
+    async def delete_operator_credentials(
+        self,
+        session: AsyncSession,
+        *,
+        operator_id: UUID,
+        principal: OperatorPrincipal,
+        factor: str = "all",
+    ) -> tuple[int | None, list[tuple[BiometricCredentialKind, int]]]:
+        """Delete stored biometric templates for a SystemOperator so they can re-register."""
+        operator = await self._get_operator_or_404(session, operator_id)
+        kinds = _resolve_factor_kinds(factor)
+        rows = (
+            (
+                await session.execute(
+                    select(OperatorBiometricCredential).where(
+                        OperatorBiometricCredential.operator_id == operator.id,
+                        OperatorBiometricCredential.credential_kind.in_(kinds),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        cleared_pairs: list[tuple[BiometricCredentialKind, int]] = []
+        for row in rows:
+            cleared_pairs.append((row.credential_kind, row.slot_no))
+            await session.delete(row)
+        await session.flush()
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="OPERATOR_BIOMETRIC_CLEARED",
+            target_type="operator_biometric_credentials",
+            target_id=f"{operator.service_no}:{factor.lower()}",
+            after_state={
+                "factor": factor.lower(),
+                "cleared_count": len(cleared_pairs),
+                "cleared_kinds": [k.value for k, _ in cleared_pairs],
+            },
+        )
+        return (operator.device_pin, cleared_pairs)

@@ -126,7 +126,7 @@ async def identity_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
                     serial_number="ESSL-SULUR-001",
                     mac_address="02:43:53:00:00:01",
                     display_name="Pass Gate Counter 1",
-                    gate_id="G1_PASS",
+                    gate_id="PASS_SECTION",
                     lane_type=LaneType.PASS_COUNTER,
                     operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
                     is_enabled=True,
@@ -135,7 +135,7 @@ async def identity_client(tmp_path: Path) -> AsyncIterator[httpx.AsyncClient]:
                     serial_number="ESSL-SULUR-002",
                     mac_address="02:43:53:00:00:02",
                     display_name="Pass Section Admin Desk",
-                    gate_id="G1_PASS",
+                    gate_id="PASS_SECTION",
                     lane_type=LaneType.PASS_COUNTER,
                     operational_mode=DeviceOperationalMode.ENROLLMENT_DESK,
                     is_enabled=True,
@@ -270,7 +270,7 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     assert contractor.get("display_pass_code") == "MES-SUP-104"
     assert contractor["device_pin"] == 100001
     assert contractor["presence_state"] == PresenceState.INSIDE.value
-    assert contractor["last_gate_id"] == "G1_PASS"
+    assert contractor["last_gate_id"] == "PASS_SECTION"
 
     tx_resp = await identity_client.get(
         "/api/v1/audit/transactions",
@@ -358,15 +358,21 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     assert off_a_resp.status_code == 201
     off_a = off_a_resp.json()
     assert off_a.get("display_pass_code") == "30112-F"
-    assert off_a["presence_state"] == PresenceState.OUTSIDE.value
-    assert off_a["last_accepted_punch_at"] is None
+    assert off_a["presence_state"] == PresenceState.INSIDE.value
+    assert off_a["last_gate_id"] == "PASS_SECTION"
+    assert off_a["last_accepted_punch_at"] is not None
     assert (
-        await identity_client.get(
-            "/api/v1/audit/transactions",
-            headers=sharma_hdrs,
-            params={"identity_id": off_a["id"]},
+        len(
+            (
+                await identity_client.get(
+                    "/api/v1/audit/transactions",
+                    headers=sharma_hdrs,
+                    params={"identity_id": off_a["id"]},
+                )
+            ).json()
         )
-    ).json() == []
+        == 1
+    )
 
     desk_t2 = await _mint_ticket(
         identity_client,
@@ -394,7 +400,7 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     spouse = spouse_resp.json()
     assert spouse.get("display_pass_code") == "30112-F.F1"
     assert spouse["is_govt_employee"] is True
-    assert spouse["presence_state"] == PresenceState.OUTSIDE.value
+    assert spouse["presence_state"] == PresenceState.INSIDE.value
     assert spouse["approval_lineage"]["sponsor_service_no"] == "30112-F"
 
     # Second Officer B for Multi-House Servant Sponsor + Guest + Remaining Categories

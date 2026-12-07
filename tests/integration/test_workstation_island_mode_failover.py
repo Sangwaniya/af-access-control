@@ -217,11 +217,11 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
     admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
     sentry_hdrs = {"Authorization": f"Bearer {sentry_tok}"}
 
-    # 1. Seed ML110 devices (G1_PASS approver desk + G2_MAIN bidirectional FRT)
+    # 1. Seed ML110 devices (PASS_SECTION approver desk + G2_MAIN bidirectional FRT)
     for serial, gate_id, name, mode, ip in (
         (
             "ESSL-SULUR-001",
-            "G1_PASS",
+            "PASS_SECTION",
             "Pass Gate Desk FRT",
             DeviceOperationalMode.ENROLLMENT_DESK,
             "10.48.0.1",
@@ -269,7 +269,7 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
             "residency_type": ResidencyType.INSIDE_QUARTER.value,
             "valid_from": valid_from,
             "valid_until": valid_until,
-            "gate_permissions": [{"gate_id": "G2_MAIN"}, {"gate_id": "G1_PASS"}],
+            "gate_permissions": [{"gate_id": "G2_MAIN"}, {"gate_id": "G5_TECH"}],
         },
     )
     assert r_off.status_code == 201, r_off.text
@@ -374,7 +374,7 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
             "escort_identity_id": officer["id"],
             "rfid_card_number": 180,
             "purpose_of_visit": "Avionics Calibration",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert r_vis.status_code == 201, r_vis.text
@@ -462,8 +462,8 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
         )
 
         # 4. Perform real Gate Operations in Island Mode
-        # 4a. MES-SUP-104.W1 bidirectional FRT punches at t=0s, t=20s (dup), t=70s (out)
-        t0_ist = (now_ist - timedelta(minutes=5)).replace(microsecond=0)
+        # 4a. MES-SUP-104.W1 starts INSIDE (Pass Section auto-IN); punches G2_MAIN: OUT, dup, IN
+        t0_ist = (datetime.now(_IST_TZ) + timedelta(seconds=70)).replace(microsecond=0)
         t20_ist = t0_ist + timedelta(seconds=20)
         t70_ist = t0_ist + timedelta(seconds=70)
         for punch_dt in (t0_ist, t20_ist, t70_ist):
@@ -598,7 +598,7 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
                 select(IdentityProfile).where(IdentityProfile.display_pass_code == _W1_CODE)
             )
         ).scalar_one()
-        assert w1_db.presence_state is PresenceState.OUTSIDE
+        assert w1_db.presence_state is PresenceState.INSIDE
 
         w1_txs = (
             (
@@ -613,8 +613,9 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
         )
         assert [tx.decision for tx in w1_txs] == [
             PunchDecision.ACCEPTED_IN,
-            PunchDecision.DUPLICATE_IGNORED,
             PunchDecision.ACCEPTED_OUT,
+            PunchDecision.DUPLICATE_IGNORED,
+            PunchDecision.ACCEPTED_IN,
         ]
 
         rfid_180 = (
@@ -636,13 +637,18 @@ async def test_workstation_island_mode_lan_cut_failover_and_idempotent_reconcile
         w2_txs = (
             (
                 await session.execute(
-                    select(GateTransaction).where(GateTransaction.identity_id == w2_db.id)
+                    select(GateTransaction)
+                    .where(GateTransaction.identity_id == w2_db.id)
+                    .order_by(GateTransaction.event_time.asc())
                 )
             )
             .scalars()
             .all()
         )
-        assert [tx.decision for tx in w2_txs] == [PunchDecision.DENIED_SUSPENDED]
+        assert [tx.decision for tx in w2_txs] == [
+            PunchDecision.ACCEPTED_IN,
+            PunchDecision.DENIED_SUSPENDED,
+        ]
 
         delete_cmds = (
             (
@@ -682,7 +688,7 @@ async def test_edge_adms_protocol_endpoints_and_manual_checkout_reconciliation(
     sentry_hdrs = {"Authorization": f"Bearer {sentry_tok}"}
 
     for serial, gate_id, op_mode in (
-        ("ESSL-SULUR-001", "G1_PASS", DeviceOperationalMode.ENROLLMENT_DESK),
+        ("ESSL-SULUR-001", "PASS_SECTION", DeviceOperationalMode.ENROLLMENT_DESK),
         ("ESSL-SULUR-003", "G2_MAIN", DeviceOperationalMode.BIDIRECTIONAL_GATE),
     ):
         r_dev = await core_client.post(
@@ -878,7 +884,7 @@ async def test_edge_adms_protocol_endpoints_and_manual_checkout_reconciliation(
                 "host_quarter_or_unit": "43 WG",
                 "rfid_card_number": 11,
                 "purpose_of_visit": "Delivery",
-                "checked_in_gate_id": "G1_PASS",
+                "checked_in_gate_id": "G2_MAIN",
             },
         )
     ).json()
@@ -894,7 +900,7 @@ async def test_edge_adms_protocol_endpoints_and_manual_checkout_reconciliation(
                 "host_quarter_or_unit": "43 WG",
                 "rfid_card_number": 12,
                 "purpose_of_visit": "Contract Inspection",
-                "checked_in_gate_id": "G1_PASS",
+                "checked_in_gate_id": "G2_MAIN",
             },
         )
     ).json()

@@ -13,7 +13,9 @@ from core_server.models.identity import (
     IdentitySponsorLink,
     SchoolStudentGuardianLink,
 )
+from core_server.models.identity_document import IdentityDocument
 from core_server.models.operator import SystemOperator
+from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.models.policy_governance import (
     CustomAccessRule,
     GateCapabilityProfile,
@@ -50,9 +52,11 @@ __all__ = [
     "GateCapabilityProfile",
     "GateTransaction",
     "HardwareSpoofAlertError",
+    "IdentityDocument",
     "IdentityGatePermission",
     "IdentityProfile",
     "IdentitySponsorLink",
+    "OperatorBiometricCredential",
     "PortableJSON",
     "RfidCardInventory",
     "RoleCapabilityGrant",

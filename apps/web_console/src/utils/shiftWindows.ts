@@ -73,7 +73,7 @@ export const BUILT_IN_SHIFT_PRESETS: SavedShiftDefinition[] = [
     startTime: "06:00",
     endTime: "20:00",
     weekdays: [0, 1, 2, 3, 4, 5, 6],
-    allowedGateIds: ["G1_PASS", "G2_MAIN", "G3_KADAMPADI", "G6_WELFARE"],
+    allowedGateIds: ["G1_TRICHY", "G2_MAIN", "G3_KADAMPADI", "G6_WELFARE"],
     isBuiltInPreset: true,
   },
   {
@@ -82,7 +82,7 @@ export const BUILT_IN_SHIFT_PRESETS: SavedShiftDefinition[] = [
     startTime: "07:00",
     endTime: "15:30",
     weekdays: [0, 1, 2, 3, 4, 5],
-    allowedGateIds: ["G1_PASS", "G2_MAIN", "G4_KV_SCHOOL"],
+    allowedGateIds: ["G1_TRICHY", "G2_MAIN", "G4_KV_SCHOOL"],
     isBuiltInPreset: true,
   },
 ];

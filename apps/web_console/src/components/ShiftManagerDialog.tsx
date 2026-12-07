@@ -337,7 +337,7 @@ export function ShiftManagerDialog({
                         onClick={() =>
                           setGateIds((prev) =>
                             prev.length === STATION_GATES.length
-                              ? ["G1_PASS", "G2_MAIN", "G3_KADAMPADI"]
+                              ? ["G1_TRICHY", "G2_MAIN", "G3_KADAMPADI"]
                               : [...STATION_GATES]
                           )
                         }

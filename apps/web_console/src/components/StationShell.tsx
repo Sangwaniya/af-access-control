@@ -27,7 +27,6 @@ import type {
 } from "../api/types";
 import type { AppTabId } from "../App";
 import { humanCategoryLabel, ROLE_META } from "../utils/humanLabels";
-import { AuditIntegrityBadge } from "./AuditIntegrityBadge";
 import type { InspectedEntity } from "./EntityInspectorDrawer";
 import type { ColorMode } from "./ConsoleProviders";
 import {
@@ -36,6 +35,7 @@ import {
   LogOutIcon,
   MoonIcon,
   RadarIcon,
+  SearchIcon,
   ShieldIcon,
   SlidersIcon,
   SunIcon,
@@ -158,11 +158,6 @@ export function StationShell({
     };
   }, []);
 
-  const canVerifyAudit =
-    me.role === "MASTER_ADMIN" ||
-    me.role === "PASS_AUTHORIZER" ||
-    me.role === "COMMAND_VIEWER";
-
   const tarangProfile = governance?.gate_capabilities.find(
     (g) => g.gate_id === "G7_TARANG"
   );
@@ -284,6 +279,8 @@ export function StationShell({
   const opsTabs = permittedTabs.filter((t) => t.section === "OPERATIONS");
   const adminTabs = permittedTabs.filter((t) => t.section === "ADMIN");
   const roleLabel = ROLE_META[me.role]?.label ?? me.role;
+  const activeTabLabel =
+    permittedTabs.find((t) => t.id === activeTab)?.label ?? "Station Access Control";
 
   const systemBanner = tarangActive ? (
     <Banner
@@ -315,20 +312,15 @@ export function StationShell({
           <TopNav
             label="Station Tactical Status Bar"
             heading={
-              <HStack gap={2} vAlign="center">
-                <Badge variant="blue" label="AFS SULUR • 43 WING" />
-                <Badge variant="green" label="AIR-GAPPED LOCAL" />
-                <Badge
-                  variant="neutral"
-                  label={`Policy v${governance?.active_policy.version_no ?? 1}`}
-                />
-              </HStack>
+              <Text weight="semibold" size="sm">
+                {activeTabLabel}
+              </Text>
             }
             centerContent={
               <Button
                 size="sm"
                 variant="secondary"
-                icon="search"
+                icon={<SearchIcon width={14} height={14} />}
                 label="Search Pass / Plate / Visitor..."
                 endContent={<Kbd keys="ctrl+k" />}
                 onClick={() => setSearchOpen(true)}
@@ -362,10 +354,6 @@ export function StationShell({
                     onClick={onToggleColorMode}
                   />
                 )}
-                <AuditIntegrityBadge
-                  token={token}
-                  canVerify={canVerifyAudit}
-                />
                 <Badge
                   variant="cyan"
                   label={`${me.rank} ${me.full_name} (${me.service_no})`}

@@ -35,7 +35,7 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
 
     gate_counts = Counter(spec.gate_id for spec in specs)
     assert dict(gate_counts) == {
-        "G1_PASS": 2,
+        "PASS_SECTION": 2,
         "G2_MAIN": 8,
         "G3_KADAMPADI": 1,
         "G4_KV_SCHOOL": 3,
@@ -45,7 +45,7 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
         "QRT_HANDHELD": 12,
     }
 
-    g1_modes = {spec.operational_mode for spec in specs if spec.gate_id == "G1_PASS"}
+    g1_modes = {spec.operational_mode for spec in specs if spec.gate_id == "PASS_SECTION"}
     assert g1_modes == {
         DeviceOperationalMode.PASS_GATE_ENROLL_IN,
         DeviceOperationalMode.ENROLLMENT_DESK,

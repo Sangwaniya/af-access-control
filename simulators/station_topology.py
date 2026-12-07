@@ -8,15 +8,15 @@ from shared_contracts.schemas import DeviceRegistrySpec
 _TopologySlot = tuple[str, str, LaneType, DeviceOperationalMode]
 
 _STATION_BLUEPRINT: tuple[_TopologySlot, ...] = (
-    # G1_PASS (2 units)
+    # PASS_SECTION (2 indoor desk units inside G2_MAIN; not a perimeter gate)
     (
-        "G1_PASS",
-        "Pass Gate Counter 1",
+        "PASS_SECTION",
+        "Pass Section Counter 1",
         LaneType.PASS_COUNTER,
         DeviceOperationalMode.PASS_GATE_ENROLL_IN,
     ),
     (
-        "G1_PASS",
+        "PASS_SECTION",
         "Pass Section Admin Desk",
         LaneType.PASS_COUNTER,
         DeviceOperationalMode.ENROLLMENT_DESK,

@@ -523,6 +523,11 @@ class IdentityService:
             windows_by_code = {win.window_code: win for win in win_rows}
 
         for item in permissions:
+            if item.gate_id in {"PASS_SECTION", "G1_PASS"}:
+                raise IdentityValidationError(
+                    "Pass Section is an indoor desk inside G2 Main Gate and cannot be assigned "
+                    "as an entry gate; select G2_MAIN instead"
+                )
             if item.window_code is None:
                 continue
             window = windows_by_code.get(item.window_code)
@@ -732,10 +737,11 @@ class IdentityService:
         device: DeviceRecord,
         approver_stamp: ApproverStampRecord,
     ) -> None:
-        if (
-            identity.device_pin is None
-            or device.operational_mode is not DeviceOperationalMode.PASS_GATE_ENROLL_IN
-        ):
+        is_pass_section = device.gate_id == "PASS_SECTION" or device.operational_mode in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }
+        if identity.device_pin is None or not is_pass_section:
             return
 
         approved_utc = approver_stamp.approved_at.astimezone(UTC)
@@ -878,6 +884,7 @@ class IdentityService:
                 effective_gate_permissions = [
                     GatePermissionInput(gate_id=gate_id, window_code=None, is_allowed=True)
                     for gate_id in policy.veteran_fast_track_gates
+                    if gate_id not in {"PASS_SECTION", "G1_PASS"}
                 ]
 
         if effective_gate_permissions:

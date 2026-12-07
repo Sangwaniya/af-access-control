@@ -36,9 +36,17 @@ export interface LabelMeta {
 }
 
 export const GATE_META: Record<string, LabelMeta> = {
+  G1_TRICHY: {
+    label: "G1 · Trichy Gate (Highway Entry)",
+    description: "Outer highway intake funneling vehicles & personnel into G2 Main Gate",
+  },
+  PASS_SECTION: {
+    label: "Pass Section Desk (Inside G2 Main Gate)",
+    description: "Indoor pass issuance, renewals, biometric capture & document verification desk",
+  },
   G1_PASS: {
-    label: "Pass Gate 1 (G1)",
-    description: "Main pass issue, renewals, biometric capture & visitor reception",
+    label: "Pass Section Desk (Inside G2 Main Gate)",
+    description: "Indoor pass issuance, renewals, biometric capture & document verification desk",
   },
   G2_MAIN: {
     label: "Main Gate (G2)",

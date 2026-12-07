@@ -1,6 +1,6 @@
 """AES-256-GCM biometric credential vault and ADMS sync batch endpoints."""
 
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
@@ -30,6 +30,7 @@ from shared_contracts.schemas import (
     APPROVER_ACTION_PASS,
     AdmsBiometricSyncBatchesResponse,
     ApproverStampRecord,
+    BiometricClearResponse,
     BiometricCredentialSummary,
     BiometricCredentialUpsertRequest,
 )
@@ -164,3 +165,52 @@ async def get_adms_sync_batches(
         )
     except (IdentityNotFoundError, IdentityValidationError) as exc:
         raise _translate_biometric_error(exc) from exc
+
+
+@router.delete(
+    "/identities/{identity_id}/credentials",
+    response_model=BiometricClearResponse,
+)
+async def delete_biometric_credentials(
+    identity_id: UUID,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    vault_service: Annotated[BiometricVaultService, Depends(_get_biometric_vault_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    factor: Annotated[Literal["face", "fingerprint", "photo", "all"], Query()] = "all",
+) -> BiometricClearResponse:
+    """Clear stored Face/Finger/Photo credentials so pass holders can cleanly re-register."""
+    try:
+        device_pin, cleared_pairs = await vault_service.delete_credentials(
+            session,
+            identity_id=identity_id,
+            principal=principal,
+            factor=factor,
+        )
+    except (IdentityNotFoundError, IdentityValidationError) as exc:
+        raise _translate_biometric_error(exc) from exc
+
+    queued_delete_commands = await adms_orchestrator.enqueue_clear_biometric_commands(
+        session,
+        identity_id=identity_id,
+        device_pin=device_pin,
+        cleared_pairs=cleared_pairs,
+        desk_only=False,
+    )
+    await session.commit()
+    return BiometricClearResponse(
+        subject_id=identity_id,
+        device_pin=device_pin,
+        cleared_count=len(cleared_pairs),
+        cleared_kinds=[k for k, _ in cleared_pairs],
+        queued_delete_commands=queued_delete_commands,
+    )

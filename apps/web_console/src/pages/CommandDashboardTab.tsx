@@ -42,8 +42,19 @@ import {
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { PerimeterTopologyMap } from "../components/PerimeterTopologyMap";
+import type { AppTabId } from "../App";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
-import { DownloadIcon, RefreshIcon, TvIcon } from "../components/Icons";
+import {
+  DownloadIcon,
+  PlusIcon,
+  RefreshIcon,
+  SearchIcon,
+  ShieldIcon,
+  TvIcon,
+  VehicleIcon,
+  VisitorPassIcon,
+} from "../components/Icons";
 import {
   humanCategoryLabel,
   humanGateLabel,
@@ -58,6 +69,7 @@ interface CommandDashboardTabProps {
   token: string;
   manualCheckoutRequiresTicket: boolean;
   refreshSignal?: number;
+  onNavigateTab?: (tab: AppTabId) => void;
   onOpenWall: (gateId: string) => void;
   onInspectEntity: (entity: InspectedEntity) => void;
 }
@@ -83,6 +95,7 @@ export function CommandDashboardTab({
   token,
   manualCheckoutRequiresTicket,
   refreshSignal = 0,
+  onNavigateTab,
   onOpenWall,
   onInspectEntity,
 }: CommandDashboardTabProps) {
@@ -96,6 +109,8 @@ export function CommandDashboardTab({
 
   const [insideFilter, setInsideFilter] =
     useState<InsideFilterTab>("EXTERNAL_STAFF");
+  const [gateRosterFilter, setGateRosterFilter] = useState<string>("");
+  const [zoneRosterFilter, setZoneRosterFilter] = useState<string>("");
   const [reportDate, setReportDate] = useState<string>("");
 
   const [searchName, setSearchName] = useState("");
@@ -203,14 +218,45 @@ export function CommandDashboardTab({
   }, [loadCommandData, refreshSignal]);
 
   const filteredInsideRows = useMemo(() => {
+    let rows = insideRows;
     if (insideFilter === "VISITORS") {
-      return insideRows.filter((r) => r.subject_kind === "VISITOR_PASS");
+      rows = rows.filter((r) => r.subject_kind === "VISITOR_PASS");
+    } else if (insideFilter === "VEHICLES") {
+      rows = rows.filter((r) => r.subject_kind === "VEHICLE");
     }
-    if (insideFilter === "VEHICLES") {
-      return insideRows.filter((r) => r.subject_kind === "VEHICLE");
+    if (gateRosterFilter) {
+      rows = rows.filter((r) => r.gate_id === gateRosterFilter);
     }
-    return insideRows;
-  }, [insideFilter, insideRows]);
+    if (zoneRosterFilter) {
+      rows = rows.filter((r) => {
+        const g = (r.gate_id || "PASS_SECTION").toUpperCase();
+        if (zoneRosterFilter === "ZONE_BC_TECHNICAL") {
+          return (
+            g === "G5_TECH" ||
+            g === "G6_WELFARE" ||
+            g === "G7_TARANG" ||
+            r.category_or_zone === "TECHNICAL_RED"
+          );
+        }
+        if (zoneRosterFilter === "SCHOOL_AMBER") {
+          return g === "G4_KV_SCHOOL" || r.category_or_zone === "SCHOOL_AMBER";
+        }
+        if (zoneRosterFilter === "QRT_PATROL") {
+          return g === "QRT_HANDHELD";
+        }
+        return (
+          g !== "G5_TECH" &&
+          g !== "G6_WELFARE" &&
+          g !== "G7_TARANG" &&
+          g !== "G4_KV_SCHOOL" &&
+          g !== "QRT_HANDHELD" &&
+          r.category_or_zone !== "TECHNICAL_RED" &&
+          r.category_or_zone !== "SCHOOL_AMBER"
+        );
+      });
+    }
+    return rows;
+  }, [gateRosterFilter, insideFilter, insideRows, zoneRosterFilter]);
 
   const categoryBreakdown = useMemo(() => {
     if (!summary) return [];
@@ -364,6 +410,38 @@ export function CommandDashboardTab({
           </Text>
         </VStack>
         <HStack gap={2} wrap="wrap">
+          {onNavigateTab && (
+            <>
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<PlusIcon width={14} height={14} />}
+                label="Create / Renew Pass"
+                onClick={() => onNavigateTab("enrollment")}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<VisitorPassIcon width={14} height={14} />}
+                label="Visitors & 200-RFID"
+                onClick={() => onNavigateTab("visitors")}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<VehicleIcon width={14} height={14} />}
+                label="Vehicle Lookup"
+                onClick={() => onNavigateTab("vehicles")}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<ShieldIcon width={14} height={14} />}
+                label="Record BA Check"
+                onClick={() => onNavigateTab("visitors")}
+              />
+            </>
+          )}
           <Button
             size="sm"
             variant="secondary"
@@ -381,7 +459,7 @@ export function CommandDashboardTab({
           {canExportReports && (
             <Button
               size="sm"
-              variant="primary"
+              variant="secondary"
               icon={<DownloadIcon width={14} height={14} />}
               label="Download Evacuation Roll CSV"
               onClick={() => void handleDownloadEvacuationCsv()}
@@ -522,13 +600,126 @@ export function CommandDashboardTab({
         </Card>
       )}
 
+      {/* Live Zone-Wise Occupancy */}
+      {summary?.zone_occupancy && (
+        <VStack gap={2}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <Heading level={3}>Live Zone-Wise Occupancy</Heading>
+            {zoneRosterFilter && (
+              <Button
+                size="sm"
+                variant="secondary"
+                label={`Clear Zone Filter (${summary.zone_occupancy[zoneRosterFilter]?.label ?? zoneRosterFilter})`}
+                onClick={() => setZoneRosterFilter("")}
+              />
+            )}
+          </HStack>
+          <Grid columns={{ minWidth: 220 }} gap={3}>
+            {[
+              "ZONE_A_DOMESTIC",
+              "SCHOOL_AMBER",
+              "ZONE_BC_TECHNICAL",
+              "QRT_PATROL",
+            ]
+              .map((zid) => summary.zone_occupancy?.[zid])
+              .filter((z): z is NonNullable<typeof z> => Boolean(z))
+              .map((zone) => {
+                const isSelected = zoneRosterFilter === zone.zone_id;
+                const badgeVariant: "green" | "yellow" | "red" | "blue" =
+                  zone.tone === "amber"
+                    ? "yellow"
+                    : zone.tone === "red"
+                      ? "red"
+                      : zone.tone === "blue"
+                        ? "blue"
+                        : "green";
+                return (
+                  <Card key={zone.zone_id} padding={3}>
+                    <VStack gap={2}>
+                      <HStack hAlign="between" vAlign="center" gap={2}>
+                        <Badge variant={badgeVariant} label={zone.label} />
+                        {zone.overstays > 0 && (
+                          <Badge
+                            variant="red"
+                            label={`${zone.overstays} overstay${zone.overstays > 1 ? "s" : ""}`}
+                          />
+                        )}
+                      </HStack>
+                      <HStack hAlign="between" vAlign="end" gap={2}>
+                        <Heading level={2}>{zone.total_inside}</Heading>
+                        <Text type="supporting" color="secondary">
+                          inside now
+                        </Text>
+                      </HStack>
+                      <HStack gap={2} wrap="wrap">
+                        <Badge
+                          variant="neutral"
+                          label={`Personnel: ${zone.people_inside}`}
+                        />
+                        <Badge
+                          variant="neutral"
+                          label={`Visitors: ${zone.visitors_inside}`}
+                        />
+                        <Badge
+                          variant="neutral"
+                          label={`Vehicles: ${zone.vehicles_inside}`}
+                        />
+                      </HStack>
+                      <Button
+                        size="sm"
+                        variant={isSelected ? "primary" : "secondary"}
+                        label={
+                          isSelected
+                            ? "Filtering Ledger (Click to Reset)"
+                            : "Filter Ledger by Zone"
+                        }
+                        onClick={() =>
+                          setZoneRosterFilter((prev) =>
+                            prev === zone.zone_id ? "" : zone.zone_id
+                          )
+                        }
+                      />
+                    </VStack>
+                  </Card>
+                );
+              })}
+          </Grid>
+        </VStack>
+      )}
+
+      {/* AFS Sulur Perimeter Topology & Gate Access Map */}
+      <PerimeterTopologyMap
+        summary={summary}
+        selectedGateFilter={gateRosterFilter}
+        onSelectGateFilter={(gid) => setGateRosterFilter(gid)}
+        onOpenWall={onOpenWall}
+      />
+
       {/* Entered But Not Exited */}
       <Card padding={4}>
         <VStack gap={3}>
           <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-            <Heading level={3}>
-              Entered But Not Exited ({filteredInsideRows.length})
-            </Heading>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Heading level={3}>
+                Entered But Not Exited ({filteredInsideRows.length})
+              </Heading>
+              {gateRosterFilter && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label={`Gate: ${gateRosterFilter} ×`}
+                  onClick={() => setGateRosterFilter("")}
+                />
+              )}
+              {zoneRosterFilter && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label={`Zone: ${summary?.zone_occupancy?.[zoneRosterFilter]?.label ?? zoneRosterFilter} ×`}
+                  onClick={() => setZoneRosterFilter("")}
+                />
+              )}
+            </HStack>
             <SegmentedControl
               label="Filter On-Base Subjects"
               size="sm"
@@ -841,7 +1032,7 @@ export function CommandDashboardTab({
             <Button
               size="sm"
               variant="secondary"
-              icon="search"
+              icon={<SearchIcon width={14} height={14} />}
               label="Search Logs"
               onClick={() => void loadCommandData()}
             />

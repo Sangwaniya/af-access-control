@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
@@ -18,11 +19,13 @@ import type {
   ApproverTicketResponse,
   DeskLatestApproverTicketResponse,
   DeviceResponse,
+  OperatorDetailResponse,
   SystemRole,
   VerificationMethod,
 } from "../api/types";
 import { translateErrorMessage } from "../utils/humanLabels";
 import { FingerprintIcon } from "./Icons";
+import { VerifyingOfficersModal } from "./VerifyingOfficersModal";
 
 interface BiometricApproverModalProps {
   isOpen: boolean;
@@ -81,6 +84,51 @@ export function BiometricApproverModal({
   );
   const [submitting, setSubmitting] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [verifyingOfficers, setVerifyingOfficers] = useState<
+    OperatorDetailResponse[]
+  >([]);
+  const [selectedApproverServiceNo, setSelectedApproverServiceNo] =
+    useState<string>("");
+  const [officersModalOpen, setOfficersModalOpen] = useState(false);
+
+  const loadVerifyingOfficers = useCallback(async () => {
+    if (!isOpen || !token) return;
+    try {
+      const list = await apiRequest<OperatorDetailResponse[]>("/api/v1/operators", {
+        token,
+        params: { approvers_only: true },
+      });
+      const safeList = Array.isArray(list) ? list : [];
+      setVerifyingOfficers(safeList);
+      setSelectedApproverServiceNo((prev) => {
+        if (prev && safeList.some((op) => op.service_no === prev)) return prev;
+        return safeList[0]?.service_no ?? "";
+      });
+    } catch {
+      // Keep fallback state when offline or lacking permission
+    }
+  }, [isOpen, token]);
+
+  useEffect(() => {
+    void loadVerifyingOfficers();
+  }, [loadVerifyingOfficers]);
+
+  const selectedOfficer = useMemo(
+    () =>
+      verifyingOfficers.find(
+        (op) => op.service_no === selectedApproverServiceNo
+      ) ?? null,
+    [verifyingOfficers, selectedApproverServiceNo]
+  );
+
+  const officerOptions = useMemo(
+    () =>
+      verifyingOfficers.map((op) => ({
+        value: op.service_no,
+        label: `${op.rank} ${op.full_name} (${op.service_no})${op.device_pin ? ` · PIN ${op.device_pin}` : ""}`,
+      })),
+    [verifyingOfficers]
+  );
 
   const canMintDirect =
     operatorRole === "MASTER_ADMIN" || operatorRole === "PASS_AUTHORIZER";
@@ -228,6 +276,7 @@ export function BiometricApproverModal({
             device_serial: selectedSerial,
             verify_method: verifyMethod,
             action: expectedAction,
+            approver_service_no: selectedApproverServiceNo || undefined,
           },
         }
       );
@@ -320,6 +369,58 @@ export function BiometricApproverModal({
                   description={activeTicket ? "Verified" : "Listening every 1.5s"}
                 />
               </Stepper>
+
+              {token && (
+                <Card padding={3}>
+                  <VStack gap={2}>
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                      <Text type="supporting" weight="bold">
+                        Verifying Officer Registry (Authorized Signatory)
+                      </Text>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label="Manage Verifying Officers &amp; FRT"
+                        onClick={() => setOfficersModalOpen(true)}
+                      />
+                    </HStack>
+                    {officerOptions.length > 0 ? (
+                      <Selector
+                        label="Verifying Officer Issuing / Checking Pass"
+                        value={selectedApproverServiceNo}
+                        options={officerOptions}
+                        onChange={(val) => {
+                          if (val) setSelectedApproverServiceNo(val);
+                        }}
+                      />
+                    ) : (
+                      <Text type="supporting" color="secondary">
+                        No verifying officers registered yet. Register and enroll face/finger on Pass Desk FRT.
+                      </Text>
+                    )}
+                    {selectedOfficer && (
+                      <HStack gap={2} wrap="wrap">
+                        <Badge
+                          variant="blue"
+                          label={`Desk FRT PIN: ${selectedOfficer.device_pin ?? "Unassigned"}`}
+                        />
+                        <Badge
+                          variant={selectedOfficer.face_enrolled ? "green" : "yellow"}
+                          label={selectedOfficer.face_enrolled ? "Face Registered" : "Face Pending"}
+                        />
+                        <Badge
+                          variant={selectedOfficer.fingerprint_enrolled ? "green" : "yellow"}
+                          label={
+                            selectedOfficer.fingerprint_enrolled
+                              ? "Finger Registered"
+                              : "Finger Pending"
+                          }
+                        />
+                      </HStack>
+                    )}
+                  </VStack>
+                </Card>
+              )}
 
               <Grid columns={{ minWidth: 220 }} gap={3}>
                 <Selector
@@ -439,6 +540,20 @@ export function BiometricApproverModal({
           </LayoutFooter>
         }
       />
+      {token && (
+        <VerifyingOfficersModal
+          isOpen={officersModalOpen}
+          token={token}
+          canCreateOperator={
+            operatorRole === "MASTER_ADMIN" || operatorRole === "PASS_AUTHORIZER"
+          }
+          devices={desks}
+          onClose={() => setOfficersModalOpen(false)}
+          onUpdated={() => {
+            void loadVerifyingOfficers();
+          }}
+        />
+      )}
     </Dialog>
   );
 }

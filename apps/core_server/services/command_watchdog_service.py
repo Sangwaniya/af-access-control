@@ -14,7 +14,7 @@ from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
-from core_server.models.device import GateAccessWindow
+from core_server.models.device import DeviceRecord, GateAccessWindow
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
 from core_server.models.transaction import GateTransaction
 from core_server.models.vehicle import VehicleGateLog, VehicleRecord
@@ -61,6 +61,7 @@ from shared_contracts.schemas import (
     DailyInOutReportResponse,
     EnteredNotExitedItem,
     GateLedVehicleBannerPayload,
+    GateLiveTelemetryItem,
     GateWallLiveEvent,
     GateWallPersonnelBanner,
     LivePresenceSummaryResponse,
@@ -70,6 +71,7 @@ from shared_contracts.schemas import (
     VisitorPassCheckoutRequest,
     WatchdogAlertResponse,
     WatchdogSweepRequest,
+    ZoneOccupancyItem,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -211,30 +213,168 @@ class CommandWatchdogService:
                 visitors_by_zone.get(vp.assigned_zone.value, 0) + 1
             )
 
-        vehicles_inside_count = (
-            await session.execute(
-                select(func.count(VehicleRecord.id)).where(
-                    VehicleRecord.presence_state == PresenceState.INSIDE
+        inside_vehicles = (
+            (
+                await session.execute(
+                    select(VehicleRecord).where(
+                        VehicleRecord.presence_state == PresenceState.INSIDE
+                    )
                 )
             )
-        ).scalar_one()
+            .scalars()
+            .all()
+        )
+        vehicles_inside_count = len(inside_vehicles)
 
-        open_alerts_count = (
-            await session.execute(
-                select(func.count(SecurityWatchdogAlert.id)).where(
-                    SecurityWatchdogAlert.status == AlertStatus.OPEN
+        open_alerts = (
+            (
+                await session.execute(
+                    select(SecurityWatchdogAlert).where(
+                        SecurityWatchdogAlert.status.in_(
+                            [AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]
+                        )
+                    )
                 )
             )
-        ).scalar_one()
+            .scalars()
+            .all()
+        )
+        open_alerts_count = sum(1 for a in open_alerts if a.status == AlertStatus.OPEN)
+        critical_alerts_count = sum(1 for a in open_alerts if a.severity == AlertSeverity.CRITICAL)
 
-        critical_alerts_count = (
+        def _zone_for_gate(gid: str | None) -> str:
+            norm = (gid or "PASS_SECTION").strip().upper()
+            if norm in {"G5_TECH", "G6_WELFARE", "G7_TARANG"}:
+                return "ZONE_BC_TECHNICAL"
+            if norm == "G4_KV_SCHOOL":
+                return "SCHOOL_AMBER"
+            if norm == "QRT_HANDHELD":
+                return "QRT_PATROL"
+            return "ZONE_A_DOMESTIC"
+
+        zone_defs = (
+            ("ZONE_A_DOMESTIC", "Zone A · Domestic & Pass Section", "success"),
+            ("SCHOOL_AMBER", "School Enclave · G4 KV / AF School", "warning"),
+            ("ZONE_BC_TECHNICAL", "Zone B / C · Technical & Flight Line", "danger"),
+            ("QRT_PATROL", "QRT Mobile Roving Patrol", "info"),
+        )
+        zone_acc: dict[str, dict[str, int]] = {
+            zid: {"people": 0, "visitors": 0, "vehicles": 0, "overstays": 0}
+            for zid, _, _ in zone_defs
+        }
+        gate_order = (
+            "G1_TRICHY",
+            "G2_MAIN",
+            "G3_KADAMPADI",
+            "G4_KV_SCHOOL",
+            "G5_TECH",
+            "G6_WELFARE",
+            "G7_TARANG",
+            "PASS_SECTION",
+            "QRT_HANDHELD",
+        )
+        gate_acc: dict[str, dict[str, int]] = {
+            gid: {
+                "entries": 0,
+                "exits": 0,
+                "inside": 0,
+                "vehicles": 0,
+                "active_frts": 0,
+                "online_frts": 0,
+            }
+            for gid in gate_order
+        }
+
+        for row in inside_identities:
+            gid = row.last_gate_id or "PASS_SECTION"
+            zid = _zone_for_gate(gid)
+            zone_acc[zid]["people"] += 1
+            if gid in gate_acc:
+                gate_acc[gid]["inside"] += 1
+
+        for vp in active_visitors:
+            zid = (
+                "ZONE_BC_TECHNICAL"
+                if vp.assigned_zone is SecurityZone.TECHNICAL_RED
+                else "SCHOOL_AMBER"
+                if vp.assigned_zone is SecurityZone.SCHOOL_AMBER
+                else "ZONE_A_DOMESTIC"
+            )
+            zone_acc[zid]["visitors"] += 1
+            if vp.checked_in_gate_id in gate_acc:
+                gate_acc[vp.checked_in_gate_id]["inside"] += 1
+
+        for veh in inside_vehicles:
+            gid = veh.last_gate_id or "G2_MAIN"
+            zid = _zone_for_gate(gid)
+            zone_acc[zid]["vehicles"] += 1
+            if gid in gate_acc:
+                gate_acc[gid]["vehicles"] += 1
+
+        for alert in open_alerts:
+            zid = _zone_for_gate(alert.gate_id)
+            zone_acc[zid]["overstays"] += 1
+
+        devices = (await session.execute(select(DeviceRecord))).scalars().all()
+        online_cutoff = now_utc - timedelta(minutes=3)
+        for dev in devices:
+            if dev.gate_id not in gate_acc:
+                continue
+            if dev.is_enabled:
+                gate_acc[dev.gate_id]["active_frts"] += 1
+                seen = _ensure_aware_utc_opt(dev.last_seen_at)
+                if seen is not None and seen >= online_cutoff:
+                    gate_acc[dev.gate_id]["online_frts"] += 1
+
+        today_ist = now_utc.astimezone(_IST_TZ).date()
+        start_today_utc = datetime.combine(
+            today_ist,
+            datetime.min.time(),
+            tzinfo=_IST_TZ,
+        ).astimezone(UTC)
+        tx_rows = (
             await session.execute(
-                select(func.count(SecurityWatchdogAlert.id)).where(
-                    SecurityWatchdogAlert.status.in_([AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]),
-                    SecurityWatchdogAlert.severity == AlertSeverity.CRITICAL,
+                select(GateTransaction.gate_id, GateTransaction.decision).where(
+                    GateTransaction.event_time >= start_today_utc,
+                    GateTransaction.decision.in_(
+                        [PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT]
+                    ),
                 )
             )
-        ).scalar_one()
+        ).all()
+        for t_gate, t_dec in tx_rows:
+            if t_gate not in gate_acc:
+                continue
+            if t_dec is PunchDecision.ACCEPTED_IN:
+                gate_acc[t_gate]["entries"] += 1
+            elif t_dec is PunchDecision.ACCEPTED_OUT:
+                gate_acc[t_gate]["exits"] += 1
+
+        zone_occupancy = {
+            zid: ZoneOccupancyItem(
+                zone_id=zid,
+                label=zlabel,
+                tone=ztone,
+                people_inside=zone_acc[zid]["people"],
+                visitors_inside=zone_acc[zid]["visitors"],
+                vehicles_inside=zone_acc[zid]["vehicles"],
+                total_inside=zone_acc[zid]["people"] + zone_acc[zid]["visitors"],
+                overstays=zone_acc[zid]["overstays"],
+            )
+            for zid, zlabel, ztone in zone_defs
+        }
+        gate_occupancy = {
+            gid: GateLiveTelemetryItem(
+                gate_id=gid,
+                entries_today=vals["entries"],
+                exits_today=vals["exits"],
+                inside_now=vals["inside"],
+                vehicles_today=vals["vehicles"],
+                active_frts=vals["active_frts"],
+                online_frts=vals["online_frts"],
+            )
+            for gid, vals in gate_acc.items()
+        }
 
         return LivePresenceSummaryResponse(
             as_of_utc=now_utc,
@@ -247,6 +387,8 @@ class CommandWatchdogService:
             vehicles_inside=int(vehicles_inside_count),
             open_watchdog_alerts=int(open_alerts_count),
             critical_watchdog_alerts=int(critical_alerts_count),
+            zone_occupancy=zone_occupancy,
+            gate_occupancy=gate_occupancy,
         )
 
     async def list_entered_not_exited(
@@ -312,7 +454,7 @@ class CommandWatchdogService:
                     unit_or_host=person.unit_or_org,
                     residency_type=person.residency_type,
                     entered_at=entered_at,
-                    gate_id=person.last_gate_id or "G1_PASS",
+                    gate_id=person.last_gate_id or "PASS_SECTION",
                     duration_inside_minutes=duration_min,
                     is_overstay=is_overstay,
                     approved_by_summary=_format_approver_summary(person.created_approver_stamp),
@@ -517,7 +659,7 @@ class CommandWatchdogService:
             for person in outsider_identities:
                 entry_utc = _ensure_aware_utc(person.last_accepted_punch_at or person.created_at)
                 entry_ist = entry_utc.astimezone(_IST_TZ)
-                gate_id = person.last_gate_id or "G1_PASS"
+                gate_id = person.last_gate_id or "PASS_SECTION"
                 window = self._select_applicable_window(
                     perms=perms_by_identity.get(person.id, []),
                     last_gate_id=person.last_gate_id,

@@ -103,7 +103,7 @@ async def biometric_env(
                 serial_number="HHB5262900024",
                 mac_address="74:A2:35:B0:01:AC",
                 display_name="Pass Section Enrollment Desk",
-                gate_id="G1_PASS",
+                gate_id="PASS_SECTION",
                 lane_type=LaneType.PASS_COUNTER,
                 operational_mode=DeviceOperationalMode.ENROLLMENT_DESK,
                 is_enabled=True,

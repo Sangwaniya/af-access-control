@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from typing import Literal
 from urllib.parse import parse_qsl
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -12,14 +13,18 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.models.adms_queue import DeviceCommandQueue
+from core_server.models.biometric import BiometricCredential
 from core_server.models.device import DeviceRecord
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.operator import SystemOperator
+from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
 from shared_contracts.enums import (
     AdmsCommandVerb,
+    BiometricCredentialKind,
     DeviceCommandStatus,
     DeviceOperationalMode,
     EdgeSyncAction,
@@ -27,7 +32,11 @@ from shared_contracts.enums import (
 )
 from shared_contracts.schemas import (
     ApproverStampRecord,
+    BiometricCredentialSummary,
+    CancelRemoteEnrollRequest,
+    CancelRemoteEnrollResponse,
     EdgeDeviceSyncDirective,
+    RemoteEnrollStatusResponse,
     TriggerRemoteEnrollRequest,
     TriggerRemoteEnrollResponse,
 )
@@ -151,6 +160,30 @@ def _parse_ack_lines(raw_body: str) -> list[tuple[int, int, str]]:
 def build_adms_queue_aad_context(device_serial: str, command_uid: UUID) -> str:
     """Return canonical AES-256-GCM AAD context binding an encrypted queue payload."""
     return f"adms_queue:{device_serial}:{command_uid}"
+
+
+def _format_operator_userinfo_command(operator: SystemOperator) -> str:
+    clean_name = " ".join(f"{operator.rank} {operator.full_name}".split())[:24]
+    return (
+        f"DATA UPDATE USERINFO\t"
+        f"PIN={operator.device_pin}\t"
+        f"Name={clean_name}\t"
+        f"Pri=14\t"
+        f"Passwd=\t"
+        f"Card=\t"
+        f"Grp=1\t"
+        f"TZ=0000000100000000"
+    )
+
+
+def _format_delete_bio_command(pin: int, kind: BiometricCredentialKind, slot_no: int) -> str:
+    if kind is BiometricCredentialKind.VISIBLE_FACE_BIODATA:
+        return f"DATA DELETE BIODATA\tPin={pin}\tType=9"
+    if kind is BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO:
+        return f"DATA DELETE BIOPHOTO\tPIN={pin}\tType=9"
+    if kind is BiometricCredentialKind.FINGERPRINT_TMP:
+        return f"DATA DELETE FP\tPIN={pin}\tFID={slot_no}"
+    return f"DATA DELETE USERPIC\tPIN={pin}"
 
 
 class AdmsSyncOrchestrator:
@@ -843,6 +876,379 @@ class AdmsSyncOrchestrator:
             slot_no=request.slot_no,
             queued_commands=2,
             cmd_ids=[userinfo_row.cmd_id, enroll_row.cmd_id],
+        )
+
+    async def trigger_operator_remote_enroll(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        operator: SystemOperator,
+        *,
+        bio_type: int,
+        slot_no: int = 0,
+        overwrite: bool = True,
+        actor: OperatorPrincipal,
+    ) -> TriggerRemoteEnrollResponse:
+        """Queue USERINFO (Pri=14) + ENROLL_BIO for a Verifying Officer onto a desk FRT."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+        if not device.is_enabled:
+            raise AdmsValidationError(f"Device {norm_serial} is currently disabled")
+        if device.operational_mode not in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            raise AdmsValidationError(
+                f"Remote ENROLL_BIO requires PASS_GATE_ENROLL_IN or ENROLLMENT_DESK; "
+                f"{device.serial_number} is {device.operational_mode.value}"
+            )
+        if operator.device_pin is None:
+            raise AdmsValidationError(
+                f"Operator {operator.service_no} has no allocated desk FRT PIN"
+            )
+
+        userinfo_row = await self.enqueue_command(
+            session,
+            device_serial=device.serial_number,
+            identity_id=None,
+            command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+            raw_body=_format_operator_userinfo_command(operator),
+        )
+        enroll_body = (
+            f"ENROLL_BIO\t"
+            f"TYPE={bio_type}\t"
+            f"NO={slot_no}\t"
+            f"PIN={operator.device_pin}\t"
+            f"RETRY=3\t"
+            f"OVERWRITE={int(overwrite)}\t"
+            "MODE=1"
+        )
+        enroll_row = await self.enqueue_command(
+            session,
+            device_serial=device.serial_number,
+            identity_id=None,
+            command_verb=AdmsCommandVerb.ENROLL_BIO,
+            raw_body=enroll_body,
+        )
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="OPERATOR_REMOTE_ENROLL_TRIGGERED",
+            target_type="system_operators",
+            target_id=operator.service_no,
+            after_state={
+                "serial_number": device.serial_number,
+                "device_pin": operator.device_pin,
+                "bio_type": bio_type,
+                "slot_no": slot_no,
+                "cmd_ids": [userinfo_row.cmd_id, enroll_row.cmd_id],
+            },
+        )
+        await session.flush()
+        resolved_bio: Literal[1, 9] = 1 if bio_type == 1 else 9
+        return TriggerRemoteEnrollResponse(
+            serial_number=device.serial_number,
+            identity_id=operator.id,
+            device_pin=operator.device_pin,
+            bio_type=resolved_bio,
+            slot_no=slot_no,
+            queued_commands=2,
+            cmd_ids=[userinfo_row.cmd_id, enroll_row.cmd_id],
+        )
+
+    async def enqueue_clear_biometric_commands(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID | None,
+        device_pin: int | None,
+        cleared_pairs: Sequence[tuple[BiometricCredentialKind, int]],
+        desk_only: bool = False,
+    ) -> int:
+        """Queue DATA DELETE BIODATA/BIOPHOTO/FP commands so terminals wipe stale templates."""
+        if device_pin is None or not cleared_pairs:
+            return 0
+        stmt = select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))
+        if desk_only:
+            stmt = stmt.where(
+                DeviceRecord.operational_mode.in_(
+                    [
+                        DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                        DeviceOperationalMode.ENROLLMENT_DESK,
+                    ]
+                )
+            )
+        devices = (await session.execute(stmt)).scalars().all()
+        queued = 0
+        seen_cmds: set[str] = set()
+        raw_cmds: list[str] = []
+        for kind, slot_no in cleared_pairs:
+            cmd = _format_delete_bio_command(device_pin, kind, slot_no)
+            if cmd not in seen_cmds:
+                seen_cmds.add(cmd)
+                raw_cmds.append(cmd)
+        for device in devices:
+            for raw_cmd in raw_cmds:
+                await self.enqueue_command(
+                    session,
+                    device_serial=device.serial_number,
+                    identity_id=identity_id,
+                    command_verb=AdmsCommandVerb.RAW_ADMIN,
+                    raw_body=raw_cmd,
+                )
+                queued += 1
+        await session.flush()
+        return queued
+
+    async def cancel_remote_enroll(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        request: CancelRemoteEnrollRequest,
+        actor: OperatorPrincipal,
+    ) -> CancelRemoteEnrollResponse:
+        """Cancel pending ENROLL_BIO commands and push CANCEL_ENROLL to close the FRT window."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+
+        target_pin: int | None = None
+        target_label: str = ""
+        if request.identity_id is not None:
+            identity = (
+                await session.execute(
+                    select(IdentityProfile)
+                    .where(IdentityProfile.id == request.identity_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if identity is None:
+                raise AdmsIdentityNotFoundError(f"Identity {request.identity_id} not found")
+            target_pin = identity.device_pin
+            target_label = identity.display_pass_code
+            upd_stmt = (
+                update(DeviceCommandQueue)
+                .where(
+                    DeviceCommandQueue.device_serial == device.serial_number,
+                    DeviceCommandQueue.identity_id == identity.id,
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.ENROLL_BIO,
+                    DeviceCommandQueue.status.in_(
+                        [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                    ),
+                )
+                .values(status=DeviceCommandStatus.SUPERSEDED)
+            )
+            res = await session.execute(upd_stmt)
+            cancelled_rows = int(getattr(res, "rowcount", 0) or 0)
+        else:
+            operator = (
+                await session.execute(
+                    select(SystemOperator).where(SystemOperator.id == request.operator_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if operator is None:
+                raise AdmsIdentityNotFoundError(f"Operator {request.operator_id} not found")
+            target_pin = operator.device_pin
+            target_label = operator.service_no
+            upd_stmt = (
+                update(DeviceCommandQueue)
+                .where(
+                    DeviceCommandQueue.device_serial == device.serial_number,
+                    DeviceCommandQueue.identity_id.is_(None),
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.ENROLL_BIO,
+                    DeviceCommandQueue.status.in_(
+                        [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                    ),
+                )
+                .values(status=DeviceCommandStatus.SUPERSEDED)
+            )
+            res = await session.execute(upd_stmt)
+            cancelled_rows = int(getattr(res, "rowcount", 0) or 0)
+
+        cancel_cmd_id: int | None = None
+        if target_pin is not None and device.is_enabled:
+            cancel_row = await self.enqueue_command(
+                session,
+                device_serial=device.serial_number,
+                identity_id=request.identity_id,
+                command_verb=AdmsCommandVerb.RAW_ADMIN,
+                raw_body=f"CANCEL_ENROLL\tPIN={target_pin}",
+            )
+            cancel_cmd_id = cancel_row.cmd_id
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="ADMS_REMOTE_ENROLL_CANCELLED",
+            target_type="devices",
+            target_id=device.serial_number,
+            after_state={
+                "target_label": target_label,
+                "reason": request.reason,
+                "cancelled_queue_rows": cancelled_rows,
+                "cancel_cmd_id": cancel_cmd_id,
+            },
+        )
+        await session.flush()
+        return CancelRemoteEnrollResponse(
+            serial_number=device.serial_number,
+            cancelled_queue_rows=cancelled_rows,
+            cancel_cmd_id=cancel_cmd_id,
+            status="CLOSED",
+        )
+
+    async def get_remote_enroll_status(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        *,
+        identity_id: UUID | None = None,
+        operator_id: UUID | None = None,
+        since: datetime | None = None,
+    ) -> RemoteEnrollStatusResponse:
+        """Poll captured Face/Finger credentials and queue progress during timed capture."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+        if (identity_id is None) == (operator_id is None):
+            raise AdmsValidationError("Specify exactly one of identity_id or operator_id")
+
+        since_utc = _ensure_aware_utc(since) if since is not None else None
+        creds: list[BiometricCredentialSummary] = []
+        subject_kind: Literal["IDENTITY", "OPERATOR"] = "IDENTITY"
+        subject_id: UUID
+        device_pin: int | None
+        q_identity_filter: UUID | None = None
+
+        if identity_id is not None:
+            identity = (
+                await session.execute(
+                    select(IdentityProfile).where(IdentityProfile.id == identity_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if identity is None:
+                raise AdmsIdentityNotFoundError(f"Identity {identity_id} not found")
+            subject_id = identity.id
+            device_pin = identity.device_pin
+            q_identity_filter = identity.id
+            rows = (
+                (
+                    await session.execute(
+                        select(BiometricCredential)
+                        .where(BiometricCredential.identity_id == identity.id)
+                        .order_by(BiometricCredential.updated_at.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            creds = [BiometricCredentialSummary.model_validate(row) for row in rows]
+        else:
+            subject_kind = "OPERATOR"
+            if operator_id is None:
+                raise AdmsValidationError("Specify exactly one of identity_id or operator_id")
+            operator = (
+                await session.execute(
+                    select(SystemOperator).where(SystemOperator.id == operator_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if operator is None:
+                raise AdmsIdentityNotFoundError(f"Operator {operator_id} not found")
+            subject_id = operator.id
+            device_pin = operator.device_pin
+            op_rows = (
+                (
+                    await session.execute(
+                        select(OperatorBiometricCredential)
+                        .where(OperatorBiometricCredential.operator_id == operator.id)
+                        .order_by(OperatorBiometricCredential.updated_at.desc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            creds = [
+                BiometricCredentialSummary(
+                    id=r.id,
+                    identity_id=operator.id,
+                    credential_kind=r.credential_kind,
+                    slot_no=r.slot_no,
+                    bio_type_code=r.bio_type_code,
+                    major_ver=r.major_ver,
+                    minor_ver=r.minor_ver,
+                    is_duress=r.is_duress,
+                    payload_sha256=r.payload_sha256,
+                    byte_size=r.byte_size,
+                    captured_by_device_serial=r.captured_by_device_serial,
+                    captured_at=_ensure_aware_utc(r.captured_at),
+                    updated_at=_ensure_aware_utc(r.updated_at),
+                )
+                for r in op_rows
+            ]
+
+        kinds_present = {c.credential_kind for c in creds}
+        face_enrolled = bool(
+            kinds_present
+            & {
+                BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+                BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+            }
+        )
+        fingerprint_enrolled = BiometricCredentialKind.FINGERPRINT_TMP in kinds_present
+        captured_since_kinds: list[BiometricCredentialKind] = []
+        if since_utc is not None:
+            for c in creds:
+                upd = _ensure_aware_utc(c.updated_at)
+                if upd >= since_utc and c.credential_kind not in captured_since_kinds:
+                    captured_since_kinds.append(c.credential_kind)
+
+        q_stmt = select(DeviceCommandQueue).where(
+            DeviceCommandQueue.device_serial == device.serial_number,
+            DeviceCommandQueue.command_verb == AdmsCommandVerb.ENROLL_BIO,
+        )
+        if q_identity_filter is not None:
+            q_stmt = q_stmt.where(DeviceCommandQueue.identity_id == q_identity_filter)
+        else:
+            q_stmt = q_stmt.where(DeviceCommandQueue.identity_id.is_(None))
+        latest_cmd = (
+            await session.execute(q_stmt.order_by(DeviceCommandQueue.cmd_id.desc()).limit(1))
+        ).scalar_one_or_none()
+        last_error: str | None = None
+        if latest_cmd is not None and latest_cmd.status is DeviceCommandStatus.FAILED_TERMINAL:
+            last_error = f"Terminal returned code {latest_cmd.last_return_code}"
+
+        return RemoteEnrollStatusResponse(
+            serial_number=device.serial_number,
+            subject_id=subject_id,
+            subject_kind=subject_kind,
+            device_pin=device_pin,
+            face_enrolled=face_enrolled,
+            fingerprint_enrolled=fingerprint_enrolled,
+            captured_since_start=bool(captured_since_kinds),
+            captured_kinds=captured_since_kinds,
+            queue_status=latest_cmd.status.value if latest_cmd is not None else None,
+            last_error=last_error,
+            credentials=creds,
         )
 
     async def checkout_next_command_batch(

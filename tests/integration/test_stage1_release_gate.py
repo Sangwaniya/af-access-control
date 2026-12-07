@@ -164,7 +164,7 @@ async def test_stage1_release_gate_end_to_end(
             "serial_number": "ESSL-SULUR-001",
             "mac_address": "02:43:53:00:00:01",
             "display_name": "Pass Gate Counter 1",
-            "gate_id": "G1_PASS",
+            "gate_id": "PASS_SECTION",
             "lane_type": LaneType.PASS_COUNTER.value,
             "operational_mode": DeviceOperationalMode.PASS_GATE_ENROLL_IN.value,
             "last_known_ip": "10.43.10.1",
@@ -446,7 +446,7 @@ async def test_stage1_release_gate_end_to_end(
             "escort_identity_id": off_sharma["id"],
             "rfid_card_number": 170,
             "purpose_of_visit": "Avionics Calibration",
-            "checked_in_gate_id": "G1_PASS",
+            "checked_in_gate_id": "G2_MAIN",
         },
     )
     assert r_vis.status_code == 201, r_vis.text

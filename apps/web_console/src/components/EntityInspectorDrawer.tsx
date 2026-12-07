@@ -10,7 +10,12 @@ import { Drawer, DrawerHeader } from "@astryxdesign/core/Drawer";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import {
+  Layout,
+  LayoutContent,
+  LayoutFooter,
+  LayoutHeader,
+} from "@astryxdesign/core/Layout";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
@@ -30,7 +35,6 @@ import {
   type IdentityStatus,
   type OperatorMeResponse,
   type QrStickySlipResponse,
-  type TriggerRemoteEnrollResponse,
   type VehicleDetailResponse,
   type VisitorPassResponse,
 } from "../api/types";
@@ -54,6 +58,8 @@ import { BiometricApproverModal } from "./BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
 import { CameraIcon, ClockIcon, PrinterIcon, QrCodeIcon } from "./Icons";
 import { ShiftManagerDialog } from "./ShiftManagerDialog";
+import { SupportingDocsPanel } from "./SupportingDocsPanel";
+import { TimedFrtCaptureDialog } from "./TimedFrtCaptureDialog";
 import {
   buildGateShiftOptions,
   getAllAvailableLocalShifts,
@@ -120,8 +126,7 @@ export function EntityInspectorDrawer({
     getAllAvailableLocalShifts()
   );
   const [shiftManagerOpen, setShiftManagerOpen] = useState(false);
-  const [cameraDeviceSerial, setCameraDeviceSerial] = useState("ESSL-SULUR-001");
-  const [cameraBioType, setCameraBioType] = useState<"9" | "1">("9");
+  const [frtCaptureOpen, setFrtCaptureOpen] = useState(false);
   const [qrSlip, setQrSlip] = useState<QrStickySlipResponse | null>(null);
   const [syncPlan, setSyncPlan] =
     useState<GatePermissionsSyncPlanResponse | null>(null);
@@ -175,15 +180,6 @@ export function EntityInspectorDrawer({
         )
       );
       setRenewValidUntil(addDaysIso(365));
-      const desk = devices.find(
-        (d) =>
-          d.is_enabled &&
-          (d.operational_mode === "PASS_GATE_ENROLL_IN" ||
-            d.operational_mode === "ENROLLMENT_DESK")
-      );
-      if (desk) {
-        setCameraDeviceSerial(desk.serial_number);
-      }
     } else if (entity.kind === "VEHICLE") {
       setRenewRc("");
       setRenewDl("");
@@ -192,31 +188,6 @@ export function EntityInspectorDrawer({
       setRenewPermit("");
     }
   }, [devices, entity]);
-
-  async function handleTriggerEnrollCamera(identityId: string) {
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      const res = await apiRequest<TriggerRemoteEnrollResponse>(
-        `/api/v1/adms/devices/${encodeURIComponent(cameraDeviceSerial)}/trigger-enroll`,
-        {
-          method: "POST",
-          token,
-          body: {
-            identity_id: identityId,
-            bio_type: Number(cameraBioType) as 1 | 9,
-            slot_no: 0,
-            overwrite: true,
-          },
-        }
-      );
-      setStatusMsg(
-        `Woke FRT camera on ${res.serial_number} (${res.queued_commands} command queued for PIN ${res.device_pin})`
-      );
-    } catch (err) {
-      setErrorMsg(formatOperatorError(err, "Remote camera trigger failed"));
-    }
-  }
 
   async function handleShowQrSlip(identityId: string) {
     setErrorMsg(null);
@@ -389,24 +360,6 @@ export function EntityInspectorDrawer({
           ? `Vehicle Inspector: ${entity.data.plate_number_normalized}`
           : "Profile Inspector";
 
-  const deskOptions =
-    devices.filter(
-      (d) =>
-        d.operational_mode === "PASS_GATE_ENROLL_IN" ||
-        d.operational_mode === "ENROLLMENT_DESK"
-    ).length > 0
-      ? devices
-          .filter(
-            (d) =>
-              d.operational_mode === "PASS_GATE_ENROLL_IN" ||
-              d.operational_mode === "ENROLLMENT_DESK"
-          )
-          .map((d) => ({
-            value: d.serial_number,
-            label: `${d.display_name} (${d.serial_number})`,
-          }))
-      : [{ value: "ESSL-SULUR-001", label: "Pass Gate Counter 1 (ESSL-SULUR-001)" }];
-
   return (
     <>
       <Drawer
@@ -419,59 +372,60 @@ export function EntityInspectorDrawer({
         side="end"
         width={580}
         label={drawerLabel}
-        padding={0}
       >
         {entity && (
           <Layout
-            padding={4}
             header={
-              <DrawerHeader
-                title={
-                  entity.kind === "IDENTITY"
-                    ? `${entity.data.rank_or_title ? `${entity.data.rank_or_title} ` : ""}${entity.data.full_name}`
-                    : entity.kind === "VISITOR_PASS"
-                      ? entity.data.visitor_full_name
-                      : entity.data.plate_number_normalized
-                }
-                subtitle={
-                  entity.kind === "IDENTITY"
-                    ? `${entity.data.display_pass_code} · ${humanCategoryLabel(entity.data.category)}`
-                    : entity.kind === "VISITOR_PASS"
-                      ? `${entity.data.pass_number} · ${SECURITY_ZONE_META[entity.data.assigned_zone].label}`
-                      : `${entity.data.vehicle_pass_code} · ${VEHICLE_CATEGORY_LABELS[entity.data.vehicle_category]}`
-                }
-                onOpenChange={(open) => {
-                  if (!open) onClose();
-                }}
-                endContent={
-                  entity.kind === "IDENTITY" ? (
-                    <Badge
-                      variant={
-                        entity.data.presence_state === "INSIDE"
-                          ? "green"
-                          : "neutral"
-                      }
-                      label={
-                        entity.data.presence_state === "INSIDE"
-                          ? "INSIDE BASE"
-                          : "OUTSIDE"
-                      }
-                    />
-                  ) : entity.kind === "VISITOR_PASS" ? (
-                    <Badge
-                      variant="green"
-                      label={entity.data.id_redaction_status}
-                    />
-                  ) : (
-                    <Badge
-                      variant={tierToBadgeVariant(
-                        entity.data.compliance_report.alert_tier
-                      )}
-                      label={entity.data.compliance_report.alert_tier}
-                    />
-                  )
-                }
-              />
+              <LayoutHeader hasDivider>
+                <DrawerHeader
+                  hasDivider={false}
+                  title={
+                    entity.kind === "IDENTITY"
+                      ? `${entity.data.rank_or_title ? `${entity.data.rank_or_title} ` : ""}${entity.data.full_name}`
+                      : entity.kind === "VISITOR_PASS"
+                        ? entity.data.visitor_full_name
+                        : entity.data.plate_number_normalized
+                  }
+                  subtitle={
+                    entity.kind === "IDENTITY"
+                      ? `${entity.data.display_pass_code} · ${humanCategoryLabel(entity.data.category)}`
+                      : entity.kind === "VISITOR_PASS"
+                        ? `${entity.data.pass_number} · ${SECURITY_ZONE_META[entity.data.assigned_zone].label}`
+                        : `${entity.data.vehicle_pass_code} · ${VEHICLE_CATEGORY_LABELS[entity.data.vehicle_category]}`
+                  }
+                  onOpenChange={(open) => {
+                    if (!open) onClose();
+                  }}
+                  endContent={
+                    entity.kind === "IDENTITY" ? (
+                      <Badge
+                        variant={
+                          entity.data.presence_state === "INSIDE"
+                            ? "green"
+                            : "neutral"
+                        }
+                        label={
+                          entity.data.presence_state === "INSIDE"
+                            ? "INSIDE BASE"
+                            : "OUTSIDE"
+                        }
+                      />
+                    ) : entity.kind === "VISITOR_PASS" ? (
+                      <Badge
+                        variant="green"
+                        label={entity.data.id_redaction_status}
+                      />
+                    ) : (
+                      <Badge
+                        variant={tierToBadgeVariant(
+                          entity.data.compliance_report.alert_tier
+                        )}
+                        label={entity.data.compliance_report.alert_tier}
+                      />
+                    )
+                  }
+                />
+              </LayoutHeader>
             }
             content={
               <LayoutContent>
@@ -645,42 +599,29 @@ export function EntityInspectorDrawer({
                               <Divider />
 
                               <Heading level={5}>
-                                Remote FRT Camera / Sensor Trigger (ENROLL_BIO)
+                                Timed FRT Biometrics (Face &amp; Finger Re-Registration)
                               </Heading>
-                              <HStack gap={2} vAlign="end" wrap="wrap">
-                                <Selector
-                                  label="Enrollment Desk FRT"
-                                  value={cameraDeviceSerial}
-                                  options={deskOptions}
-                                  onChange={(v) => {
-                                    if (v) setCameraDeviceSerial(v);
-                                  }}
-                                />
-                                <Selector
-                                  label="Capture Mode"
-                                  value={cameraBioType}
-                                  options={[
-                                    { value: "9", label: "Visible Face (Type 9)" },
-                                    { value: "1", label: "Fingerprint (Type 1)" },
-                                  ]}
-                                  onChange={(v) => {
-                                    if (v === "1" || v === "9")
-                                      setCameraBioType(v);
-                                  }}
-                                />
+                              <HStack gap={2} vAlign="center" wrap="wrap">
+                                <Text type="supporting" color="secondary">
+                                  Launch the 60-second FRT capture window to register, clean/wipe, or re-register Face &amp; Fingerprint templates.
+                                </Text>
                                 <Button
                                   size="sm"
                                   variant="primary"
                                   icon={<CameraIcon width={14} height={14} />}
-                                  label="Wake FRT Camera"
-                                  onClick={() =>
-                                    void handleTriggerEnrollCamera(person.id)
-                                  }
+                                  label="Manage / Re-Register FRT Biometrics"
+                                  onClick={() => setFrtCaptureOpen(true)}
                                 />
                               </HStack>
                             </VStack>
                           </Card>
                         )}
+
+                        <SupportingDocsPanel
+                          token={token}
+                          identityId={person.id}
+                          canDelete={canEditGatesAndStatus}
+                        />
 
                         {canEditGatesAndStatus && (
                           <Card padding={3}>
@@ -1118,6 +1059,20 @@ export function EntityInspectorDrawer({
         onShiftsUpdated={(updatedShifts) => setLocalShifts(updatedShifts)}
         onServerWindowsChanged={onWindowsChanged}
       />
+
+      {entity?.kind === "IDENTITY" && (
+        <TimedFrtCaptureDialog
+          isOpen={frtCaptureOpen}
+          token={token}
+          subjectKind="IDENTITY"
+          subjectId={entity.data.id}
+          subjectLabel={`${entity.data.full_name} (${entity.data.display_pass_code})`}
+          subjectPin={entity.data.device_pin}
+          devices={devices}
+          onClose={() => setFrtCaptureOpen(false)}
+          onCredentialsChanged={onDataChanged}
+        />
+      )}
     </>
   );
 }

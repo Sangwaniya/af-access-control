@@ -113,7 +113,7 @@ async def visitor_env(
                 serial_number="ESSL-SULUR-001",
                 mac_address="02:43:53:00:00:01",
                 display_name="Pass Gate Counter 1",
-                gate_id="G1_PASS",
+                gate_id="PASS_SECTION",
                 lane_type=LaneType.PASS_COUNTER,
                 operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
                 is_enabled=True,
@@ -361,7 +361,7 @@ async def test_zero_digit_offline_qr_privacy_and_visitor_pass_creation(
                 "host_identity_id": host["id"],
                 "host_quarter_or_unit": "P-10/A",
                 "purpose_of_visit": "Quarter plumbing repair",
-                "checked_in_gate_id": "G1_PASS",
+                "checked_in_gate_id": "G2_MAIN",
             },
         )
         assert pass_resp.status_code == 201, pass_resp.text

@@ -84,7 +84,7 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
   const tabs: NavTabItem[] = [
     {
       id: "command",
-      label: "Command & Watchdog",
+      label: "Station Live Command",
       section: "OPERATIONS",
     },
   ];
@@ -99,7 +99,7 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
   if (canEnroll) {
     tabs.push({
       id: "enrollment",
-      label: "Pass Gate & 360° Enrollment",
+      label: "Pass Section & Enrollment",
       section: "OPERATIONS",
     });
   }
@@ -404,6 +404,7 @@ export function App() {
             token={token}
             manualCheckoutRequiresTicket={manualCheckoutRequiresTicket}
             refreshSignal={refreshSignal}
+            onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
             onOpenWall={(gateId) =>
               navigateTo(`/wall/${encodeURIComponent(gateId)}`)
             }
