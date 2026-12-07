@@ -10,8 +10,15 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest } from "../api/client";
-import type { ParsedOfflineVisitorDemographics } from "../api/types";
+import {
+  apiRequest,
+  edgeHardwareRequest,
+  fetchEdgeHardwareCapabilities,
+} from "../api/client";
+import type {
+  LocalQrDecodeResponse,
+  ParsedOfflineVisitorDemographics,
+} from "../api/types";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
 import { QrCodeIcon } from "./Icons";
 
@@ -52,6 +59,22 @@ export function OfflineQrFetchDialog({
     setBusy(true);
     setErrorMsg(null);
     try {
+      const edgeHw = await fetchEdgeHardwareCapabilities(token);
+      if (edgeHw?.capabilities.qr_reader_enabled) {
+        const localResp = await edgeHardwareRequest<LocalQrDecodeResponse>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/qr/decode",
+          {
+            method: "POST",
+            token,
+            body: { raw_qr_payload: clean, strict_mode: false },
+          }
+        );
+        if (localResp.demographics) {
+          setParsed(localResp.demographics);
+          return;
+        }
+      }
       const resp = await apiRequest<ParsedOfflineVisitorDemographics>(
         "/api/v1/visitors/parse-offline-qr",
         {

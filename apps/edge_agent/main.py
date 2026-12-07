@@ -5,7 +5,10 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
+from datetime import UTC, datetime
+from pathlib import Path
 from typing import Annotated, cast
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 
 import httpx
@@ -19,8 +22,10 @@ from fastapi import (
     WebSocketDisconnect,
     status,
 )
-from fastapi.responses import PlainTextResponse
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, PlainTextResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from fastapi.staticfiles import StaticFiles
 
 from core_server.logging_guard import configure_logging
 from core_server.security.auth_rbac import (
@@ -36,6 +41,20 @@ from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.vehicle_service import InvalidPlateFormatError
 from edge_agent.config import EdgeSettings, get_edge_settings
 from edge_agent.edge_store import EdgeStore
+from edge_agent.hardware.adb_ba_adapter import (
+    AdbCommandError,
+    AdbDeviceError,
+    AdbRunnerProtocol,
+    AdbValidationError,
+    WorkstationAdbBreathalyzerAdapter,
+)
+from edge_agent.hardware.anpr_edge_adapter import EdgeAnprAdapter
+from edge_agent.hardware.qr_reader_adapter import (
+    EdgeHardwareDisabledError,
+    QrDecodeError,
+    QrSerialListenerProtocol,
+    WorkstationQrReaderAdapter,
+)
 from edge_agent.island_evaluator import (
     AdmsDeviceRejectedError,
     EdgeConflictError,
@@ -46,15 +65,23 @@ from edge_agent.island_evaluator import (
     extract_reported_mac,
 )
 from edge_agent.sync_worker import EdgeSyncWorker
-from shared_contracts.enums import SystemRole, WallEventKind
+from edge_agent.upstream_bridge import UpstreamBridge
+from shared_contracts.enums import EdgeHardwareEventKind, SystemRole, WallEventKind
 from shared_contracts.schemas import (
+    AdbBreathalyzerCaptureRequest,
+    AdbBreathalyzerStatusResponse,
     AnprGateDecisionResponse,
     AnprScanEventRequest,
     BreathalyzerCheckCreateRequest,
     BreathalyzerCheckResponse,
     EdgeAgentStatusResponse,
+    EdgeAnprIngestResponse,
+    EdgeHardwareCapabilitiesResponse,
+    EdgeHardwareLiveEvent,
     GateWallLiveEvent,
     GateWallStateSnapshotResponse,
+    LocalQrDecodeRequest,
+    LocalQrDecodeResponse,
     ManualCheckoutRequest,
     ManualCheckoutResponse,
     VisitorPassCheckoutRequest,
@@ -75,6 +102,56 @@ _CHECKOUT_ROLES = frozenset(
 )
 
 
+_ALL_OPERATOR_ROLES = tuple(SystemRole)
+
+
+class EdgeHardwareEventBus:
+    """In-memory pub/sub bus streaming workstation hardware events over WebSocket."""
+
+    def __init__(self) -> None:
+        self._subscribers: set[asyncio.Queue[EdgeHardwareLiveEvent]] = set()
+
+    @asynccontextmanager
+    async def subscribe(self) -> AsyncIterator[asyncio.Queue[EdgeHardwareLiveEvent]]:
+        queue: asyncio.Queue[EdgeHardwareLiveEvent] = asyncio.Queue(maxsize=128)
+        self._subscribers.add(queue)
+        try:
+            yield queue
+        finally:
+            self._subscribers.discard(queue)
+
+    def publish(self, event: EdgeHardwareLiveEvent) -> None:
+        for queue in tuple(self._subscribers):
+            if queue.full():
+                with suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with suppress(asyncio.QueueFull):
+                queue.put_nowait(event)
+
+
+def _build_safe_cors_origins(settings: EdgeSettings) -> list[str]:
+    candidates = [
+        "http://127.0.0.1:8085",
+        "http://localhost:8085",
+        "http://127.0.0.1:8000",
+        "http://localhost:8000",
+        "http://127.0.0.1:5173",
+        "http://localhost:5173",
+    ]
+    parsed_core = urlsplit(settings.CORE_SERVER_URL)
+    if parsed_core.scheme in {"http", "https"} and parsed_core.netloc:
+        candidates.append(f"{parsed_core.scheme}://{parsed_core.netloc}")
+    for raw in settings.ALLOWED_CORS_ORIGINS:
+        cleaned = raw.strip().rstrip("/")
+        if cleaned and cleaned != "*":
+            candidates.append(cleaned)
+    deduped: list[str] = []
+    for origin in candidates:
+        if origin not in deduped:
+            deduped.append(origin)
+    return deduped
+
+
 def _get_settings(request: Request) -> EdgeSettings:
     return cast(EdgeSettings, request.app.state.settings)
 
@@ -93,6 +170,26 @@ def _get_live_bus(request: Request) -> LiveEventBus:
 
 def _get_token_service(request: Request) -> TokenService:
     return cast(TokenService, request.app.state.token_service)
+
+
+def _get_qr_adapter(request: Request) -> WorkstationQrReaderAdapter:
+    return cast(WorkstationQrReaderAdapter, request.app.state.qr_adapter)
+
+
+def _get_adb_ba_adapter(request: Request) -> WorkstationAdbBreathalyzerAdapter:
+    return cast(WorkstationAdbBreathalyzerAdapter, request.app.state.adb_ba_adapter)
+
+
+def _get_anpr_adapter(request: Request) -> EdgeAnprAdapter:
+    return cast(EdgeAnprAdapter, request.app.state.anpr_adapter)
+
+
+def _get_upstream_bridge(request: Request) -> UpstreamBridge:
+    return cast(UpstreamBridge, request.app.state.upstream_bridge)
+
+
+def _get_hw_bus(request: Request) -> EdgeHardwareEventBus:
+    return cast(EdgeHardwareEventBus, request.app.state.hardware_event_bus)
 
 
 def _require_edge_operator(
@@ -223,6 +320,8 @@ def create_edge_app(
     settings: EdgeSettings | None = None,
     store: EdgeStore | None = None,
     sync_client: httpx.AsyncClient | None = None,
+    adb_runner: AdbRunnerProtocol | None = None,
+    qr_serial_listener: QrSerialListenerProtocol | None = None,
 ) -> FastAPI:
     """Create and configure the autonomous workstation afs-edge-agent FastAPI app."""
     resolved_settings = settings or get_edge_settings()
@@ -243,6 +342,7 @@ def create_edge_app(
         vault=vault,
     )
     live_event_bus = LiveEventBus()
+    hardware_event_bus = EdgeHardwareEventBus()
     island_evaluator = IslandEvaluator(
         workstation_code=resolved_settings.WORKSTATION_CODE,
         store=edge_store,
@@ -253,15 +353,56 @@ def create_edge_app(
         store=edge_store,
         http_client=sync_client,
     )
+    upstream_bridge = UpstreamBridge(
+        settings=resolved_settings,
+        store=edge_store,
+        sync_worker=sync_worker,
+    )
+
+    async def _publish_serial_qr(decoded: LocalQrDecodeResponse) -> None:
+        hardware_event_bus.publish(
+            EdgeHardwareLiveEvent(
+                event_id=uuid4(),
+                event_kind=EdgeHardwareEventKind.LOCAL_QR_DECODED,
+                workstation_code=resolved_settings.WORKSTATION_CODE,
+                gate_id=resolved_settings.ASSIGNED_GATE_ID,
+                emitted_at=decoded.decoded_at,
+                qr_decoded=decoded,
+            )
+        )
+
+    qr_adapter = WorkstationQrReaderAdapter(
+        enabled=resolved_settings.ENABLE_LOCAL_QR_READER,
+        auth_token_secret=resolved_settings.AUTH_TOKEN_SECRET,
+        serial_device_path=resolved_settings.QR_SERIAL_DEVICE_PATH,
+        serial_listener=qr_serial_listener,
+        on_decoded=_publish_serial_qr,
+    )
+    adb_ba_adapter = WorkstationAdbBreathalyzerAdapter(
+        enabled=resolved_settings.ENABLE_LOCAL_ADB_BA,
+        adb_binary=resolved_settings.ADB_BINARY_PATH,
+        target_serial=resolved_settings.resolved_adb_serial,
+        command_timeout_sec=resolved_settings.ADB_COMMAND_TIMEOUT_SEC,
+        runner=adb_runner,
+    )
+    anpr_adapter = EdgeAnprAdapter(
+        enabled=resolved_settings.ENABLE_LOCAL_ANPR,
+        camera_ids=resolved_settings.resolved_anpr_cameras,
+        dedup_window_sec=resolved_settings.ANPR_DEDUP_WINDOW_SEC,
+        evaluator=island_evaluator,
+        upstream_bridge=upstream_bridge,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await edge_store.initialize()
         if resolved_settings.ENABLE_BACKGROUND_SYNC_LOOP or resolved_settings.START_BACKGROUND_SYNC:
             sync_worker.start_background_loop()
+        qr_adapter.start_serial_listener()
         try:
             yield
         finally:
+            await qr_adapter.stop_serial_listener()
             await sync_worker.stop_background_loop()
 
     application = FastAPI(
@@ -274,8 +415,27 @@ def create_edge_app(
     application.state.token_service = token_service
     application.state.edge_store = edge_store
     application.state.live_event_bus = live_event_bus
+    application.state.hardware_event_bus = hardware_event_bus
     application.state.island_evaluator = island_evaluator
     application.state.sync_worker = sync_worker
+    application.state.upstream_bridge = upstream_bridge
+    application.state.qr_adapter = qr_adapter
+    application.state.adb_ba_adapter = adb_ba_adapter
+    application.state.anpr_adapter = anpr_adapter
+
+    application.add_middleware(
+        CORSMiddleware,
+        allow_origins=_build_safe_cors_origins(resolved_settings),
+        allow_credentials=True,
+        allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+        allow_headers=["Authorization", "Content-Type", "X-Approver-Biometric-Ticket"],
+    )
+
+    _ui_csp = (
+        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
+    )
 
     @application.middleware("http")
     async def enforce_edge_security_headers(
@@ -285,7 +445,10 @@ def create_edge_app(
         response = await call_next(request)
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["X-Frame-Options"] = "DENY"
-        response.headers["Content-Security-Policy"] = "default-src 'self'"
+        if request.url.path.startswith(("/api/", "/iclock/")):
+            response.headers["Content-Security-Policy"] = "default-src 'self'"
+        else:
+            response.headers["Content-Security-Policy"] = _ui_csp
         return response
 
     @application.get("/iclock/cdata", response_class=PlainTextResponse)
@@ -589,6 +752,281 @@ def create_edge_app(
                 disconnect_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await disconnect_task
+
+    @application.get(
+        "/api/v1/edge/hardware/capabilities",
+        response_model=EdgeHardwareCapabilitiesResponse,
+    )
+    async def get_edge_hardware_capabilities(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        qr_dep: Annotated[WorkstationQrReaderAdapter, Depends(_get_qr_adapter)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        anpr_dep: Annotated[EdgeAnprAdapter, Depends(_get_anpr_adapter)],
+    ) -> EdgeHardwareCapabilitiesResponse:
+        """Report local peripheral capabilities and live USB ADB / ANPR readiness."""
+        del principal
+        sync_state = await store_dep.get_sync_state()
+        adb_health = await adb_dep.probe_device_health()
+        return EdgeHardwareCapabilitiesResponse(
+            workstation_code=cfg.WORKSTATION_CODE,
+            assigned_gate_id=cfg.ASSIGNED_GATE_ID,
+            operating_mode=sync_state.operating_mode,
+            qr_reader_enabled=qr_dep.enabled,
+            qr_serial_device_path=cfg.QR_SERIAL_DEVICE_PATH,
+            adb_ba_enabled=adb_dep.enabled,
+            adb_ba_status=adb_health.state,
+            adb_device_serial=adb_health.device_serial,
+            adb_device_model=adb_health.device_model,
+            anpr_enabled=anpr_dep.enabled,
+            anpr_cameras=anpr_dep.get_camera_health(),
+        )
+
+    @application.post(
+        "/api/v1/edge/hardware/qr/decode",
+        response_model=LocalQrDecodeResponse,
+    )
+    async def edge_hardware_decode_qr(
+        payload: LocalQrDecodeRequest,
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        qr_dep: Annotated[WorkstationQrReaderAdapter, Depends(_get_qr_adapter)],
+        hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+    ) -> LocalQrDecodeResponse:
+        """Decode Aadhaar/PAN/Visitor QR or AFS1 sticky-slip strictly in workstation RAM."""
+        del principal
+        try:
+            decoded = qr_dep.decode(
+                payload.raw_qr_payload,
+                strict_mode=payload.strict_mode,
+                verify_sticky_slip=payload.verify_sticky_slip,
+            )
+        except EdgeHardwareDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except QrDecodeError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        hw_bus.publish(
+            EdgeHardwareLiveEvent(
+                event_id=uuid4(),
+                event_kind=EdgeHardwareEventKind.LOCAL_QR_DECODED,
+                workstation_code=cfg.WORKSTATION_CODE,
+                gate_id=cfg.ASSIGNED_GATE_ID,
+                emitted_at=decoded.decoded_at,
+                qr_decoded=decoded,
+            )
+        )
+        return decoded
+
+    @application.get(
+        "/api/v1/edge/hardware/ba/status",
+        response_model=AdbBreathalyzerStatusResponse,
+    )
+    async def get_edge_hardware_ba_status(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+    ) -> AdbBreathalyzerStatusResponse:
+        """Return live USB Android ADB Breathalyzer readiness and battery telemetry."""
+        del principal
+        return await adb_dep.probe_device_health()
+
+    @application.post(
+        "/api/v1/edge/hardware/ba/capture-and-submit",
+        response_model=BreathalyzerCheckResponse,
+        status_code=status.HTTP_201_CREATED,
+    )
+    async def edge_hardware_capture_and_submit_ba(
+        payload: AdbBreathalyzerCaptureRequest,
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(
+                _require_edge_operator(
+                    SystemRole.MASTER_ADMIN,
+                    SystemRole.PASS_AUTHORIZER,
+                    SystemRole.GATE_SENTRY,
+                )
+            ),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        evaluator: Annotated[IslandEvaluator, Depends(_get_evaluator)],
+        bridge: Annotated[UpstreamBridge, Depends(_get_upstream_bridge)],
+        hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+    ) -> BreathalyzerCheckResponse:
+        """Capture BAC from local ADB Breathalyzer, enforce locally, and push upstream."""
+        if not adb_dep.enabled:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Local ADB Breathalyzer bridge is disabled on this workstation",
+            )
+        try:
+            reading = await adb_dep.capture_ba_reading(
+                analyzer_serial_override=payload.analyzer_serial_no,
+                refused_test=payload.refused_test,
+            )
+        except EdgeHardwareDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except AdbValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except (AdbDeviceError, AdbCommandError) as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=str(exc),
+            ) from exc
+
+        ba_req = BreathalyzerCheckCreateRequest(
+            gate_id=payload.gate_id or cfg.ASSIGNED_GATE_ID,
+            device_serial=cfg.WORKSTATION_CODE,
+            analyzer_serial_no=reading.analyzer_serial_no,
+            subject_identity_id=payload.subject_identity_id,
+            subject_visitor_pass_id=payload.subject_visitor_pass_id,
+            bac_mg_per_100ml=reading.bac_mg_per_100ml,
+            result=reading.result,
+            conducted_by_service_no=payload.conducted_by_service_no or principal.service_no,
+            notes=payload.notes,
+            checked_at=reading.captured_at,
+        )
+        try:
+            response, outbox_item = await evaluator.record_breathalyzer_check_with_outbox(
+                payload=ba_req,
+                actor_service_no=principal.service_no,
+            )
+        except (EdgeNotFoundError, EdgeConflictError, EdgeValidationError) as exc:
+            raise _translate_edge_error(exc) from exc
+
+        await bridge.dispatch_event(outbox_item, already_enqueued=True)
+        hw_bus.publish(
+            EdgeHardwareLiveEvent(
+                event_id=uuid4(),
+                event_kind=EdgeHardwareEventKind.ADB_BA_CHECK_CAPTURED,
+                workstation_code=cfg.WORKSTATION_CODE,
+                gate_id=ba_req.gate_id,
+                emitted_at=response.checked_at,
+                ba_check_result=response,
+            )
+        )
+        return response
+
+    @application.post(
+        "/api/v1/edge/hardware/anpr/ingest",
+        response_model=EdgeAnprIngestResponse,
+    )
+    async def edge_hardware_anpr_ingest(
+        payload: AnprScanEventRequest,
+        caller: Annotated[
+            OperatorPrincipal | WorkstationNodePrincipal,
+            Depends(_require_anpr_caller),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        anpr_dep: Annotated[EdgeAnprAdapter, Depends(_get_anpr_adapter)],
+        hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+    ) -> EdgeAnprIngestResponse:
+        """Ingest local GPU/camera ANPR detection, update HDMI-2 TV, and push upstream."""
+        del caller
+        try:
+            result = await anpr_dep.ingest_scan(payload)
+        except EdgeHardwareDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except InvalidPlateFormatError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        if not result.deduplicated:
+            hw_bus.publish(
+                EdgeHardwareLiveEvent(
+                    event_id=uuid4(),
+                    event_kind=EdgeHardwareEventKind.EDGE_ANPR_DETECTED,
+                    workstation_code=cfg.WORKSTATION_CODE,
+                    gate_id=result.decision.gate_id,
+                    emitted_at=result.decision.scanned_at,
+                    anpr_decision=result.decision,
+                )
+            )
+        return result
+
+    @application.websocket("/ws/edge/hardware/events")
+    async def edge_hardware_events_websocket(websocket: WebSocket) -> None:
+        """Stream live local QR scans, ADB BA readings, and Edge ANPR detections to UI."""
+        tok = _extract_ws_token(websocket)
+        if tok is None:
+            await websocket.close(code=1008, reason="Missing or invalid bearer token")
+            return
+        tok_svc = cast(TokenService, websocket.app.state.token_service)
+        try:
+            tok_svc.verify_operator_token(tok)
+        except AuthenticationError:
+            await websocket.close(code=1008, reason="Missing or invalid bearer token")
+            return
+
+        await websocket.accept()
+        cfg = cast(EdgeSettings, websocket.app.state.settings)
+        hw_bus = cast(EdgeHardwareEventBus, websocket.app.state.hardware_event_bus)
+        heartbeat = EdgeHardwareLiveEvent(
+            event_id=uuid4(),
+            event_kind=EdgeHardwareEventKind.HEARTBEAT,
+            workstation_code=cfg.WORKSTATION_CODE,
+            gate_id=cfg.ASSIGNED_GATE_ID,
+            emitted_at=datetime.now(UTC),
+        )
+        async with hw_bus.subscribe() as queue:
+            await websocket.send_json(heartbeat.model_dump(mode="json"))
+            disconnect_task = asyncio.create_task(_wait_for_disconnect(websocket))
+            try:
+                while True:
+                    get_task = asyncio.create_task(queue.get())
+                    done, _ = await asyncio.wait(
+                        {disconnect_task, get_task},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                    if disconnect_task in done:
+                        get_task.cancel()
+                        with suppress(asyncio.CancelledError):
+                            await get_task
+                        break
+                    event = get_task.result()
+                    await websocket.send_json(event.model_dump(mode="json"))
+            except (WebSocketDisconnect, RuntimeError):
+                pass
+            finally:
+                disconnect_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await disconnect_task
+
+    ui_dist_dir = Path(__file__).resolve().parents[1] / "core_server" / "ui_dist"
+    index_html = ui_dist_dir / "index.html"
+    if index_html.is_file():
+        assets_dir = ui_dist_dir / "assets"
+        if assets_dir.is_dir():
+            application.mount(
+                "/assets",
+                StaticFiles(directory=str(assets_dir)),
+                name="edge-ui-assets",
+            )
+
+        @application.get("/", include_in_schema=False)
+        @application.get("/login", include_in_schema=False)
+        @application.get("/app", include_in_schema=False)
+        async def serve_edge_spa_root() -> FileResponse:
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+        @application.get("/app/{full_path:path}", include_in_schema=False)
+        async def serve_edge_spa_app(full_path: str) -> FileResponse:
+            del full_path
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+        @application.get("/wall/{gate_id}", include_in_schema=False)
+        async def serve_edge_spa_wall(gate_id: str) -> FileResponse:
+            del gate_id
+            return FileResponse(index_html, media_type="text/html; charset=utf-8")
 
     return application
 

@@ -27,13 +27,24 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  buildEdgeHardwareWsUrl,
+  edgeHardwareRequest,
+  fetchEdgeHardwareCapabilities,
+  formatIstTimestamp,
+  type EdgeHardwareEndpoint,
+} from "../api/client";
 import {
   STATION_GATES,
+  type AdbBreathalyzerStatusResponse,
   type ApproverStampRecord,
   type BreathalyzerCheckResponse,
   type BreathalyzerResult,
   type DeviceResponse,
+  type EdgeHardwareDeviceState,
+  type EdgeHardwareLiveEvent,
+  type LocalQrDecodeResponse,
   type OperatorMeResponse,
   type ParsedOfflineVisitorDemographics,
   type RfidCardColorBatch,
@@ -102,6 +113,34 @@ function defaultBatchForZone(zone: SecurityZone): RfidCardColorBatch {
   return "PINK_DOMESTIC";
 }
 
+function adbBadgeMeta(
+  state: EdgeHardwareDeviceState,
+  serial: string | null
+): { label: string; variant: "green" | "yellow" | "red" | "neutral" } {
+  switch (state) {
+    case "CONNECTED_READY":
+      return {
+        label: `ADB BA Connected: ${serial ?? "USB Ready"}`,
+        variant: "green",
+      };
+    case "DEVICE_UNAUTHORIZED":
+      return {
+        label: `ADB Unauthorized (${serial ?? "Check USB Prompt"})`,
+        variant: "yellow",
+      };
+    case "DISCONNECTED":
+      return {
+        label: "ADB Disconnected · Check USB",
+        variant: "red",
+      };
+    case "DISABLED_ON_THIS_WORKSTATION":
+      return {
+        label: "ADB BA Disabled on PC",
+        variant: "neutral",
+      };
+  }
+}
+
 export function VisitorRfidAndBaTab({
   me,
   token,
@@ -162,6 +201,11 @@ export function VisitorRfidAndBaTab({
   const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  const [edgeHw, setEdgeHw] = useState<EdgeHardwareEndpoint | null>(null);
+  const [adbStatus, setAdbStatus] =
+    useState<AdbBreathalyzerStatusResponse | null>(null);
+  const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
+
   const escortRequiredZones = useMemo(
     () => activePolicy?.visitor_escort_zones ?? ["TECHNICAL_RED"],
     [activePolicy]
@@ -171,7 +215,7 @@ export function VisitorRfidAndBaTab({
   const loadAll = useCallback(async () => {
     setLoadingLists(true);
     try {
-      const [cards, passes, devs] = await Promise.all([
+      const [cards, passes, devs, hw] = await Promise.all([
         apiRequest<RfidCardResponse[]>("/api/v1/visitors/rfid-cards", {
           token,
         }).catch(() => []),
@@ -180,10 +224,38 @@ export function VisitorRfidAndBaTab({
           params: { limit: 100 },
         }).catch(() => []),
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
+        fetchEdgeHardwareCapabilities(token),
       ]);
       setRfidCards(cards);
       setVisitorPasses(passes);
       setDevices(devs);
+      setEdgeHw(hw);
+      if (hw?.capabilities.adb_ba_enabled) {
+        try {
+          const baStatus =
+            await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
+              hw.baseUrl,
+              "/api/v1/edge/hardware/ba/status",
+              { token }
+            );
+          setAdbStatus(baStatus);
+        } catch {
+          setAdbStatus({
+            enabled: true,
+            state: hw.capabilities.adb_ba_status,
+            device_serial: hw.capabilities.adb_device_serial,
+            device_model: hw.capabilities.adb_device_model,
+            battery_level: null,
+            usb_powered: null,
+            ac_powered: null,
+            clock_offset_sec: null,
+            last_reading_at: null,
+            detail: null,
+          });
+        }
+      } else {
+        setAdbStatus(null);
+      }
       const firstGateDev = devs.find((d) => d.is_enabled);
       if (firstGateDev) {
         setOverrideDeviceSerial((prev) => prev || firstGateDev.serial_number);
@@ -196,6 +268,54 @@ export function VisitorRfidAndBaTab({
   useEffect(() => {
     void loadAll();
   }, [loadAll, refreshSignal]);
+
+  useEffect(() => {
+    if (!edgeHw || typeof WebSocket === "undefined") {
+      return;
+    }
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(buildEdgeHardwareWsUrl(edgeHw.baseUrl, token));
+      ws.onmessage = (msgEvent) => {
+        try {
+          const parsedEvt = JSON.parse(
+            String(msgEvent.data)
+          ) as EdgeHardwareLiveEvent;
+          if (
+            parsedEvt.event_kind === "LOCAL_QR_DECODED" &&
+            parsedEvt.qr_decoded?.demographics
+          ) {
+            const demo = parsedEvt.qr_decoded.demographics;
+            setParsedQr(demo);
+            setVisitorFullName(demo.full_name);
+            if (demo.locality_city_state) {
+              setLocalitySummary(demo.locality_city_state);
+            }
+            setStatusMsg(
+              `Workstation USB QR scanned in RAM: ${demo.full_name} (${demo.id_redaction_marker})`
+            );
+          } else if (
+            parsedEvt.event_kind === "ADB_BA_STATUS_CHANGED" &&
+            parsedEvt.adb_ba_status
+          ) {
+            setAdbStatus(parsedEvt.adb_ba_status);
+          } else if (
+            parsedEvt.event_kind === "ADB_BA_CHECK_CAPTURED" &&
+            parsedEvt.ba_check_result
+          ) {
+            setLastBaResult(parsedEvt.ba_check_result);
+          }
+        } catch {
+          // Ignore malformed WS payloads
+        }
+      };
+    } catch {
+      return;
+    }
+    return () => {
+      ws?.close();
+    };
+  }, [edgeHw, token]);
 
   const rfidCounts = useMemo(() => {
     let available = 0;
@@ -235,21 +355,54 @@ export function VisitorRfidAndBaTab({
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const parsed = await apiRequest<ParsedOfflineVisitorDemographics>(
-        "/api/v1/visitors/parse-offline-qr",
-        {
-          method: "POST",
-          token,
-          body: { raw_qr_payload: offlineQrPayload.trim() },
+      let parsed: ParsedOfflineVisitorDemographics | null = null;
+      let decodedLocation = "Core RAM";
+
+      if (edgeHw?.capabilities.qr_reader_enabled) {
+        const localResp = await edgeHardwareRequest<LocalQrDecodeResponse>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/qr/decode",
+          {
+            method: "POST",
+            token,
+            body: {
+              raw_qr_payload: offlineQrPayload.trim(),
+              strict_mode: false,
+            },
+          }
+        );
+        if (localResp.qr_kind === "STATION_STICKY_SLIP") {
+          setStatusMsg(
+            `Station Sticky-Slip Verified Locally: ${
+              localResp.sticky_slip_display_pass_code ?? "PASS"
+            } (${localResp.id_redaction_marker})`
+          );
+          return;
         }
-      );
+        parsed = localResp.demographics;
+        decodedLocation = `Workstation ${edgeHw.capabilities.workstation_code} RAM`;
+      } else {
+        parsed = await apiRequest<ParsedOfflineVisitorDemographics>(
+          "/api/v1/visitors/parse-offline-qr",
+          {
+            method: "POST",
+            token,
+            body: { raw_qr_payload: offlineQrPayload.trim() },
+          }
+        );
+      }
+
+      if (!parsed) {
+        setErrorMsg("Unable to extract visitor demographics from QR payload.");
+        return;
+      }
       setParsedQr(parsed);
       setVisitorFullName(parsed.full_name);
       if (parsed.locality_city_state) {
         setLocalitySummary(parsed.locality_city_state);
       }
       setStatusMsg(
-        `Offline QR decoded in RAM: ${parsed.full_name} (${parsed.id_redaction_marker})`
+        `Offline QR decoded in ${decodedLocation}: ${parsed.full_name} (${parsed.id_redaction_marker})`
       );
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Unable to parse offline QR payload"));
@@ -421,6 +574,86 @@ export function VisitorRfidAndBaTab({
     }
   }
 
+  async function handleRefreshAdbBaStatus() {
+    if (!edgeHw?.capabilities.adb_ba_enabled) {
+      return;
+    }
+    setErrorMsg(null);
+    try {
+      const statusResp =
+        await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/status",
+          { token }
+        );
+      setAdbStatus(statusResp);
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Unable to probe local USB ADB Breathalyzer")
+      );
+    }
+  }
+
+  async function handleCaptureAdbBa() {
+    if (!edgeHw?.capabilities.adb_ba_enabled) {
+      return;
+    }
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setStatusMsg(null);
+    if (baSubjectKind === "IDENTITY" && !baIdentityId.trim()) {
+      setErrorMsg(
+        "Pick a Subject Identity UUID before fetching a live ADB Breathalyzer reading."
+      );
+      return;
+    }
+    if (baSubjectKind === "VISITOR_PASS" && !baVisitorPassId.trim()) {
+      setErrorMsg(
+        "Select an Active Visitor Pass before fetching a live ADB Breathalyzer reading."
+      );
+      return;
+    }
+
+    setAdbCaptureBusy(true);
+    try {
+      const res = await edgeHardwareRequest<BreathalyzerCheckResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/capture-and-submit",
+        {
+          method: "POST",
+          token,
+          body: {
+            gate_id: baGateId,
+            subject_identity_id:
+              baSubjectKind === "IDENTITY" ? baIdentityId.trim() : null,
+            subject_visitor_pass_id:
+              baSubjectKind === "VISITOR_PASS" ? baVisitorPassId.trim() : null,
+            analyzer_serial_no: analyzerSerial.trim() || null,
+            notes: baNotes.trim() || null,
+          },
+        }
+      );
+      setBaBacValue(res.bac_mg_per_100ml);
+      setLastBaResult(res);
+      if (res.auto_suspended_access) {
+        setWarningMsg(
+          `USB ADB BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Subject automatically SUSPENDED locally and synced!`
+        );
+      } else {
+        setStatusMsg(
+          `USB ADB BA Check cleared at ${humanGateLabel(res.gate_id)}: ${res.bac_mg_per_100ml} mg/100mL PASS.`
+        );
+      }
+      void loadAll();
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Failed to capture live reading via USB (ADB)")
+      );
+    } finally {
+      setAdbCaptureBusy(false);
+    }
+  }
+
   async function handleQuickBaSubmit(result: BreathalyzerResult) {
     setErrorMsg(null);
     setStatusMsg(null);
@@ -537,9 +770,17 @@ export function VisitorRfidAndBaTab({
             <VStack gap={3}>
               <Card padding={4}>
                 <VStack gap={3}>
-                  <HStack hAlign="between" vAlign="center">
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={1.5}>
                     <Heading level={3}>1. Offline ID / QR Reception</Heading>
-                    <Badge label="[Aadhaar Redacted] Policy" variant="green" />
+                    <HStack gap={1}>
+                      {edgeHw?.capabilities.qr_reader_enabled && (
+                        <Badge
+                          label={`Local PC RAM (${edgeHw.capabilities.workstation_code})`}
+                          variant="blue"
+                        />
+                      )}
+                      <Badge label="[Aadhaar Redacted] Policy" variant="green" />
+                    </HStack>
                   </HStack>
 
                   <HStack gap={2} vAlign="end" wrap="wrap">
@@ -1044,11 +1285,63 @@ export function VisitorRfidAndBaTab({
           <Card padding={4}>
             <VStack gap={3}>
               <VStack gap={0.5}>
-                <Heading level={3}>Fast 2-Click Breathalyzer (BA Check)</Heading>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <Heading level={3}>Fast 2-Click Breathalyzer (BA Check)</Heading>
+                  {edgeHw?.capabilities.adb_ba_enabled && (
+                    <HStack gap={1.5} vAlign="center">
+                      <Badge
+                        label={
+                          adbBadgeMeta(
+                            adbStatus?.state ?? edgeHw.capabilities.adb_ba_status,
+                            adbStatus?.device_serial ??
+                              edgeHw.capabilities.adb_device_serial
+                          ).label
+                        }
+                        variant={
+                          adbBadgeMeta(
+                            adbStatus?.state ?? edgeHw.capabilities.adb_ba_status,
+                            adbStatus?.device_serial ??
+                              edgeHw.capabilities.adb_device_serial
+                          ).variant
+                        }
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label="Check USB"
+                        onClick={() => void handleRefreshAdbBaStatus()}
+                      />
+                    </HStack>
+                  )}
+                </HStack>
                 <Text type="supporting" color="secondary">
                   A positive BAC or refused test immediately revokes and suspends gate access until Pass Section reinstatement
                 </Text>
               </VStack>
+
+              {edgeHw?.capabilities.adb_ba_enabled && (
+                <Card padding={3} variant="blue">
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">
+                        SC806 / ABA-2380A USB ADB Breathalyzer Bridge
+                      </Text>
+                      <Text type="supporting" color="secondary">
+                        {adbStatus?.device_model
+                          ? `Device ${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})`
+                          : "Pull latest BAC measurement directly over wired USB ADB and enforce gate rules"}
+                      </Text>
+                    </VStack>
+                    <Button
+                      variant="primary"
+                      label="Fetch Live BA Reading via USB (ADB)"
+                      isLoading={adbCaptureBusy}
+                      isDisabled={adbCaptureBusy}
+                      onClick={() => void handleCaptureAdbBa()}
+                    />
+                  </HStack>
+                </Card>
+              )}
 
               <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
                 <Selector

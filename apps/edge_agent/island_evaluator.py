@@ -912,6 +912,15 @@ class IslandEvaluator:
         payload: AnprScanEventRequest,
     ) -> AnprGateDecisionResponse:
         """Evaluate local GPU ANPR scan against NVMe cache, queue outbox, and publish TV bus."""
+        decision, _ = await self.process_anpr_scan_with_outbox(payload=payload)
+        return decision
+
+    async def process_anpr_scan_with_outbox(
+        self,
+        *,
+        payload: AnprScanEventRequest,
+    ) -> tuple[AnprGateDecisionResponse, EdgeOutboxEventItem]:
+        """Evaluate local GPU ANPR scan and return both decision and encrypted outbox item."""
         scanned_utc = (
             _input_dt_to_utc(payload.scanned_at)
             if payload.scanned_at is not None
@@ -1159,7 +1168,7 @@ class IslandEvaluator:
                 )
             )
 
-        return AnprGateDecisionResponse(
+        decision = AnprGateDecisionResponse(
             log_id=outbox_id,
             scanned_at=scanned_utc,
             gate_id=payload.gate_id,
@@ -1180,6 +1189,7 @@ class IslandEvaluator:
             compliance_report=report,
             led_banner=led_banner,
         )
+        return (decision, outbox_item)
 
     async def checkout_visitor_pass(
         self,
@@ -1231,6 +1241,19 @@ class IslandEvaluator:
         actor_service_no: str,
     ) -> BreathalyzerCheckResponse:
         """Record an offline BA check, auto-suspend locally, and queue OFFLINE_BA_CHECK."""
+        response, _ = await self.record_breathalyzer_check_with_outbox(
+            payload=payload,
+            actor_service_no=actor_service_no,
+        )
+        return response
+
+    async def record_breathalyzer_check_with_outbox(
+        self,
+        *,
+        payload: BreathalyzerCheckCreateRequest,
+        actor_service_no: str,
+    ) -> tuple[BreathalyzerCheckResponse, EdgeOutboxEventItem]:
+        """Record a local BA check and return both response and outbox event item."""
         now_utc = datetime.now(UTC)
         checked_at = _input_dt_to_utc(payload.checked_at) if payload.checked_at else now_utc
         conducted_by = payload.conducted_by_service_no or actor_service_no
@@ -1279,7 +1302,7 @@ class IslandEvaluator:
             outbox_item=outbox_item,
         )
 
-        return BreathalyzerCheckResponse(
+        response = BreathalyzerCheckResponse(
             id=check_id,
             checked_at=checked_at,
             gate_id=payload.gate_id,
@@ -1296,6 +1319,7 @@ class IslandEvaluator:
             subject_status_reason=status_reason,
             edge_directives=[],
         )
+        return (response, outbox_item)
 
     async def manual_workstation_checkout(
         self,

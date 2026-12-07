@@ -318,4 +318,180 @@ describe("VisitorRfidGridAndPrint", () => {
       ).toBeInTheDocument();
     });
   });
+
+  it("routes QR decoding locally and captures Live ADB BA reading on Main Gate workstations", async () => {
+    const serverQrSpy = vi.fn();
+    const edgeQrSpy = vi.fn();
+    const edgeBaCaptureSpy = vi.fn();
+    const workerUuid = "44444444-4444-4444-8444-444444444444";
+
+    const fetchMock = vi.fn(
+      async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+
+        if (url.includes("/api/v1/edge/hardware/capabilities")) {
+          return new Response(
+            JSON.stringify({
+              workstation_code: "WKS-G2-MAIN",
+              assigned_gate_id: "G2_MAIN",
+              operating_mode: "ONLINE_SYNCED",
+              qr_reader_enabled: true,
+              qr_serial_device_path: "/dev/ttyACM0",
+              adb_ba_enabled: true,
+              adb_ba_status: "CONNECTED_READY",
+              adb_device_serial: "SC806DEV01",
+              adb_device_model: "SC806",
+              anpr_enabled: true,
+              anpr_cameras: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/v1/edge/hardware/ba/status")) {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              state: "CONNECTED_READY",
+              device_serial: "SC806DEV01",
+              device_model: "SC806",
+              battery_level: 88,
+              usb_powered: true,
+              ac_powered: false,
+              clock_offset_sec: 0,
+              last_reading_at: null,
+              detail: "USB ADB device ready",
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/v1/visitors/parse-offline-qr")) {
+          serverQrSpy();
+          return new Response("{}", { status: 500 });
+        }
+        if (url.includes("/api/v1/edge/hardware/qr/decode") && method === "POST") {
+          edgeQrSpy();
+          return new Response(
+            JSON.stringify({
+              qr_kind: "VISITOR_AADHAAR",
+              demographics: {
+                full_name: "Priya Sundaram",
+                year_of_birth: 1996,
+                gender: "F",
+                locality_city_state: "Sulur, Tamil Nadu",
+                embedded_photo_b64: null,
+                id_redaction_marker: "[Aadhaar Redacted]",
+                verified_offline_qr: true,
+              },
+              sticky_slip_verified: false,
+              sticky_slip_identity_id: null,
+              sticky_slip_device_pin: null,
+              sticky_slip_display_pass_code: null,
+              sticky_slip_version: null,
+              signature_verified: true,
+              signature_algo: "SHA256withRSA",
+              id_redaction_marker: "[Aadhaar Redacted]",
+              decoded_at: "2026-12-07T12:00:00Z",
+            }),
+            { status: 200 }
+          );
+        }
+        if (
+          url.includes("/api/v1/edge/hardware/ba/capture-and-submit") &&
+          method === "POST"
+        ) {
+          edgeBaCaptureSpy();
+          return new Response(
+            JSON.stringify({
+              id: "ba-adb-1",
+              checked_at: "2026-12-07T12:05:00Z",
+              gate_id: "G2_MAIN",
+              device_serial: "WKS-G2-MAIN",
+              analyzer_serial_no: "A602405",
+              subject_identity_id: workerUuid,
+              subject_visitor_pass_id: null,
+              bac_mg_per_100ml: 42.5,
+              result: "FAIL_POSITIVE_BAC",
+              auto_suspended_access: true,
+              conducted_by_service_no: "IAF-44001",
+              notes: null,
+              subject_new_status: "SUSPENDED",
+              subject_status_reason: "FAILED_BA_CHECK",
+            }),
+            { status: 201 }
+          );
+        }
+        if (url.includes("/api/v1/visitors/rfid-cards")) {
+          return new Response(JSON.stringify(SAMPLE_CARDS), { status: 200 });
+        }
+        if (url.includes("/api/v1/visitors/passes") && method === "GET") {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.includes("/api/v1/devices")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        return new Response("{}", { status: 200 });
+      }
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <ConsoleProviders mode="dark">
+        <VisitorRfidAndBaTab
+          me={SENTRY_ME}
+          token="sentry-jwt"
+          activePolicy={null}
+        />
+      </ConsoleProviders>
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Local PC RAM \(WKS-G2-MAIN\)/i)
+      ).toBeInTheDocument();
+    });
+
+    // Decode QR strictly on workstation local endpoint (never calling server /parse-offline-qr)
+    fireEvent.change(
+      screen.getByLabelText(/Offline Govt QR \/ Secure QR Payload/i),
+      { target: { value: "<PrintLetterBarcodeData uid='999988887777' name='Priya Sundaram'/>" } }
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Decode QR in RAM/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/QR Verified · \[Aadhaar Redacted\]/i)
+      ).toBeInTheDocument();
+    });
+    expect(edgeQrSpy).toHaveBeenCalledTimes(1);
+    expect(serverQrSpy).not.toHaveBeenCalled();
+
+    // Switch to BA Check & 60s Override tab -> shows ADB BA Connected pill + 1-click capture button
+    fireEvent.click(
+      screen.getByRole("radio", { name: /BA Check & 60s Override/i })
+    );
+    await waitFor(() => {
+      expect(
+        screen.getByText(/ADB BA Connected: SC806DEV01/i)
+      ).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getAllByLabelText(/^Subject Identity UUID/i)[0]!, {
+      target: { value: workerUuid },
+    });
+
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Fetch Live BA Reading via USB \(ADB\)/i,
+      })
+    );
+
+    await waitFor(() => {
+      expect(edgeBaCaptureSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getAllByText(/42\.5 mg\/100mL/i).length).toBeGreaterThanOrEqual(1);
+      expect(
+        screen.getByText(/Subject automatically SUSPENDED locally and synced!/i)
+      ).toBeInTheDocument();
+    });
+  });
 });

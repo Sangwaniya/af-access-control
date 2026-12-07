@@ -1093,3 +1093,93 @@ export interface IdentityDocumentSummaryResponse {
   uploaded_by_service_no: string;
   uploaded_at: string;
 }
+
+export type EdgeHardwareDeviceState =
+  | "CONNECTED_READY"
+  | "DEVICE_UNAUTHORIZED"
+  | "DISCONNECTED"
+  | "DISABLED_ON_THIS_WORKSTATION";
+
+export type EdgeOperatingMode =
+  | "ONLINE_SYNCED"
+  | "ISLAND_AUTONOMOUS"
+  | "DEGRADED_BOOTSTRAPPING";
+
+export type EdgeHardwareEventKind =
+  | "LOCAL_QR_DECODED"
+  | "ADB_BA_STATUS_CHANGED"
+  | "ADB_BA_CHECK_CAPTURED"
+  | "EDGE_ANPR_DETECTED"
+  | "HEARTBEAT";
+
+export interface EdgeAnprCameraHealth {
+  camera_id: string;
+  status: "IDLE" | "ONLINE" | "DEGRADED";
+  last_seen_at: string | null;
+  events_seen: number;
+}
+
+export interface EdgeHardwareCapabilitiesResponse {
+  workstation_code: string;
+  assigned_gate_id: string;
+  operating_mode: EdgeOperatingMode;
+  qr_reader_enabled: boolean;
+  qr_serial_device_path: string | null;
+  adb_ba_enabled: boolean;
+  adb_ba_status: EdgeHardwareDeviceState;
+  adb_device_serial: string | null;
+  adb_device_model: string | null;
+  anpr_enabled: boolean;
+  anpr_cameras: EdgeAnprCameraHealth[];
+}
+
+export interface LocalQrDecodeResponse {
+  qr_kind:
+    | "VISITOR_AADHAAR"
+    | "VISITOR_PAN"
+    | "VISITOR_GENERIC"
+    | "STATION_STICKY_SLIP";
+  demographics: ParsedOfflineVisitorDemographics | null;
+  sticky_slip_verified: boolean;
+  sticky_slip_identity_id: string | null;
+  sticky_slip_device_pin: number | null;
+  sticky_slip_display_pass_code: string | null;
+  sticky_slip_version: number | null;
+  signature_verified: boolean | null;
+  signature_algo: string | null;
+  id_redaction_marker: "[Aadhaar Redacted]";
+  decoded_at: string;
+}
+
+export interface AdbBreathalyzerStatusResponse {
+  enabled: boolean;
+  state: EdgeHardwareDeviceState;
+  device_serial: string | null;
+  device_model: string | null;
+  battery_level: number | null;
+  usb_powered: boolean | null;
+  ac_powered: boolean | null;
+  clock_offset_sec: number | null;
+  last_reading_at: string | null;
+  detail: string | null;
+}
+
+export interface EdgeAnprIngestResponse {
+  decision: AnprGateDecisionResponse;
+  deduplicated: boolean;
+  upstream_synced: boolean;
+  outbox_queued: boolean;
+  operating_mode: EdgeOperatingMode;
+}
+
+export interface EdgeHardwareLiveEvent {
+  event_id: string;
+  event_kind: EdgeHardwareEventKind;
+  workstation_code: string;
+  gate_id: string;
+  emitted_at: string;
+  qr_decoded: LocalQrDecodeResponse | null;
+  adb_ba_status: AdbBreathalyzerStatusResponse | null;
+  ba_check_result: BreathalyzerCheckResponse | null;
+  anpr_decision: AnprGateDecisionResponse | null;
+}

@@ -22,6 +22,8 @@ from shared_contracts.enums import (
     CustomFieldType,
     DeviceDockState,
     DeviceOperationalMode,
+    EdgeHardwareDeviceState,
+    EdgeHardwareEventKind,
     EdgeOperatingMode,
     EdgeOutboxEventKind,
     EdgeSyncAction,
@@ -3718,3 +3720,140 @@ class IdentityDocumentSummaryResponse(_ResponseContract):
     payload_sha256: str
     uploaded_by_service_no: str
     uploaded_at: datetime
+
+
+class EdgeAnprCameraHealth(_ImmutableContract):
+    """Stream telemetry for a workstation-local ANPR camera lane."""
+
+    camera_id: str
+    status: Literal["IDLE", "ONLINE", "DEGRADED"] = "IDLE"
+    last_seen_at: datetime | None = None
+    events_seen: int = 0
+
+
+class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
+    """Workstation-local peripheral capability & live readiness snapshot."""
+
+    workstation_code: str
+    assigned_gate_id: str
+    operating_mode: EdgeOperatingMode
+    qr_reader_enabled: bool
+    qr_serial_device_path: str | None = None
+    adb_ba_enabled: bool
+    adb_ba_status: EdgeHardwareDeviceState
+    adb_device_serial: str | None = None
+    adb_device_model: str | None = None
+    anpr_enabled: bool
+    anpr_cameras: list[EdgeAnprCameraHealth] = Field(default_factory=list)
+
+
+class LocalQrDecodeRequest(_ImmutableContract):
+    """Workstation-local QR decode request (processed strictly in workstation RAM)."""
+
+    raw_qr_payload: str = Field(min_length=1, max_length=2_000_000)
+    strict_mode: bool = False
+    verify_sticky_slip: bool = True
+
+    @field_validator("raw_qr_payload")
+    @classmethod
+    def _validate_raw_qr_payload(cls, value: str) -> str:
+        return _normalize_required_text(value, "raw_qr_payload")
+
+
+class LocalQrDecodeResponse(_ImmutableContract):
+    """Zero-digit RAM-only local QR decode result for visitor IDs or AFS1 sticky-slips."""
+
+    qr_kind: Literal["VISITOR_AADHAAR", "VISITOR_PAN", "VISITOR_GENERIC", "STATION_STICKY_SLIP"]
+    demographics: ParsedOfflineVisitorDemographics | None = None
+    sticky_slip_verified: bool = False
+    sticky_slip_identity_id: UUID | None = None
+    sticky_slip_device_pin: int | None = None
+    sticky_slip_display_pass_code: str | None = None
+    sticky_slip_version: int | None = None
+    signature_verified: bool | None = None
+    signature_algo: str | None = None
+    id_redaction_marker: Literal["[Aadhaar Redacted]"] = "[Aadhaar Redacted]"
+    decoded_at: datetime
+
+    @field_validator("sticky_slip_display_pass_code", "signature_algo")
+    @classmethod
+    def _validate_dpdp_fields(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+
+class AdbBreathalyzerStatusResponse(_ImmutableContract):
+    """Live USB ADB Breathalyzer (ABA-2380A / SC806) readiness and telemetry."""
+
+    enabled: bool
+    state: EdgeHardwareDeviceState
+    device_serial: str | None = None
+    device_model: str | None = None
+    battery_level: int | None = None
+    usb_powered: bool | None = None
+    ac_powered: bool | None = None
+    clock_offset_sec: float | None = None
+    last_reading_at: datetime | None = None
+    detail: str | None = None
+
+
+class AdbBreathalyzerCaptureRequest(_ImmutableContract):
+    """Trigger & submit a Breathalyzer check directly from the USB-attached Android unit."""
+
+    gate_id: str | None = None
+    subject_identity_id: UUID | None = None
+    subject_visitor_pass_id: UUID | None = None
+    conducted_by_service_no: str | None = None
+    analyzer_serial_no: str | None = None
+    notes: str | None = None
+    refused_test: bool = False
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_optional_gate_id(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "gate_id")
+        return normalized.upper() if normalized is not None else None
+
+    @field_validator("conducted_by_service_no", "analyzer_serial_no", "notes")
+    @classmethod
+    def _validate_optional_safe_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @model_validator(mode="after")
+    def _validate_subject_xor(self) -> "AdbBreathalyzerCaptureRequest":
+        has_id = self.subject_identity_id is not None
+        has_vp = self.subject_visitor_pass_id is not None
+        if has_id == has_vp:
+            raise ValueError(
+                "Exactly one of subject_identity_id or subject_visitor_pass_id is required"
+            )
+        return self
+
+
+class EdgeAnprIngestResponse(_ImmutableContract):
+    """Workstation-local ANPR evaluation paired with upstream ML110 reconciliation status."""
+
+    decision: AnprGateDecisionResponse
+    deduplicated: bool = False
+    upstream_synced: bool = False
+    outbox_queued: bool = False
+    operating_mode: EdgeOperatingMode
+
+
+class EdgeHardwareLiveEvent(_ImmutableContract):
+    """Real-time hardware event delivered over /ws/edge/hardware/events."""
+
+    event_id: UUID
+    event_kind: EdgeHardwareEventKind
+    workstation_code: str
+    gate_id: str
+    emitted_at: datetime
+    qr_decoded: LocalQrDecodeResponse | None = None
+    adb_ba_status: AdbBreathalyzerStatusResponse | None = None
+    ba_check_result: BreathalyzerCheckResponse | None = None
+    anpr_decision: AnprGateDecisionResponse | None = None

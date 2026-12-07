@@ -421,6 +421,25 @@ class HaNodeRole(StrEnum):
     EDGE_HDD_MIRROR = "EDGE_HDD_MIRROR"
 
 
+class EdgeHardwareDeviceState(StrEnum):
+    """Health & authorization state of a workstation-attached USB/serial peripheral."""
+
+    CONNECTED_READY = "CONNECTED_READY"
+    DEVICE_UNAUTHORIZED = "DEVICE_UNAUTHORIZED"
+    DISCONNECTED = "DISCONNECTED"
+    DISABLED_ON_THIS_WORKSTATION = "DISABLED_ON_THIS_WORKSTATION"
+
+
+class EdgeHardwareEventKind(StrEnum):
+    """Real-time hardware events streamed over /ws/edge/hardware/events."""
+
+    LOCAL_QR_DECODED = "LOCAL_QR_DECODED"
+    ADB_BA_STATUS_CHANGED = "ADB_BA_STATUS_CHANGED"
+    ADB_BA_CHECK_CAPTURED = "ADB_BA_CHECK_CAPTURED"
+    EDGE_ANPR_DETECTED = "EDGE_ANPR_DETECTED"
+    HEARTBEAT = "HEARTBEAT"
+
+
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {
     EnrollmentModule.MASTER_PERSONNEL: frozenset(
         {

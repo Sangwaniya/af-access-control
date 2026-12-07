@@ -27,12 +27,19 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  edgeHardwareRequest,
+  fetchEdgeHardwareCapabilities,
+  formatIstTimestamp,
+  type EdgeHardwareEndpoint,
+} from "../api/client";
 import {
   STATION_GATES,
   type AnprGateDecisionResponse,
   type ApproverStampRecord,
   type ComplianceAlertTier,
+  type EdgeAnprIngestResponse,
   type OperatorMeResponse,
   type PlateFormat,
   type VehicleCategory,
@@ -135,6 +142,7 @@ export function VehicleComplianceTab({
   const [anprDecision, setAnprDecision] =
     useState<AnprGateDecisionResponse | null>(null);
   const [anprBusy, setAnprBusy] = useState(false);
+  const [edgeHw, setEdgeHw] = useState<EdgeHardwareEndpoint | null>(null);
 
   const [bioAction, setBioAction] = useState<PendingVehicleBio | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -144,15 +152,19 @@ export function VehicleComplianceTab({
   const loadVehicles = useCallback(async () => {
     setLoadingList(true);
     try {
-      const list = await apiRequest<VehicleDetailResponse[]>("/api/v1/vehicles", {
-        token,
-        params: {
-          plate_number: plateSearch.trim() || undefined,
-          alert_tier: tierFilter || undefined,
-          limit: 100,
-        },
-      });
+      const [list, hw] = await Promise.all([
+        apiRequest<VehicleDetailResponse[]>("/api/v1/vehicles", {
+          token,
+          params: {
+            plate_number: plateSearch.trim() || undefined,
+            alert_tier: tierFilter || undefined,
+            limit: 100,
+          },
+        }),
+        fetchEdgeHardwareCapabilities(token),
+      ]);
       setVehicles(list);
+      setEdgeHw(hw);
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Failed to load vehicle registry"));
     } finally {
@@ -300,26 +312,50 @@ export function VehicleComplianceTab({
     setWarningMsg(null);
     setStatusMsg(null);
     try {
-      const resp = await apiRequest<AnprGateDecisionResponse>(
-        "/api/v1/vehicles/edge/anpr-event",
-        {
-          method: "POST",
-          token,
-          body: {
-            raw_plate_text: anprPlateText.trim(),
-            gate_id: anprGateId,
-            source_mode: "SENTRY_MANUAL",
-          },
-        }
-      );
+      let resp: AnprGateDecisionResponse;
+      let syncNote = "";
+      if (edgeHw?.capabilities.anpr_enabled) {
+        const ingestResp = await edgeHardwareRequest<EdgeAnprIngestResponse>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/anpr/ingest",
+          {
+            method: "POST",
+            token,
+            body: {
+              raw_plate_text: anprPlateText.trim(),
+              gate_id: anprGateId,
+              source_mode: "SENTRY_MANUAL",
+            },
+          }
+        );
+        resp = ingestResp.decision;
+        syncNote = ingestResp.upstream_synced
+          ? " · Synced live to ML110"
+          : ingestResp.outbox_queued
+          ? " · Buffered in encrypted Island Outbox"
+          : "";
+      } else {
+        resp = await apiRequest<AnprGateDecisionResponse>(
+          "/api/v1/vehicles/edge/anpr-event",
+          {
+            method: "POST",
+            token,
+            body: {
+              raw_plate_text: anprPlateText.trim(),
+              gate_id: anprGateId,
+              source_mode: "SENTRY_MANUAL",
+            },
+          }
+        );
+      }
       setAnprDecision(resp);
       if (resp.sentry_halt_required) {
         setWarningMsg(
-          `SENTRY HALT REQUIRED (${resp.alert_tier}): ${resp.primary_reason}`
+          `SENTRY HALT REQUIRED (${resp.alert_tier}): ${resp.primary_reason}${syncNote}`
         );
       } else {
         setStatusMsg(
-          `${resp.plate_number_normalized} evaluated (${resp.alert_tier}): ${PUNCH_DECISION_LABELS[resp.movement_decision]}`
+          `${resp.plate_number_normalized} evaluated (${resp.alert_tier}): ${PUNCH_DECISION_LABELS[resp.movement_decision]}${syncNote}`
         );
       }
       void loadVehicles();
@@ -379,6 +415,46 @@ export function VehicleComplianceTab({
         onDismissWarning={() => setWarningMsg(null)}
         onDismissError={() => setErrorMsg(null)}
       />
+
+      {edgeHw?.capabilities.anpr_enabled && (
+        <Card padding={3} variant="blue">
+          <VStack gap={2}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <Text weight="semibold">
+                Local Edge ANPR Engine · {edgeHw.capabilities.workstation_code} (
+                {humanGateLabel(edgeHw.capabilities.assigned_gate_id)})
+              </Text>
+              <Badge
+                label={edgeHw.capabilities.operating_mode}
+                variant={
+                  edgeHw.capabilities.operating_mode === "ONLINE_SYNCED"
+                    ? "green"
+                    : "yellow"
+                }
+              />
+            </HStack>
+            <HStack gap={1.5} wrap="wrap">
+              {edgeHw.capabilities.anpr_cameras.length > 0 ? (
+                edgeHw.capabilities.anpr_cameras.map((cam) => (
+                  <Badge
+                    key={cam.camera_id}
+                    label={`${cam.camera_id}: ${cam.status} (${cam.events_seen})`}
+                    variant={
+                      cam.status === "ONLINE"
+                        ? "green"
+                        : cam.status === "DEGRADED"
+                        ? "red"
+                        : "neutral"
+                    }
+                  />
+                ))
+              ) : (
+                <Badge label="GPU ANPR Pipeline Ready" variant="blue" />
+              )}
+            </HStack>
+          </VStack>
+        </Card>
+      )}
 
       {viewMode === "REGISTRY" && (
         <VStack gap={3}>

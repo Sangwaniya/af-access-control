@@ -1,0 +1,10 @@
+# AFS Sulur Gate & Pass Section Workstation Hardware udev Rules (Non-Root uaccess)
+# Grants unprivileged desktop/service access to 2D USB QR scanners and Android ADB Breathalyzers.
+
+# 2D USB QR / Barcode Scanners (CDC-ACM Serial & USB HID raw)
+SUBSYSTEM=="tty", KERNEL=="ttyACM[0-9]*", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNEL=="hidraw[0-9]*", ATTRS{bInterfaceClass}=="03", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# Android ADB Interface (ABA-2380A / SC806 Breathalyzer on Main & Tech Gate)
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{bInterfaceClass}=="ff", ATTRS{bInterfaceSubClass}=="42", ATTRS{bInterfaceProtocol}=="01", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="ff", ATTRS{bInterfaceSubClass}=="42", ATTRS{bInterfaceProtocol}=="01", MODE="0660", GROUP="plugdev", TAG+="uaccess"

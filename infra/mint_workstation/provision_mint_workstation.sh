@@ -41,12 +41,23 @@ EOF
 systemctl enable --now chrony
 systemctl restart chrony
 
-echo "[5/8] Disabling wireless radios (air-gap policy) & installing USBGuard policy..."
+echo "[5/8] Disabling wireless radios (air-gap policy), installing udev rules, Chromium policy & USBGuard..."
 if command -v nmcli >/dev/null 2>&1; then
   nmcli radio wifi off || true
 fi
 if command -v rfkill >/dev/null 2>&1; then
   rfkill block wifi bluetooth || true
+fi
+if command -v apt-get >/dev/null 2>&1; then
+  apt-get install -y --no-download adb android-sdk-platform-tools-common || true
+fi
+install -d -m 0755 /etc/udev/rules.d /etc/chromium/policies/managed /etc/opt/chrome/policies/managed
+install -m 0644 "${SCRIPT_DIR}/51-afs-workstation-hardware.rules" /etc/udev/rules.d/51-afs-workstation-hardware.rules
+install -m 0644 "${SCRIPT_DIR}/afs_chromium_local_network_policy.json" /etc/chromium/policies/managed/afs_chromium_local_network_policy.json
+install -m 0644 "${SCRIPT_DIR}/afs_chromium_local_network_policy.json" /etc/opt/chrome/policies/managed/afs_chromium_local_network_policy.json
+if command -v udevadm >/dev/null 2>&1; then
+  udevadm control --reload-rules || true
+  udevadm trigger || true
 fi
 install -d -m 0750 /etc/usbguard
 install -m 0600 "${SCRIPT_DIR}/usbguard-workstation.conf" /etc/usbguard/rules.conf

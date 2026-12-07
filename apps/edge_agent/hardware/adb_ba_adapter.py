@@ -1,0 +1,713 @@
+"""Workstation-local Android ADB Breathalyzer driver (ABA-2380A / SC806).
+
+Implements:
+- Strict ADB serial regex validation (^[A-Za-z0-9._:-]{3,64}$) & exec-array subprocesses
+- Injectable AdbRunnerProtocol for deterministic offline unit/integration testing
+- Pure-Python OLE2 / BIFF8 .xls parser for /sdcard/user/test_record.xls (20-col schema)
+- Live JSON / BIFF8 reading capture + battery/USB/AC/clock-offset health probing
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import re
+import shutil
+import struct
+from collections.abc import Sequence
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from typing import Any, Protocol
+from zoneinfo import ZoneInfo
+
+import structlog
+
+from core_server.logging_guard import scrub_value
+from edge_agent.hardware.qr_reader_adapter import EdgeHardwareDisabledError
+from shared_contracts.enums import BreathalyzerResult, EdgeHardwareDeviceState
+from shared_contracts.schemas import AdbBreathalyzerStatusResponse
+
+_logger = structlog.get_logger(__name__)
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+_ADB_SERIAL_RE = re.compile(r"^[A-Za-z0-9._:-]{3,64}$")
+_OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
+_FREE_SECT = 0xFFFFFFFF
+_END_OF_CHAIN = 0xFFFFFFFE
+_MODEL_TOKEN_RE = re.compile(r"\bmodel:([^\s]+)")
+_BATTERY_LEVEL_RE = re.compile(r"level:\s*(\d+)")
+_CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
+
+
+class AdbValidationError(ValueError):
+    """Raised when an ADB serial or command parameter fails injection validation."""
+
+
+class AdbCommandError(RuntimeError):
+    """Raised when an ADB subprocess times out or returns a non-zero exit code."""
+
+
+class AdbDeviceError(RuntimeError):
+    """Raised when no authorized ADB Breathalyzer is ready on this workstation."""
+
+
+def validate_adb_serial(serial: str) -> str:
+    """Validate ADB device serial against strict allowlist to block shell injection."""
+    cleaned = serial.strip()
+    if not _ADB_SERIAL_RE.fullmatch(cleaned):
+        raise AdbValidationError(
+            f"Invalid ADB target serial {serial!r}: must match ^[A-Za-z0-9._:-]{{3,64}}$"
+        )
+    return cleaned
+
+
+@dataclass(frozen=True, slots=True)
+class Sc806XlsRecord:
+    """Normalized record parsed from SC806 /sdcard/user/test_record.xls (20 columns)."""
+
+    serial_no: int
+    date: str
+    time: str
+    device_type: str
+    version: str
+    device_no: str
+    test_mode: str
+    value: float
+    unit: str
+    image: str
+    finger_id: str
+
+
+@dataclass(frozen=True, slots=True)
+class AdbBreathalyzerReading:
+    """Normalized Breathalyzer measurement extracted from the attached Android device."""
+
+    bac_mg_per_100ml: float
+    result: BreathalyzerResult
+    analyzer_serial_no: str
+    device_serial: str
+    test_mode: str
+    captured_at: datetime
+    source_kind: str
+
+
+class AdbRunnerProtocol(Protocol):
+    """Injectable async runner executing ADB CLI commands without a shell."""
+
+    async def run(
+        self,
+        args: Sequence[str],
+        *,
+        timeout_sec: float,
+    ) -> tuple[int, bytes, bytes]:
+        """Run `adb <args>` and return (returncode, stdout_bytes, stderr_bytes)."""
+        ...
+
+
+class SubprocessAdbRunner:
+    """Production async ADB runner using asyncio.create_subprocess_exec (shell=False)."""
+
+    def __init__(self, adb_binary: str = "adb") -> None:
+        cleaned = adb_binary.strip()
+        if not cleaned or any(ch in cleaned for ch in (";", "&", "|", "`", "$", "\n", "\r")):
+            raise AdbValidationError(f"Unsafe ADB binary path: {adb_binary!r}")
+        self._adb_binary = cleaned
+
+    def _resolve_executable(self) -> str:
+        resolved = shutil.which(self._adb_binary)
+        return resolved if resolved is not None else self._adb_binary
+
+    async def run(
+        self,
+        args: Sequence[str],
+        *,
+        timeout_sec: float,
+    ) -> tuple[int, bytes, bytes]:
+        executable = self._resolve_executable()
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                executable,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except FileNotFoundError as exc:
+            raise AdbCommandError(f"ADB executable not found: {self._adb_binary}") from exc
+
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=timeout_sec)
+        except TimeoutError as exc:
+            proc.kill()
+            await proc.communicate()
+            raise AdbCommandError(f"ADB command timed out after {timeout_sec:.1f}s") from exc
+
+        return (proc.returncode if proc.returncode is not None else 1, stdout, stderr)
+
+
+def _read_ole2_chain(
+    data: bytes,
+    fat: list[int],
+    start_sector: int,
+    sector_size: int,
+) -> bytes:
+    chunks: list[bytes] = []
+    sector = start_sector
+    visited: set[int] = set()
+    while 0 <= sector < len(fat) and sector not in visited:
+        visited.add(sector)
+        offset = (sector + 1) * sector_size
+        if offset + sector_size > len(data):
+            chunks.append(data[offset:])
+            break
+        chunks.append(data[offset : offset + sector_size])
+        nxt = fat[sector]
+        if nxt >= _END_OF_CHAIN or nxt == _FREE_SECT:
+            break
+        sector = nxt
+    return b"".join(chunks)
+
+
+def _decode_biff8_rk(rk_val: int) -> float:
+    is_div_100 = bool(rk_val & 0x01)
+    is_int = bool(rk_val & 0x02)
+    if is_int:
+        signed_val = struct.unpack("<i", struct.pack("<I", rk_val & 0xFFFFFFFC))[0] >> 2
+        val = float(signed_val)
+    else:
+        raw_double = struct.pack("<II", 0, rk_val & 0xFFFFFFFC)
+        val = struct.unpack("<d", raw_double)[0]
+    return val / 100.0 if is_div_100 else val
+
+
+def _decode_biff8_unicode_string(buf: bytes, offset: int) -> tuple[str, int]:
+    if offset + 3 > len(buf):
+        return "", len(buf)
+    char_count = struct.unpack_from("<H", buf, offset)[0]
+    flags = buf[offset + 2]
+    pos = offset + 3
+    is_high_byte = bool(flags & 0x01)
+    has_ext = bool(flags & 0x04)
+    has_rich = bool(flags & 0x08)
+
+    rich_runs = 0
+    if has_rich and pos + 2 <= len(buf):
+        rich_runs = struct.unpack_from("<H", buf, pos)[0]
+        pos += 2
+    ext_size = 0
+    if has_ext and pos + 4 <= len(buf):
+        ext_size = struct.unpack_from("<I", buf, pos)[0]
+        pos += 4
+
+    byte_len = char_count * (2 if is_high_byte else 1)
+    raw_chars = buf[pos : pos + byte_len]
+    pos += byte_len + (rich_runs * 4) + ext_size
+    text = raw_chars.decode("utf-16-le" if is_high_byte else "latin-1", errors="replace")
+    return text, pos
+
+
+def _parse_sst_strings(records: list[tuple[int, bytes]]) -> list[str]:
+    sst_payloads: list[bytes] = []
+    in_sst = False
+    for rec_id, rec_data in records:
+        if rec_id == 0x00FC:
+            sst_payloads = [rec_data]
+            in_sst = True
+        elif rec_id == 0x003C and in_sst:
+            sst_payloads.append(rec_data)
+        elif in_sst:
+            break
+
+    if not sst_payloads:
+        return []
+    combined = b"".join(sst_payloads)
+    if len(combined) < 8:
+        return []
+    unique_count = struct.unpack_from("<I", combined, 4)[0]
+    pos = 8
+    strings: list[str] = []
+    for _ in range(unique_count):
+        if pos >= len(combined):
+            break
+        text, pos = _decode_biff8_unicode_string(combined, pos)
+        strings.append(text)
+    return strings
+
+
+def _extract_workbook_stream(xls_bytes: bytes) -> bytes:
+    if len(xls_bytes) < 512 or not xls_bytes.startswith(_OLE2_MAGIC):
+        raise ValueError("Not a valid OLE2 BIFF8 .xls binary")
+
+    sector_shift = struct.unpack_from("<H", xls_bytes, 30)[0]
+    sector_size = 1 << sector_shift
+    first_dir_sector = struct.unpack_from("<I", xls_bytes, 48)[0]
+
+    difat_sectors: list[int] = list(struct.unpack_from("<109I", xls_bytes, 76))
+    fat_sectors = [sec for sec in difat_sectors if sec < _END_OF_CHAIN and sec != _FREE_SECT]
+
+    fat: list[int] = []
+    entries_per_sector = sector_size // 4
+    for fat_sec in fat_sectors:
+        off = (fat_sec + 1) * sector_size
+        block = xls_bytes[off : off + sector_size]
+        if len(block) < entries_per_sector * 4:
+            continue
+        fat.extend(struct.unpack_from(f"<{entries_per_sector}I", block, 0))
+
+    dir_bytes = _read_ole2_chain(xls_bytes, fat, first_dir_sector, sector_size)
+    wb_start_sector: int | None = None
+    wb_size = 0
+    for idx in range(0, len(dir_bytes), 128):
+        entry = dir_bytes[idx : idx + 128]
+        if len(entry) < 128:
+            break
+        name_len = struct.unpack_from("<H", entry, 64)[0]
+        if name_len < 2 or name_len > 64:
+            continue
+        entry_name = entry[: name_len - 2].decode("utf-16-le", errors="ignore")
+        if entry_name in {"Workbook", "Book"}:
+            wb_start_sector = struct.unpack_from("<I", entry, 116)[0]
+            wb_size = struct.unpack_from("<I", entry, 120)[0]
+            break
+
+    if wb_start_sector is None:
+        raise ValueError("OLE2 container does not contain a Workbook/Book stream")
+
+    stream = _read_ole2_chain(xls_bytes, fat, wb_start_sector, sector_size)
+    return stream[:wb_size] if wb_size > 0 else stream
+
+
+def parse_sc806_biff8_xls(xls_bytes: bytes) -> list[Sc806XlsRecord]:
+    """Parse SC806 20-column BIFF8 .xls binary purely in Python without xlrd/pandas."""
+    stream = _extract_workbook_stream(xls_bytes)
+    records: list[tuple[int, bytes]] = []
+    pos = 0
+    while pos + 4 <= len(stream):
+        rec_id, rec_len = struct.unpack_from("<HH", stream, pos)
+        pos += 4
+        rec_data = stream[pos : pos + rec_len]
+        pos += rec_len
+        records.append((rec_id, rec_data))
+
+    sst = _parse_sst_strings(records)
+    rows: dict[int, dict[int, str | float]] = {}
+    in_worksheet = False
+    bof_depth = 0
+
+    for rec_id, rec_data in records:
+        if rec_id == 0x0809 and len(rec_data) >= 4:
+            sub_type = struct.unpack_from("<H", rec_data, 2)[0]
+            bof_depth += 1
+            if sub_type == 0x0010:
+                in_worksheet = True
+        elif rec_id == 0x000A:
+            bof_depth = max(0, bof_depth - 1)
+            if bof_depth == 0:
+                in_worksheet = False
+        elif not in_worksheet:
+            continue
+        elif rec_id == 0x00FD and len(rec_data) >= 10:  # LABELSST
+            row, col, _xf, sst_idx = struct.unpack_from("<HHHI", rec_data, 0)
+            val_str = sst[sst_idx] if 0 <= sst_idx < len(sst) else ""
+            rows.setdefault(row, {})[col] = val_str
+        elif rec_id == 0x0204 and len(rec_data) >= 8:  # LABEL
+            row, col, _xf, str_len = struct.unpack_from("<HHHH", rec_data, 0)
+            rows.setdefault(row, {})[col] = rec_data[8 : 8 + str_len].decode(
+                "latin-1", errors="replace"
+            )
+        elif rec_id == 0x0203 and len(rec_data) >= 14:  # NUMBER
+            row, col, _xf = struct.unpack_from("<HHH", rec_data, 0)
+            num_val = struct.unpack_from("<d", rec_data, 6)[0]
+            rows.setdefault(row, {})[col] = num_val
+        elif rec_id == 0x027E and len(rec_data) >= 10:  # RK
+            row, col, _xf, rk_val = struct.unpack_from("<HHHI", rec_data, 0)
+            rows.setdefault(row, {})[col] = _decode_biff8_rk(rk_val)
+        elif rec_id == 0x00BD and len(rec_data) >= 6:  # MULRK
+            row, first_col = struct.unpack_from("<HH", rec_data, 0)
+            last_col = struct.unpack_from("<H", rec_data, len(rec_data) - 2)[0]
+            rk_offset = 4
+            for col in range(first_col, last_col + 1):
+                if rk_offset + 6 > len(rec_data) - 2:
+                    break
+                rk_val = struct.unpack_from("<I", rec_data, rk_offset + 2)[0]
+                rows.setdefault(row, {})[col] = _decode_biff8_rk(rk_val)
+                rk_offset += 6
+
+    parsed_records: list[Sc806XlsRecord] = []
+    for row_idx in sorted(rows):
+        cells = rows[row_idx]
+        raw_sn = cells.get(0)
+        if raw_sn is None:
+            continue
+        try:
+            serial_no = int(float(str(raw_sn).strip()))
+        except ValueError:
+            continue  # Skip header row
+        raw_bac = cells.get(7, 0.0)
+        try:
+            bac_val = max(0.0, min(500.0, float(str(raw_bac).strip())))
+        except ValueError:
+            bac_val = 0.0
+
+        parsed_records.append(
+            Sc806XlsRecord(
+                serial_no=serial_no,
+                date=str(cells.get(1, "")).strip().replace("-", "/"),
+                time=str(cells.get(2, "")).strip(),
+                device_type=str(cells.get(3, "ABA-2380A")).strip() or "ABA-2380A",
+                version=str(cells.get(4, "")).strip(),
+                device_no=str(cells.get(5, "")).strip(),
+                test_mode=str(cells.get(6, "Auto")).strip() or "Auto",
+                value=bac_val,
+                unit=str(cells.get(8, "mg/100mL")).strip() or "mg/100mL",
+                image=str(cells.get(18, "")).strip(),
+                finger_id=str(cells.get(19, "")).strip(),
+            )
+        )
+    return parsed_records
+
+
+def _parse_adb_devices_output(
+    stdout_text: str,
+    *,
+    preferred_serial: str | None,
+) -> tuple[EdgeHardwareDeviceState, str | None, str | None, str | None]:
+    devices: list[tuple[str, str, str | None]] = []
+    for line in stdout_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("List of devices"):
+            continue
+        parts = stripped.split()
+        if len(parts) < 2:
+            continue
+        serial_raw, state_tok = parts[0], parts[1].lower()
+        try:
+            serial = validate_adb_serial(serial_raw)
+        except AdbValidationError:
+            continue
+        model_match = _MODEL_TOKEN_RE.search(stripped)
+        model = model_match.group(1) if model_match else None
+        devices.append((serial, state_tok, model))
+
+    if preferred_serial is not None:
+        matched = [item for item in devices if item[0] == preferred_serial]
+        if not matched:
+            return (
+                EdgeHardwareDeviceState.DISCONNECTED,
+                preferred_serial,
+                None,
+                f"Pinned ADB device {preferred_serial} not connected",
+            )
+        serial, state_tok, model = matched[0]
+    elif devices:
+        ready = [item for item in devices if item[1] == "device"]
+        serial, state_tok, model = ready[0] if ready else devices[0]
+    else:
+        return (
+            EdgeHardwareDeviceState.DISCONNECTED,
+            None,
+            None,
+            "No USB Android Breathalyzer detected via ADB",
+        )
+
+    if state_tok == "device":
+        return (EdgeHardwareDeviceState.CONNECTED_READY, serial, model, "USB ADB device ready")
+    if state_tok == "unauthorized":
+        return (
+            EdgeHardwareDeviceState.DEVICE_UNAUTHORIZED,
+            serial,
+            model,
+            "Accept USB debugging RSA prompt on Breathalyzer screen",
+        )
+    return (
+        EdgeHardwareDeviceState.DISCONNECTED,
+        serial,
+        model,
+        f"ADB device state is {state_tok}",
+    )
+
+
+def _parse_device_timestamp(date_str: str, time_str: str, clock_offset_sec: float) -> datetime:
+    if date_str and time_str:
+        normalized_date = date_str.replace("-", "/")
+        for fmt in ("%Y/%m/%d %H:%M:%S", "%d/%m/%Y %H:%M:%S"):
+            try:
+                naive_ist = datetime.strptime(f"{normalized_date} {time_str}", fmt)
+                adjusted = naive_ist - timedelta(seconds=clock_offset_sec)
+                return adjusted.replace(tzinfo=_IST_TZ).astimezone(UTC)
+            except ValueError:
+                continue
+    return datetime.now(UTC)
+
+
+class WorkstationAdbBreathalyzerAdapter:
+    """Async ADB Breathalyzer driver for Main Gate & Tech Gate workstations."""
+
+    def __init__(
+        self,
+        *,
+        enabled: bool,
+        adb_binary: str = "adb",
+        target_serial: str | None = None,
+        command_timeout_sec: float = 8.0,
+        runner: AdbRunnerProtocol | None = None,
+    ) -> None:
+        self._enabled = enabled
+        self._target_serial = validate_adb_serial(target_serial) if target_serial else None
+        self._timeout_sec = command_timeout_sec
+        self._runner: AdbRunnerProtocol = runner or SubprocessAdbRunner(adb_binary=adb_binary)
+        self._last_reading_at: datetime | None = None
+        self._last_clock_offset_sec: float = 0.0
+
+    @property
+    def enabled(self) -> bool:
+        return self._enabled
+
+    async def probe_device_health(self) -> AdbBreathalyzerStatusResponse:
+        """Probe USB ADB Breathalyzer readiness, battery, USB/AC power, and clock drift."""
+        if not self._enabled:
+            return AdbBreathalyzerStatusResponse(
+                enabled=False,
+                state=EdgeHardwareDeviceState.DISABLED_ON_THIS_WORKSTATION,
+                detail="ADB Breathalyzer bridge is disabled on this workstation",
+            )
+
+        try:
+            rc, stdout_b, stderr_b = await self._runner.run(
+                ["devices", "-l"],
+                timeout_sec=self._timeout_sec,
+            )
+        except AdbCommandError as exc:
+            _logger.warning("adb_devices_probe_failed", **scrub_value({"detail": str(exc)}))
+            return AdbBreathalyzerStatusResponse(
+                enabled=True,
+                state=EdgeHardwareDeviceState.DISCONNECTED,
+                device_serial=self._target_serial,
+                detail=str(exc),
+            )
+
+        if rc != 0:
+            err_txt = stderr_b.decode("utf-8", errors="replace").strip() or f"adb exit {rc}"
+            return AdbBreathalyzerStatusResponse(
+                enabled=True,
+                state=EdgeHardwareDeviceState.DISCONNECTED,
+                device_serial=self._target_serial,
+                detail=err_txt[:180],
+            )
+
+        state, serial, model, detail = _parse_adb_devices_output(
+            stdout_b.decode("utf-8", errors="replace"),
+            preferred_serial=self._target_serial,
+        )
+        if state is not EdgeHardwareDeviceState.CONNECTED_READY or serial is None:
+            return AdbBreathalyzerStatusResponse(
+                enabled=True,
+                state=state,
+                device_serial=serial,
+                device_model=model,
+                last_reading_at=self._last_reading_at,
+                detail=detail,
+            )
+
+        battery_level: int | None = None
+        usb_powered: bool | None = None
+        ac_powered: bool | None = None
+        clock_offset_sec: float | None = None
+
+        probe_cmd = (
+            "stat -c '%Y %s' /sdcard/user/test_record.xls 2>/dev/null || echo 'NO_STAT'; "
+            "dumpsys battery 2>/dev/null | grep -E 'level:|AC powered:|USB powered:'; "
+            "echo 'CLK:'$(date '+%Y-%m-%d %H:%M:%S')"
+        )
+        try:
+            rc2, probe_out, _ = await self._runner.run(
+                ["-s", serial, "shell", probe_cmd],
+                timeout_sec=self._timeout_sec,
+            )
+            if rc2 == 0:
+                probe_text = probe_out.decode("utf-8", errors="replace")
+                lvl_match = _BATTERY_LEVEL_RE.search(probe_text)
+                if lvl_match:
+                    battery_level = int(lvl_match.group(1))
+                if "USB powered:" in probe_text:
+                    usb_powered = "USB powered: true" in probe_text
+                if "AC powered:" in probe_text:
+                    ac_powered = "AC powered: true" in probe_text
+                clk_match = _CLK_RE.search(probe_text)
+                if clk_match:
+                    dev_dt = datetime.strptime(clk_match.group(1), "%Y-%m-%d %H:%M:%S").replace(
+                        tzinfo=_IST_TZ
+                    )
+                    now_ist = datetime.now(UTC).astimezone(_IST_TZ)
+                    clock_offset_sec = round((dev_dt - now_ist).total_seconds(), 2)
+                    self._last_clock_offset_sec = clock_offset_sec
+        except AdbCommandError:
+            pass
+
+        return AdbBreathalyzerStatusResponse(
+            enabled=True,
+            state=EdgeHardwareDeviceState.CONNECTED_READY,
+            device_serial=serial,
+            device_model=model,
+            battery_level=battery_level,
+            usb_powered=usb_powered,
+            ac_powered=ac_powered,
+            clock_offset_sec=clock_offset_sec,
+            last_reading_at=self._last_reading_at,
+            detail=detail,
+        )
+
+    async def capture_ba_reading(
+        self,
+        *,
+        analyzer_serial_override: str | None = None,
+        refused_test: bool = False,
+    ) -> AdbBreathalyzerReading:
+        """Capture and normalize the latest Breathalyzer test from the USB Android device."""
+        if not self._enabled:
+            raise EdgeHardwareDisabledError(
+                "Local ADB Breathalyzer bridge is disabled on this workstation"
+            )
+
+        status_snapshot = await self.probe_device_health()
+        if (
+            status_snapshot.state is not EdgeHardwareDeviceState.CONNECTED_READY
+            or status_snapshot.device_serial is None
+        ):
+            raise AdbDeviceError(
+                status_snapshot.detail
+                or f"ADB Breathalyzer unavailable ({status_snapshot.state.value})"
+            )
+
+        serial = validate_adb_serial(status_snapshot.device_serial)
+        clock_offset = status_snapshot.clock_offset_sec or self._last_clock_offset_sec
+
+        if refused_test:
+            now_utc = datetime.now(UTC)
+            self._last_reading_at = now_utc
+            return AdbBreathalyzerReading(
+                bac_mg_per_100ml=0.0,
+                result=BreathalyzerResult.REFUSED_TEST,
+                analyzer_serial_no=(analyzer_serial_override or f"SC806-{serial}").upper(),
+                device_serial=serial,
+                test_mode="Refused",
+                captured_at=now_utc,
+                source_kind="MANUAL_REFUSAL",
+            )
+
+        # 1. Try real-time JSON capture exported by ResultCaptureService.java
+        live_reading = await self._try_read_live_json(
+            serial=serial,
+            clock_offset_sec=clock_offset,
+            analyzer_serial_override=analyzer_serial_override,
+        )
+        if live_reading is not None:
+            self._last_reading_at = live_reading.captured_at
+            return live_reading
+
+        # 2. Fallback to BIFF8 /sdcard/user/test_record.xls over exec-out
+        rc, xls_bytes, stderr_b = await self._runner.run(
+            ["-s", serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
+            timeout_sec=self._timeout_sec,
+        )
+        if rc != 0 or not xls_bytes:
+            err = stderr_b.decode("utf-8", errors="replace").strip() or f"adb exit {rc}"
+            raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {err}")
+
+        try:
+            records = parse_sc806_biff8_xls(xls_bytes)
+        except ValueError as exc:
+            raise AdbDeviceError(f"Unreadable SC806 BIFF8 .xls stream: {exc}") from exc
+
+        if not records:
+            raise AdbDeviceError("SC806 test_record.xls contains zero breathalyzer records")
+
+        latest = max(records, key=lambda item: item.serial_no)
+        bac_val = round(float(latest.value), 3)
+        if bac_val < 0.0 or bac_val > 500.0:
+            raise AdbDeviceError(f"Out-of-range BAC value reported by SC806: {bac_val}")
+
+        result = (
+            BreathalyzerResult.PASS_ZERO_BAC
+            if bac_val == 0.0
+            else BreathalyzerResult.FAIL_POSITIVE_BAC
+        )
+        captured_at = _parse_device_timestamp(latest.date, latest.time, clock_offset)
+        analyzer_no = (analyzer_serial_override or latest.device_no or f"SC806-{serial}").upper()
+        self._last_reading_at = captured_at
+        _logger.info(
+            "adb_ba_reading_captured",
+            **scrub_value(
+                {
+                    "device_serial": serial,
+                    "analyzer_serial_no": analyzer_no,
+                    "bac_mg_per_100ml": bac_val,
+                    "result": result.value,
+                    "source_kind": "BIFF8_XLS",
+                }
+            ),
+        )
+        return AdbBreathalyzerReading(
+            bac_mg_per_100ml=bac_val,
+            result=result,
+            analyzer_serial_no=analyzer_no,
+            device_serial=serial,
+            test_mode=latest.test_mode,
+            captured_at=captured_at,
+            source_kind="BIFF8_XLS",
+        )
+
+    async def _try_read_live_json(
+        self,
+        *,
+        serial: str,
+        clock_offset_sec: float,
+        analyzer_serial_override: str | None,
+    ) -> AdbBreathalyzerReading | None:
+        try:
+            rc, stdout_b, _ = await self._runner.run(
+                ["-s", serial, "exec-out", "cat", "/sdcard/user/afs_live_capture.json"],
+                timeout_sec=self._timeout_sec,
+            )
+        except AdbCommandError:
+            return None
+
+        if rc != 0 or not stdout_b:
+            return None
+        raw_text = stdout_b.decode("utf-8", errors="replace").strip()
+        if not raw_text.startswith("{"):
+            return None
+        try:
+            parsed: dict[str, Any] = json.loads(raw_text)
+        except json.JSONDecodeError:
+            return None
+        if "value" not in parsed:
+            return None
+
+        try:
+            bac_val = round(float(parsed["value"]), 3)
+        except (TypeError, ValueError):
+            return None
+        if bac_val < 0.0 or bac_val > 500.0:
+            raise AdbDeviceError(f"Out-of-range live BAC reading from SC806: {bac_val}")
+
+        result = (
+            BreathalyzerResult.PASS_ZERO_BAC
+            if bac_val == 0.0
+            else BreathalyzerResult.FAIL_POSITIVE_BAC
+        )
+        captured_at = _parse_device_timestamp(
+            str(parsed.get("date") or ""),
+            str(parsed.get("time") or ""),
+            clock_offset_sec,
+        )
+        raw_dev_no = str(parsed.get("device_no") or "").strip()
+        analyzer_no = (analyzer_serial_override or raw_dev_no or f"SC806-{serial}").upper()
+        test_mode = str(parsed.get("test_mode") or "Auto").strip() or "Auto"
+        return AdbBreathalyzerReading(
+            bac_mg_per_100ml=bac_val,
+            result=result,
+            analyzer_serial_no=analyzer_no,
+            device_serial=serial,
+            test_mode=test_mode,
+            captured_at=captured_at,
+            source_kind="LIVE_JSON",
+        )

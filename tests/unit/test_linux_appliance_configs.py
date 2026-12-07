@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import configparser
+import json
 import re
 from pathlib import Path
 
@@ -40,6 +41,8 @@ def test_required_ubuntu_and_mint_appliance_files_present_and_air_gapped() -> No
         _MINT_DIR / "keepalived.standby.conf",
         _MINT_DIR / "promote_standby_to_primary.sh",
         _MINT_DIR / "usbguard-workstation.conf",
+        _MINT_DIR / "51-afs-workstation-hardware.rules",
+        _MINT_DIR / "afs_chromium_local_network_policy.json",
         _MINT_DIR / "provision_mint_workstation.sh",
         _MINT_DIR / "systemd" / "afs-edge-agent.service",
         _MINT_DIR / "kiosk" / "launch_dual_hdmi_kiosk.sh",
@@ -122,7 +125,24 @@ def test_usbguard_and_dual_hdmi_kiosk_and_standby_failover() -> None:
     assert "allow with-interface" in wks_usb
     assert "03:00:*" in wks_usb
     assert "03:01:*" in wks_usb
+    assert "ff:42:01" in wks_usb
     assert "reject with-interface equals { 08:*:*" in wks_usb
+
+    udev_rules = _read_text(_MINT_DIR / "51-afs-workstation-hardware.rules")
+    assert 'TAG+="uaccess"' in udev_rules
+    assert 'MODE="0660"' in udev_rules
+    assert 'ATTRS{bInterfaceClass}=="ff"' in udev_rules
+    assert "ttyACM" in udev_rules
+
+    chromium_policy = json.loads(_read_text(_MINT_DIR / "afs_chromium_local_network_policy.json"))
+    allowed_urls = chromium_policy["LocalNetworkAccessAllowedForUrls"]
+    assert "http://127.0.0.1:8085" in allowed_urls
+    assert "http://localhost:8085" in allowed_urls
+
+    provision_sh = _read_text(_MINT_DIR / "provision_mint_workstation.sh")
+    assert "android-sdk-platform-tools-common" in provision_sh
+    assert "51-afs-workstation-hardware.rules" in provision_sh
+    assert "afs_chromium_local_network_policy.json" in provision_sh
 
     ml110_usb = _read_text(_ML110_DIR / "usbguard-ml110.conf")
     assert "reject with-interface equals { 08:*:*" in ml110_usb

@@ -1,3 +1,5 @@
+import type { EdgeHardwareCapabilitiesResponse } from "./types";
+
 export class ApiError extends Error {
   readonly status: number;
   readonly detail: string;
@@ -196,6 +198,82 @@ export function buildGateWallWsUrl(gateId: string, token: string | null): string
     return base;
   }
   return `${base}?token=${encodeURIComponent(token)}`;
+}
+
+export interface EdgeHardwareEndpoint {
+  baseUrl: string;
+  capabilities: EdgeHardwareCapabilitiesResponse;
+}
+
+function isEdgeHardwareCapabilities(
+  payload: unknown
+): payload is EdgeHardwareCapabilitiesResponse {
+  if (!payload || typeof payload !== "object") {
+    return false;
+  }
+  const obj = payload as Record<string, unknown>;
+  return (
+    typeof obj.workstation_code === "string" &&
+    obj.workstation_code.length > 0 &&
+    typeof obj.qr_reader_enabled === "boolean" &&
+    typeof obj.adb_ba_enabled === "boolean" &&
+    typeof obj.anpr_enabled === "boolean"
+  );
+}
+
+export async function fetchEdgeHardwareCapabilities(
+  token: string | null = getStoredOperatorToken()
+): Promise<EdgeHardwareEndpoint | null> {
+  const candidates: string[] = [""];
+  const configuredEdge = (
+    import.meta.env.VITE_EDGE_AGENT_URL as string | undefined
+  )
+    ?.trim()
+    .replace(/\/+$/, "");
+  if (configuredEdge && configuredEdge !== window.location.origin) {
+    candidates.push(configuredEdge);
+  }
+
+  for (const baseUrl of candidates) {
+    try {
+      const caps = await apiRequest<unknown>(
+        `${baseUrl}/api/v1/edge/hardware/capabilities`,
+        { token }
+      );
+      if (isEdgeHardwareCapabilities(caps)) {
+        return { baseUrl, capabilities: caps };
+      }
+    } catch {
+      // Try next workstation origin or fall back cleanly to standalone mode
+    }
+  }
+  return null;
+}
+
+export async function edgeHardwareRequest<T>(
+  baseUrl: string,
+  path: string,
+  options: ApiRequestOptions = {}
+): Promise<T> {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const normalizedPath = path.startsWith("/") ? path : `/${path}`;
+  return await apiRequest<T>(`${normalizedBase}${normalizedPath}`, options);
+}
+
+export function buildEdgeHardwareWsUrl(
+  baseUrl: string,
+  token: string | null
+): string {
+  const normalizedBase = baseUrl.replace(/\/+$/, "");
+  const resolved = normalizedBase
+    ? new URL(normalizedBase, window.location.origin)
+    : window.location;
+  const wsProtocol = resolved.protocol === "https:" ? "wss:" : "ws:";
+  const url = `${wsProtocol}//${resolved.host}/ws/edge/hardware/events`;
+  if (!token) {
+    return url;
+  }
+  return `${url}?token=${encodeURIComponent(token)}`;
 }
 
 export function formatIstTimestamp(isoStr: string | null | undefined): string {

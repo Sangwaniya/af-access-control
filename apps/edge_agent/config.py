@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from functools import lru_cache
 from typing import ClassVar
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -48,6 +49,19 @@ class EdgeSettings(BaseSettings):
     LOG_LEVEL: str = "INFO"
     LOG_JSON: bool = True
 
+    ENABLE_LOCAL_QR_READER: bool = True
+    QR_SERIAL_DEVICE_PATH: str | None = None
+    ENABLE_LOCAL_ADB_BA: bool = False
+    ADB_BINARY_PATH: str = "adb"
+    ADB_DEVICE_SERIAL: str | None = None
+    ADB_TARGET_SERIAL: str | None = None
+    ADB_COMMAND_TIMEOUT_SEC: float = Field(default=8.0, ge=1.0, le=30.0)
+    ENABLE_LOCAL_ANPR: bool = False
+    ANPR_CAMERA_STREAMS: list[str] = Field(default_factory=list)
+    ANPR_CAMERA_IDS: list[str] = Field(default_factory=list)
+    ANPR_DEDUP_WINDOW_SEC: float = Field(default=3.0, ge=0.0, le=30.0)
+    ALLOWED_CORS_ORIGINS: list[str] = Field(default_factory=list)
+
     ACTIVE_KEY_ID: str = "k1"
     MASTER_ENCRYPTION_KEY_B64: str = Field(default_factory=_default_dev_aes_key_b64)
     RETIRED_ENCRYPTION_KEYS: dict[str, str] = Field(default_factory=dict)
@@ -92,6 +106,37 @@ class EdgeSettings(BaseSettings):
                 raise ValueError(f"Invalid retired key_id: {key_id!r}")
             _validate_aes256_b64_key(key_b64, f"RETIRED_ENCRYPTION_KEYS[{key_id!r}]")
         return value
+
+    @field_validator("ADB_DEVICE_SERIAL", "ADB_TARGET_SERIAL")
+    @classmethod
+    def _validate_adb_serial(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        if not re.fullmatch(r"^[A-Za-z0-9._:-]{3,64}$", cleaned):
+            raise ValueError(
+                "ADB serial must match ^[A-Za-z0-9._:-]{3,64}$ to prevent command injection"
+            )
+        return cleaned
+
+    @property
+    def resolved_adb_serial(self) -> str | None:
+        """Return pinned ADB device serial from ADB_TARGET_SERIAL or ADB_DEVICE_SERIAL."""
+        return self.ADB_TARGET_SERIAL or self.ADB_DEVICE_SERIAL
+
+    @property
+    def resolved_anpr_cameras(self) -> list[str]:
+        """Return deduplicated configured ANPR camera IDs/streams."""
+        seen: set[str] = set()
+        cameras: list[str] = []
+        for raw in [*self.ANPR_CAMERA_IDS, *self.ANPR_CAMERA_STREAMS]:
+            cleaned = raw.strip()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                cameras.append(cleaned)
+        return cameras
 
 
 @lru_cache(maxsize=1)

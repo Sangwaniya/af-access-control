@@ -131,6 +131,11 @@ class EdgeSyncWorker:
         self._bg_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
 
+    @property
+    def http_client(self) -> httpx.AsyncClient | None:
+        """Return currently configured upstream HTTP transport client."""
+        return self._http_client
+
     def set_http_client(self, client: httpx.AsyncClient | None) -> None:
         """Replace the HTTP transport client (used to simulate LAN cuts/restorations)."""
         self._http_client = client
