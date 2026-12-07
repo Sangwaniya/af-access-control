@@ -1,4 +1,12 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Text } from "@astryxdesign/core/Text";
+import { Theme } from "@astryxdesign/core/theme";
+import { HStack } from "@astryxdesign/core/HStack";
+import { VStack } from "@astryxdesign/core/VStack";
 import {
   ApiError,
   apiRequest,
@@ -22,6 +30,13 @@ import type {
   VehicleDocKind,
   WatchdogAlertResponse,
 } from "../api/types";
+import { defaultThemeSlug, themes } from "../astryx-themes";
+import {
+  humanCategoryLabel,
+  humanGateLabel,
+  PLATE_FORMAT_LABELS,
+  PUNCH_DECISION_LABELS,
+} from "../utils/humanLabels";
 
 interface GateTvWallScreenProps {
   gateId: string;
@@ -47,7 +62,26 @@ const DOC_DISPLAY_LABELS: Record<VehicleDocKind, string> = {
 
 const BACKOFF_STEPS_MS = [1000, 2000, 5000] as const;
 
-function resolveWallToken(gateId: string, initialToken?: string | null): string | null {
+function formatIstDigitalClock(): string {
+  try {
+    return (
+      new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+      }).format(new Date()) + " IST"
+    );
+  } catch {
+    return new Date().toISOString().slice(11, 19) + " UTC";
+  }
+}
+
+function resolveWallToken(
+  gateId: string,
+  initialToken?: string | null
+): string | null {
   if (initialToken && initialToken.trim()) {
     return initialToken.trim();
   }
@@ -59,7 +93,7 @@ function resolveWallToken(gateId: string, initialToken?: string | null): string 
       return qpKiosk.trim();
     }
   } catch {
-    // Ignore malformed query search
+    // Ignore malformed query string
   }
   return getStoredKioskToken(gateId) || getStoredOperatorToken();
 }
@@ -77,7 +111,7 @@ function movementBadgeText(
   if (decision === "ACCEPTED_OUT" || resultingPresence === "OUTSIDE") {
     return "OUT";
   }
-  return decision;
+  return PUNCH_DECISION_LABELS[decision] ?? decision;
 }
 
 function tierDisplayHeadline(tier: ComplianceAlertTier): string {
@@ -94,58 +128,46 @@ function formatPostureLabel(
   gateId: string,
   postureLevel: GatePostureLevel | null,
   vehicleBanner: GateLedVehicleBannerPayload | null
-): { label: string; badgeClass: string } {
+): { label: string; variant: "green" | "yellow" | "red" | "cyan" } {
   if (postureLevel === "LEVEL_4_HIGH_ALERT") {
-    return { label: "HIGH ALERT", badgeClass: "badge badge-red" };
+    return { label: "HIGH ALERT", variant: "red" };
   }
   if (postureLevel === "LEVEL_2_DEGRADED_HARDWARE") {
-    return { label: "DEGRADED", badgeClass: "badge badge-yellow" };
+    return { label: "DEGRADED", variant: "yellow" };
   }
   if (postureLevel === "LEVEL_1_EMERGENCY_SCRAMBLE") {
-    return { label: "TARANG SHAKTI SCRAMBLE", badgeClass: "badge badge-red" };
+    return { label: "TARANG SHAKTI SCRAMBLE", variant: "red" };
   }
   if (vehicleBanner?.primary_reason.startsWith("HIGH_ALERT_")) {
-    return { label: "HIGH ALERT", badgeClass: "badge badge-red" };
+    return { label: "HIGH ALERT", variant: "red" };
   }
   if (vehicleBanner?.primary_reason.startsWith("DEGRADED_")) {
-    return { label: "DEGRADED", badgeClass: "badge badge-yellow" };
+    return { label: "DEGRADED", variant: "yellow" };
   }
   if (gateId === "G7_TARANG") {
-    return { label: "TARANG SHAKTI SCRAMBLE", badgeClass: "badge badge-sky" };
+    return { label: "TARANG SHAKTI SCRAMBLE", variant: "cyan" };
   }
-  return { label: "STANDARD POSTURE", badgeClass: "badge badge-green" };
+  return { label: "STANDARD POSTURE", variant: "green" };
 }
 
 function tierCssClass(tier: ComplianceAlertTier): string {
-  if (tier === "RED") {
-    return "tier-red";
-  }
-  if (tier === "YELLOW") {
-    return "tier-yellow";
-  }
+  if (tier === "RED") return "tier-red";
+  if (tier === "YELLOW") return "tier-yellow";
   return "tier-green";
 }
 
-function tierBadgeClass(tier: ComplianceAlertTier): string {
-  if (tier === "RED") {
-    return "badge badge-red";
-  }
-  if (tier === "YELLOW") {
-    return "badge badge-yellow";
-  }
-  return "badge badge-green";
+function tierBadgeVariant(
+  tier: ComplianceAlertTier
+): "green" | "yellow" | "red" {
+  if (tier === "RED") return "red";
+  if (tier === "YELLOW") return "yellow";
+  return "green";
 }
 
 function formatDaysBadge(item: CertificateComplianceItem | undefined): string {
-  if (!item) {
-    return "NOT CHECKED";
-  }
-  if (item.is_exempt) {
-    return "EXEMPT";
-  }
-  if (item.days_remaining === null) {
-    return "MISSING";
-  }
+  if (!item) return "NOT CHECKED";
+  if (item.is_exempt) return "MILITARY EXEMPT";
+  if (item.days_remaining === null) return "MISSING";
   if (item.days_remaining < 0) {
     return `EXPIRED (${Math.abs(item.days_remaining)}d ago)`;
   }
@@ -180,8 +202,20 @@ export function GateTvWallScreen({
   const [lastBannerKind, setLastBannerKind] = useState<"VEHICLE" | "PERSONNEL">(
     "VEHICLE"
   );
+  const [istClock, setIstClock] = useState<string>(() =>
+    formatIstDigitalClock()
+  );
 
   const attemptRef = useRef(0);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setIstClock(formatIstDigitalClock());
+    }, 1000);
+    return () => {
+      window.clearInterval(timer);
+    };
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -198,7 +232,7 @@ export function GateTvWallScreen({
         }
         setVehicleBanner(snap.latest_vehicle_banner);
         setPersonnelBanner(snap.latest_personnel_banner);
-        setRecentEvents(snap.recent_events.slice(-8).reverse());
+        setRecentEvents(snap.recent_events.slice(-5).reverse());
         setLastUpdated(snap.updated_at);
         if (snap.latest_vehicle_banner && !snap.latest_personnel_banner) {
           setLastBannerKind("VEHICLE");
@@ -226,7 +260,7 @@ export function GateTvWallScreen({
             setPostureLevel(cap.posture_level);
           }
         } catch {
-          // Non-operator / restricted contexts skip policy capability fetch silently
+          // Scoped kiosk contexts skip policy capability fetch silently
         }
       }
     })();
@@ -255,17 +289,13 @@ export function GateTvWallScreen({
       }
 
       socket.onopen = () => {
-        if (disposed) {
-          return;
-        }
+        if (disposed) return;
         attemptRef.current = 0;
         setWsStatus("ONLINE");
       };
 
       socket.onmessage = (msg) => {
-        if (disposed) {
-          return;
-        }
+        if (disposed) return;
         try {
           const evt = JSON.parse(String(msg.data)) as GateWallLiveEvent;
           setLastUpdated(evt.emitted_at);
@@ -281,32 +311,26 @@ export function GateTvWallScreen({
             setLatestAlert(evt.watchdog_alert);
           }
           if (evt.event_kind !== "HEARTBEAT_STATE") {
-            setRecentEvents((prev) => [evt, ...prev].slice(0, 8));
+            setRecentEvents((prev) => [evt, ...prev].slice(0, 5));
           }
         } catch {
-          // Ignore malformed WS frame
+          // Ignore malformed WS frames
         }
       };
 
       socket.onerror = () => {
-        if (!disposed) {
-          setWsStatus("RECONNECTING");
-        }
+        if (!disposed) setWsStatus("RECONNECTING");
       };
 
       socket.onclose = () => {
-        if (disposed) {
-          return;
-        }
+        if (disposed) return;
         setWsStatus("RECONNECTING");
         scheduleReconnect();
       };
     }
 
     function scheduleReconnect() {
-      if (disposed) {
-        return;
-      }
+      if (disposed) return;
       const idx = Math.min(attemptRef.current, BACKOFF_STEPS_MS.length - 1);
       const delayMs = BACKOFF_STEPS_MS[idx] ?? 5000;
       attemptRef.current += 1;
@@ -330,12 +354,8 @@ export function GateTvWallScreen({
     if (lastBannerKind === "PERSONNEL" && personnelBanner) {
       return personnelBanner.alert_tier;
     }
-    if (vehicleBanner) {
-      return vehicleBanner.alert_tier;
-    }
-    if (personnelBanner) {
-      return personnelBanner.alert_tier;
-    }
+    if (vehicleBanner) return vehicleBanner.alert_tier;
+    if (personnelBanner) return personnelBanner.alert_tier;
     return "GREEN";
   }, [lastBannerKind, personnelBanner, vehicleBanner]);
 
@@ -343,12 +363,8 @@ export function GateTvWallScreen({
     if (lastBannerKind === "PERSONNEL" && personnelBanner) {
       return personnelBanner.headline_text;
     }
-    if (vehicleBanner) {
-      return vehicleBanner.headline_banner;
-    }
-    if (personnelBanner) {
-      return personnelBanner.headline_text;
-    }
+    if (vehicleBanner) return vehicleBanner.headline_banner;
+    if (personnelBanner) return personnelBanner.headline_text;
     return "GATE READY — AWAITING VEHICLE ANPR OR BIOMETRIC PUNCH";
   }, [lastBannerKind, personnelBanner, vehicleBanner]);
 
@@ -368,270 +384,293 @@ export function GateTvWallScreen({
     Boolean(vehicleBanner?.ba_check_prompt_required);
 
   return (
-    <div className="tv-wall-shell" data-testid="gate-tv-wall">
-      <header className="tv-topbar">
-        <div className="row-actions">
-          <span className="tv-gate-id">{normalizedGate}</span>
-          <span className={posture.badgeClass}>{posture.label}</span>
-          {token?.startsWith("afsk1.") && (
-            <span className="badge badge-sky">WALL KIOSK SCOPED AUTH</span>
-          )}
-        </div>
-        <div className="row-actions">
-          <span
-            className={
-              wsStatus === "ONLINE" ? "badge badge-green" : "badge badge-yellow"
-            }
-          >
-            {wsStatus === "ONLINE" ? "LINK ONLINE" : "RECONNECTING"}
-          </span>
-          <span className="badge badge-neutral mono">
-            Updated: {formatIstTimestamp(lastUpdated)}
-          </span>
-          {onExitWall && (
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={onExitWall}
-            >
-              Operator Console
-            </button>
-          )}
-        </div>
-      </header>
-
-      {snapshotError && (
-        <div className="alert-banner alert-error">{snapshotError}</div>
-      )}
-
-      <section
-        className={`tv-status-banner ${tierCssClass(activeTier)}`}
-        aria-live="polite"
-      >
-        <div>
-          <h1 className="tv-banner-headline">
-            {activeTier} — {tierDisplayHeadline(activeTier)}
-          </h1>
-          <p className="tv-banner-sub">{activeHeadline}</p>
-        </div>
-        {lastBannerKind === "VEHICLE" && vehicleBanner?.sentry_halt_required && (
-          <span className="badge badge-red" style={{ fontSize: "1rem", padding: "0.45rem 0.9rem" }}>
-            SENTRY HALT MANDATORY
-          </span>
-        )}
-      </section>
-
-      {anyBaCheckRequired && (
-        <div className="tv-ba-flash" role="alert">
-          [BA CHECK REQUIRED] — SENTRY BREATHALYZER SCREENING MANDATORY
-        </div>
-      )}
-
-      {latestAlert && (
-        <div className="alert-banner alert-error">
-          WATCHDOG ALERT ({latestAlert.alert_kind}): {latestAlert.subject_code}{" "}
-          {latestAlert.subject_display_name} — {latestAlert.detail_message}
-        </div>
-      )}
-
-      <main className="tv-main-grid">
-        {/* Vehicle ANPR & 5-Certificate Compliance Matrix */}
-        <section className="tv-panel" aria-label="Vehicle ANPR and Certificate Matrix">
-          <div className="card-header" style={{ marginBottom: 0 }}>
-            <h2 className="card-title">Vehicle ANPR &amp; 5-Certificate Matrix</h2>
-            {vehicleBanner && (
-              <span className={tierBadgeClass(vehicleBanner.alert_tier)}>
-                {vehicleBanner.plate_format}
-              </span>
+    <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <div className="tv-wall-shell" data-testid="gate-tv-wall">
+        <header className="tv-topbar">
+          <HStack gap={3} vAlign="center" wrap="wrap">
+            <span className="tv-gate-id">{normalizedGate}</span>
+            <Badge variant="blue" label={humanGateLabel(normalizedGate)} />
+            <Badge variant={posture.variant} label={posture.label} />
+            {token?.startsWith("afsk1.") && (
+              <Badge variant="cyan" label="WALL KIOSK SCOPED AUTH" />
             )}
-          </div>
+          </HStack>
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <HStack gap={1} vAlign="center">
+              <StatusDot
+                variant={wsStatus === "ONLINE" ? "success" : "warning"}
+                isPulsing={wsStatus === "ONLINE"}
+                label={wsStatus}
+              />
+              <Badge
+                variant={wsStatus === "ONLINE" ? "green" : "yellow"}
+                label={wsStatus === "ONLINE" ? "LINK ONLINE" : "RECONNECTING"}
+              />
+            </HStack>
+            <Badge variant="neutral" label={istClock} />
+            <Badge
+              variant="neutral"
+              label={`Updated: ${formatIstTimestamp(lastUpdated)}`}
+            />
+            {onExitWall && (
+              <Button
+                size="sm"
+                variant="secondary"
+                label="Operator Console"
+                onClick={onExitWall}
+              />
+            )}
+          </HStack>
+        </header>
 
-          {vehicleBanner ? (
-            <>
-              <div
+        {snapshotError && (
+          <Banner status="error" title={snapshotError} collapsible={false} />
+        )}
+
+        <section
+          className={`tv-status-banner ${tierCssClass(activeTier)}`}
+          aria-live="polite"
+        >
+          <div>
+            <h1 className="tv-banner-headline">
+              {activeTier} — {tierDisplayHeadline(activeTier)}
+            </h1>
+            <p className="tv-banner-sub">{activeHeadline}</p>
+          </div>
+          {lastBannerKind === "VEHICLE" &&
+            vehicleBanner?.sentry_halt_required && (
+              <Badge variant="red" label="SENTRY HALT MANDATORY" />
+            )}
+        </section>
+
+        {anyBaCheckRequired && (
+          <div className="tv-ba-flash" role="alert">
+            [BA CHECK REQUIRED] — SENTRY BREATHALYZER SCREENING MANDATORY
+          </div>
+        )}
+
+        {latestAlert && (
+          <Banner
+            status="error"
+            collapsible={false}
+            title={`WATCHDOG ALERT (${latestAlert.alert_kind}): ${latestAlert.subject_code} ${latestAlert.subject_display_name}`}
+            description={latestAlert.detail_message}
+          />
+        )}
+
+        <main className="tv-main-grid">
+          <section
+            className="tv-panel"
+            aria-label="Vehicle ANPR and Certificate Matrix"
+          >
+            <HStack hAlign="between" vAlign="center" wrap="wrap">
+              <Text weight="bold" size="lg">
+                Vehicle ANPR &amp; 5-Certificate Matrix
+              </Text>
+              {vehicleBanner && (
+                <Badge
+                  variant={tierBadgeVariant(vehicleBanner.alert_tier)}
+                  label={
+                    PLATE_FORMAT_LABELS[vehicleBanner.plate_format] ??
+                    vehicleBanner.plate_format
+                  }
+                />
+              )}
+            </HStack>
+
+            {vehicleBanner ? (
+              <VStack gap={3}>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+                  <div
+                    className="tv-plate-display"
+                    data-testid="tv-plate-display"
+                  >
+                    {vehicleBanner.plate_display}
+                  </div>
+                  <VStack gap={1.5}>
+                    <HStack gap={2} wrap="wrap">
+                      {vehicleBanner.vehicle_pass_code && (
+                        <Badge
+                          variant="cyan"
+                          label={vehicleBanner.vehicle_pass_code}
+                        />
+                      )}
+                      <Badge
+                        variant={
+                          vehicleBanner.movement_decision === "DUPLICATE_IGNORED"
+                            ? "yellow"
+                            : vehicleBanner.sentry_halt_required
+                              ? "red"
+                              : "green"
+                        }
+                        label={movementBadgeText(
+                          vehicleBanner.movement_decision,
+                          vehicleBanner.resulting_presence
+                        )}
+                      />
+                    </HStack>
+                    <Text size="xl" weight="bold">
+                      {vehicleBanner.owner_summary ??
+                        "Unregistered / Unknown Owner"}
+                    </Text>
+                    <Text type="supporting" color="secondary">
+                      Reason:{" "}
+                      <Text type="code">{vehicleBanner.primary_reason}</Text> ·{" "}
+                      {formatIstTimestamp(vehicleBanner.scanned_at)}
+                    </Text>
+                  </VStack>
+                </HStack>
+
+                <div className="tv-cert-grid" data-testid="tv-cert-grid">
+                  {ALL_VEHICLE_DOCS.map((docKind) => {
+                    const cert = certByKind.get(docKind);
+                    const certTier: ComplianceAlertTier = cert
+                      ? cert.tier
+                      : "RED";
+                    return (
+                      <div
+                        key={docKind}
+                        className={`tv-cert-card ${tierCssClass(certTier)}`}
+                        data-testid={`cert-card-${docKind}`}
+                      >
+                        <HStack hAlign="between" vAlign="center" gap={1}>
+                          <Text weight="bold" size="sm">
+                            {DOC_DISPLAY_LABELS[docKind]}
+                          </Text>
+                          <Badge
+                            variant={tierBadgeVariant(certTier)}
+                            label={certTier}
+                          />
+                        </HStack>
+                        <Text type="code" weight="bold">
+                          {cert?.is_exempt
+                            ? "MILITARY EXEMPT"
+                            : cert?.expiry_date ?? "NO RECORD"}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {formatDaysBadge(cert)}
+                        </Text>
+                      </div>
+                    );
+                  })}
+                </div>
+              </VStack>
+            ) : (
+              <Text color="secondary">
+                No vehicle ANPR scan recorded yet on{" "}
+                {humanGateLabel(normalizedGate)}.
+              </Text>
+            )}
+          </section>
+
+          <section
+            className="tv-panel"
+            aria-label="Personnel Biometric Gate Feed"
+          >
+            <HStack hAlign="between" vAlign="center" wrap="wrap">
+              <Text weight="bold" size="lg">
+                Live Personnel Biometric Lane
+              </Text>
+              {personnelBanner && (
+                <Badge
+                  variant={tierBadgeVariant(personnelBanner.alert_tier)}
+                  label={movementBadgeText(
+                    personnelBanner.decision,
+                    personnelBanner.resulting_presence
+                  )}
+                />
+              )}
+            </HStack>
+
+            {personnelBanner ? (
+              <VStack
+                gap={2}
+                padding={3}
                 style={{
-                  display: "flex",
-                  flexWrap: "wrap",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: "0.9rem",
+                  background: "#060b16",
+                  border: "1px solid #334155",
+                  borderRadius: "0.65rem",
                 }}
               >
-                <div className="tv-plate-display" data-testid="tv-plate-display">
-                  {vehicleBanner.plate_display}
-                </div>
-                <div style={{ display: "flex", flexDirection: "column", gap: "0.45rem" }}>
-                  <div className="row-actions">
-                    {vehicleBanner.vehicle_pass_code && (
-                      <span className="badge badge-sky mono">
-                        {vehicleBanner.vehicle_pass_code}
-                      </span>
-                    )}
-                    <span
-                      className={
-                        vehicleBanner.movement_decision === "DUPLICATE_IGNORED"
-                          ? "badge badge-yellow"
-                          : vehicleBanner.sentry_halt_required
-                            ? "badge badge-red"
-                            : "badge badge-green"
-                      }
-                    >
-                      {movementBadgeText(
-                        vehicleBanner.movement_decision,
-                        vehicleBanner.resulting_presence
-                      )}
-                    </span>
-                  </div>
-                  <div style={{ fontSize: "1.05rem", fontWeight: 700 }}>
-                    {vehicleBanner.owner_summary ?? "Unregistered / Unknown Owner"}
-                  </div>
-                  <div style={{ fontSize: "0.86rem", color: "var(--text-muted)" }}>
-                    Reason: <span className="mono">{vehicleBanner.primary_reason}</span> ·{" "}
-                    {formatIstTimestamp(vehicleBanner.scanned_at)}
-                  </div>
-                </div>
-              </div>
-
-              <div className="tv-cert-grid" data-testid="tv-cert-grid">
-                {ALL_VEHICLE_DOCS.map((docKind) => {
-                  const cert = certByKind.get(docKind);
-                  const certTier: ComplianceAlertTier = cert ? cert.tier : "RED";
-                  return (
-                    <div
-                      key={docKind}
-                      className={`tv-cert-card ${tierCssClass(certTier)}`}
-                      data-testid={`cert-card-${docKind}`}
-                    >
-                      <div
-                        style={{
-                          display: "flex",
-                          justifyContent: "space-between",
-                          alignItems: "center",
-                          gap: "0.35rem",
-                        }}
-                      >
-                        <strong style={{ fontSize: "0.82rem" }}>
-                          {DOC_DISPLAY_LABELS[docKind]}
-                        </strong>
-                        <span className={tierBadgeClass(certTier)}>{certTier}</span>
-                      </div>
-                      <div className="mono" style={{ fontSize: "0.84rem" }}>
-                        {cert?.is_exempt
-                          ? "MILITARY EXEMPT"
-                          : cert?.expiry_date ?? "NO RECORD"}
-                      </div>
-                      <div style={{ fontSize: "0.78rem", color: "var(--text-secondary)" }}>
-                        {formatDaysBadge(cert)}
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </>
-          ) : (
-            <div style={{ color: "var(--text-muted)", padding: "1.25rem 0" }}>
-              No vehicle ANPR scan recorded yet on {normalizedGate}.
-            </div>
-          )}
-        </section>
-
-        {/* Live Personnel Biometric Feed */}
-        <section className="tv-panel" aria-label="Personnel Biometric Gate Feed">
-          <div className="card-header" style={{ marginBottom: 0 }}>
-            <h2 className="card-title">Live Personnel Biometric Punch</h2>
-            {personnelBanner && (
-              <span className={tierBadgeClass(personnelBanner.alert_tier)}>
-                {movementBadgeText(
-                  personnelBanner.decision,
-                  personnelBanner.resulting_presence
-                )}
-              </span>
+                <HStack hAlign="between" vAlign="center" wrap="wrap">
+                  <Text type="code" size="2xl" weight="bold">
+                    {personnelBanner.display_pass_code}
+                  </Text>
+                  <Badge
+                    variant="neutral"
+                    label={personnelBanner.device_display_name}
+                  />
+                </HStack>
+                <Text size="xl" weight="bold">
+                  {personnelBanner.rank_or_title
+                    ? `${personnelBanner.rank_or_title} `
+                    : ""}
+                  {personnelBanner.full_name}
+                </Text>
+                <HStack gap={1.5} wrap="wrap">
+                  <Badge
+                    variant="blue"
+                    label={humanCategoryLabel(personnelBanner.category)}
+                  />
+                  {personnelBanner.unit_or_org && (
+                    <Badge
+                      variant="neutral"
+                      label={personnelBanner.unit_or_org}
+                    />
+                  )}
+                  {personnelBanner.ba_check_prompt_required && (
+                    <Badge variant="red" label="[BA CHECK REQUIRED]" />
+                  )}
+                </HStack>
+                <Text type="supporting" color="secondary">
+                  Outcome:{" "}
+                  {PUNCH_DECISION_LABELS[personnelBanner.decision] ??
+                    personnelBanner.decision}{" "}
+                  · {formatIstTimestamp(personnelBanner.event_time)}
+                </Text>
+              </VStack>
+            ) : (
+              <Text color="secondary">
+                No personnel biometric scan recorded yet on{" "}
+                {humanGateLabel(normalizedGate)}.
+              </Text>
             )}
-          </div>
 
-          {personnelBanner ? (
-            <div
-              style={{
-                display: "flex",
-                flexDirection: "column",
-                gap: "0.75rem",
-                background: "#060b16",
-                border: "1px solid var(--border-strong)",
-                borderRadius: "0.65rem",
-                padding: "1rem",
-              }}
-            >
-              <div className="row-actions" style={{ justifyContent: "space-between" }}>
-                <span className="mono" style={{ fontSize: "1.45rem", fontWeight: 900 }}>
-                  {personnelBanner.display_pass_code}
-                </span>
-                <span className="badge badge-neutral">
-                  {personnelBanner.device_display_name}
-                </span>
-              </div>
-              <div style={{ fontSize: "1.35rem", fontWeight: 800 }}>
-                {personnelBanner.rank_or_title
-                  ? `${personnelBanner.rank_or_title} `
-                  : ""}
-                {personnelBanner.full_name}
-              </div>
-              <div className="row-actions">
-                <span className="badge badge-sky">{personnelBanner.category}</span>
-                {personnelBanner.unit_or_org && (
-                  <span className="badge badge-neutral">
-                    {personnelBanner.unit_or_org}
-                  </span>
-                )}
-                {personnelBanner.ba_check_prompt_required && (
-                  <span className="badge badge-red">[BA CHECK REQUIRED]</span>
-                )}
-              </div>
-              <div style={{ fontSize: "0.85rem", color: "var(--text-muted)" }}>
-                Decision: <span className="mono">{personnelBanner.decision}</span> ·{" "}
-                {formatIstTimestamp(personnelBanner.event_time)}
-              </div>
-            </div>
-          ) : (
-            <div style={{ color: "var(--text-muted)", padding: "1.25rem 0" }}>
-              No personnel biometric scan recorded yet on {normalizedGate}.
-            </div>
-          )}
-
-          <div>
-            <h3 className="stat-label" style={{ marginBottom: "0.45rem" }}>
-              Recent Gate Stream ({recentEvents.length})
-            </h3>
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.35rem" }}>
-              {recentEvents.map((ev) => (
-                <div
-                  key={ev.event_id}
-                  style={{
-                    fontSize: "0.8rem",
-                    padding: "0.4rem 0.6rem",
-                    background: "#070c17",
-                    border: "1px solid var(--border-subtle)",
-                    borderRadius: "0.4rem",
-                    display: "flex",
-                    justifyContent: "space-between",
-                    gap: "0.5rem",
-                  }}
-                >
-                  <span>
-                    {ev.vehicle_banner
-                      ? ev.vehicle_banner.headline_banner
-                      : ev.personnel_banner
-                        ? ev.personnel_banner.headline_text
-                        : ev.event_kind}
-                  </span>
-                  <span className="mono" style={{ color: "var(--text-muted)" }}>
-                    {formatIstTimestamp(ev.emitted_at)}
-                  </span>
-                </div>
-              ))}
-            </div>
-          </div>
-        </section>
-      </main>
-    </div>
+            <VStack gap={1.5}>
+              <Text type="supporting" weight="bold">
+                RECENT LANE STREAM ({recentEvents.length})
+              </Text>
+              <VStack gap={1}>
+                {recentEvents.map((ev) => (
+                  <HStack
+                    key={ev.event_id}
+                    hAlign="between"
+                    vAlign="center"
+                    gap={2}
+                    padding={2}
+                    style={{
+                      background: "#070c17",
+                      border: "1px solid #263650",
+                      borderRadius: "0.4rem",
+                    }}
+                  >
+                    <Text size="sm" maxLines={1}>
+                      {ev.vehicle_banner
+                        ? ev.vehicle_banner.headline_banner
+                        : ev.personnel_banner
+                          ? ev.personnel_banner.headline_text
+                          : ev.event_kind}
+                    </Text>
+                    <Text type="code" size="xsm" color="secondary">
+                      {formatIstTimestamp(ev.emitted_at)}
+                    </Text>
+                  </HStack>
+                ))}
+              </VStack>
+            </VStack>
+          </section>
+        </main>
+      </div>
+    </Theme>
   );
 }

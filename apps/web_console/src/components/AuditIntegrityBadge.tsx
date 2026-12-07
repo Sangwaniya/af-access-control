@@ -1,6 +1,11 @@
 import { useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { HStack } from "@astryxdesign/core/HStack";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { ApiError, apiRequest } from "../api/client";
 import type { AuditChainVerifyResponse } from "../api/types";
+import { ShieldIcon } from "./Icons";
 
 interface AuditIntegrityBadgeProps {
   token?: string | null;
@@ -40,40 +45,47 @@ export function AuditIntegrityBadge({
 
   if (!canVerify) {
     return (
-      <span className="badge badge-neutral" title="Restricted to Command/Authorizer/Admin">
-        SHA-256 Ledger: Restricted
-      </span>
+      <Badge
+        variant="neutral"
+        label="SHA-256 Ledger: Restricted"
+        icon={<ShieldIcon width={14} height={14} />}
+      />
     );
   }
 
-  let badgeClass = "badge badge-sky";
-  let label = "Verify SHA-256 Audit Chain";
-  if (status) {
-    if (status.valid) {
-      badgeClass = "badge badge-green";
-      label = `Chain Valid (${status.checked_count} entries)`;
-    } else {
-      badgeClass = "badge badge-red";
-      label = `Chain Broken at Seq #${status.corrupted_seq_no ?? "?"}`;
-    }
+  let buttonLabel = "Verify SHA-256 Audit Chain";
+  if (loading) {
+    buttonLabel = "Verifying SHA-256...";
+  } else if (status) {
+    buttonLabel = status.valid
+      ? `Chain Valid (${status.checked_count} entries)`
+      : `Chain Broken at Seq #${status.corrupted_seq_no ?? "?"}`;
   }
 
   return (
-    <div className="row-actions">
-      <button
-        type="button"
-        className="btn btn-secondary btn-sm"
+    <HStack gap={2} vAlign="center" wrap="wrap">
+      <Button
+        size="sm"
+        variant="secondary"
+        isLoading={loading}
+        isDisabled={loading}
+        label={buttonLabel}
+        icon={<ShieldIcon width={14} height={14} />}
         onClick={() => void handleVerify()}
-        disabled={loading}
-      >
-        {loading ? "Verifying SHA-256..." : label}
-      </button>
+      />
       {status && (
-        <span className={badgeClass}>
-          {status.valid ? "SHA-256 INTACT" : "TAMPER ALERT"}
-        </span>
+        <HStack gap={1} vAlign="center">
+          <StatusDot
+            variant={status.valid ? "success" : "error"}
+            label={status.valid ? "Audit chain intact" : "Tamper alert"}
+          />
+          <Badge
+            variant={status.valid ? "green" : "red"}
+            label={status.valid ? "SHA-256 INTACT" : "TAMPER ALERT"}
+          />
+        </HStack>
       )}
-      {errorMsg && <span className="badge badge-red">{errorMsg}</span>}
-    </div>
+      {errorMsg && <Badge variant="red" label={errorMsg} />}
+    </HStack>
   );
 }

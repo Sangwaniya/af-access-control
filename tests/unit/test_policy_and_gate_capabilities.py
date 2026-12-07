@@ -904,7 +904,7 @@ async def test_gate_self_upgrade_degrade_auto_restore_and_tarang_shakti(
         )
         assert r_deg_bad.status_code == 422
 
-    restore_ts = datetime.now(UTC) + timedelta(hours=36)
+    restore_ts = datetime.now(UTC) + timedelta(hours=48)
     t_deg = await _mint_ticket(client, admin_hdrs, action=APPROVER_ACTION_POLICY_GOVERNANCE)
     r_deg = await client.put(
         "/api/v1/policies/gates/G5_TECH/capabilities",

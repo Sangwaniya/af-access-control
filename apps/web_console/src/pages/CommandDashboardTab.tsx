@@ -1,36 +1,90 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { DateInput } from "@astryxdesign/core/DateInput";
+import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import {
-  ApiError,
-  apiRequest,
-  apiRequestText,
-  formatIstTimestamp,
-} from "../api/client";
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest, apiRequestText, formatIstTimestamp } from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
   type CommandLogSearchItem,
   type DailyInOutReportResponse,
   type EnteredNotExitedItem,
+  type IdentityDetailResponse,
   type LivePresenceSummaryResponse,
   type OperatorMeResponse,
   type PunchDecision,
+  type VehicleDetailResponse,
+  type VisitorPassResponse,
   type WatchdogAlertResponse,
 } from "../api/types";
-import { AuditIntegrityBadge } from "../components/AuditIntegrityBadge";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { DownloadIcon, RefreshIcon, TvIcon } from "../components/Icons";
+import {
+  humanCategoryLabel,
+  humanGateLabel,
+  PUNCH_DECISION_LABELS,
+  toIsoDateString,
+  VERIFY_METHOD_LABELS,
+  WATCHDOG_KIND_LABELS,
+} from "../utils/humanLabels";
 
 interface CommandDashboardTabProps {
   me: OperatorMeResponse;
   token: string;
   manualCheckoutRequiresTicket: boolean;
+  refreshSignal?: number;
   onOpenWall: (gateId: string) => void;
+  onInspectEntity: (entity: InspectedEntity) => void;
 }
+
+type InsideFilterTab =
+  | "EXTERNAL_STAFF"
+  | "OVERSTAYS"
+  | "ALL_INSIDE"
+  | "VISITORS"
+  | "VEHICLES";
+
+const PROPORTION_COLORS = [
+  "#38bdf8",
+  "#10b981",
+  "#f59e0b",
+  "#a78bfa",
+  "#f472b6",
+  "#fb7185",
+];
 
 export function CommandDashboardTab({
   me,
   token,
   manualCheckoutRequiresTicket,
+  refreshSignal = 0,
   onOpenWall,
+  onInspectEntity,
 }: CommandDashboardTabProps) {
   const [summary, setSummary] = useState<LivePresenceSummaryResponse | null>(null);
   const [insideRows, setInsideRows] = useState<EnteredNotExitedItem[]>([]);
@@ -40,8 +94,8 @@ export function CommandDashboardTab({
   );
   const [logItems, setLogItems] = useState<CommandLogSearchItem[]>([]);
 
-  const [excludeResidents, setExcludeResidents] = useState(true);
-  const [overstayOnly, setOverstayOnly] = useState(false);
+  const [insideFilter, setInsideFilter] =
+    useState<InsideFilterTab>("EXTERNAL_STAFF");
   const [reportDate, setReportDate] = useState<string>("");
 
   const [searchName, setSearchName] = useState("");
@@ -78,10 +132,8 @@ export function CommandDashboardTab({
       me.role === "COMMAND_VIEWER") &&
     me.effective_capabilities.includes("EXPORT_EVACUATION_AND_DAILY_REPORTS");
 
-  const canVerifyAudit =
-    me.role === "MASTER_ADMIN" ||
-    me.role === "PASS_AUTHORIZER" ||
-    me.role === "COMMAND_VIEWER";
+  const excludeResidents = insideFilter !== "ALL_INSIDE";
+  const overstayOnly = insideFilter === "OVERSTAYS";
 
   const loadCommandData = useCallback(async () => {
     setLoading(true);
@@ -131,9 +183,7 @@ export function CommandDashboardTab({
       setDailyReport(dailyResp);
       setLogItems(logsResp);
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Failed to load command telemetry"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to load command telemetry"));
     } finally {
       setLoading(false);
     }
@@ -150,7 +200,58 @@ export function CommandDashboardTab({
 
   useEffect(() => {
     void loadCommandData();
-  }, [loadCommandData]);
+  }, [loadCommandData, refreshSignal]);
+
+  const filteredInsideRows = useMemo(() => {
+    if (insideFilter === "VISITORS") {
+      return insideRows.filter((r) => r.subject_kind === "VISITOR_PASS");
+    }
+    if (insideFilter === "VEHICLES") {
+      return insideRows.filter((r) => r.subject_kind === "VEHICLE");
+    }
+    return insideRows;
+  }, [insideFilter, insideRows]);
+
+  const categoryBreakdown = useMemo(() => {
+    if (!summary) return [];
+    const entries = Object.entries(summary.by_category_inside).filter(
+      ([, count]) => count > 0
+    );
+    const total = entries.reduce((acc, [, count]) => acc + count, 0) || 1;
+    return entries.map(([cat, count], idx) => ({
+      cat,
+      label: humanCategoryLabel(cat),
+      count,
+      pct: Math.max(4, Math.round((count / total) * 100)),
+      color: PROPORTION_COLORS[idx % PROPORTION_COLORS.length] ?? "#38bdf8",
+    }));
+  }, [summary]);
+
+  async function openRowInspector(row: EnteredNotExitedItem) {
+    try {
+      if (row.subject_kind === "IDENTITY") {
+        const data = await apiRequest<IdentityDetailResponse>(
+          `/api/v1/identities/${row.subject_id}`,
+          { token }
+        );
+        onInspectEntity({ kind: "IDENTITY", data });
+      } else if (row.subject_kind === "VISITOR_PASS") {
+        const data = await apiRequest<VisitorPassResponse>(
+          `/api/v1/visitors/passes/${row.subject_id}`,
+          { token }
+        );
+        onInspectEntity({ kind: "VISITOR_PASS", data });
+      } else {
+        const data = await apiRequest<VehicleDetailResponse>(
+          `/api/v1/vehicles/${row.subject_id}`,
+          { token }
+        );
+        onInspectEntity({ kind: "VEHICLE", data });
+      }
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to open entity inspector"));
+    }
+  }
 
   async function executeManualCheckout(
     ticket?: string,
@@ -177,15 +278,13 @@ export function CommandDashboardTab({
         },
       });
       setStatusMsg(
-        `Checked out ${resp.identifier_code} (${resp.resulting_state}) at ${checkoutGate}`
+        `Checked out ${resp.identifier_code} (${resp.resulting_state}) at ${humanGateLabel(checkoutGate)}`
       );
       setCheckoutTarget(null);
       setPendingTicketModal(false);
       await loadCommandData();
     } catch (err) {
-      const msg =
-        err instanceof ApiError ? err.detail : "Manual checkout failed";
-      setErrorMsg(msg);
+      setErrorMsg(formatOperatorError(err, "Manual checkout failed"));
       throw err;
     }
   }
@@ -199,13 +298,11 @@ export function CommandDashboardTab({
         { method: "POST", token, body: {} }
       );
       setStatusMsg(
-        `Watchdog sweep finished: ${created.length} new alert(s) triggered`
+        `Overstay sweep completed: ${created.length} new alert(s) raised`
       );
       await loadCommandData();
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Watchdog sweep failed"
-      );
+      setErrorMsg(formatOperatorError(err, "Watchdog sweep failed"));
     }
   }
 
@@ -224,12 +321,14 @@ export function CommandDashboardTab({
           body: { resolve: action === "resolve" },
         }
       );
-      setStatusMsg(`Watchdog alert ${action}d cleanly`);
+      setStatusMsg(
+        action === "acknowledge"
+          ? "Watchdog alert acknowledged"
+          : "Watchdog alert resolved"
+      );
       await loadCommandData();
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : `Alert ${action} failed`
-      );
+      setErrorMsg(formatOperatorError(err, `Alert ${action} failed`));
     }
   }
 
@@ -251,523 +350,671 @@ export function CommandDashboardTab({
       URL.revokeObjectURL(url);
       setStatusMsg("Evacuation Roll CSV exported locally");
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Evacuation CSV export failed"
-      );
+      setErrorMsg(formatOperatorError(err, "Evacuation CSV export failed"));
     }
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">Station Command &amp; Watchdog Center</h2>
-            <p className="topbar-subtitle">
-              Real-time base headcounts, Entered-Not-Exited ledger &amp; 55&quot; Smart TV links
-            </p>
-          </div>
-          <div className="row-actions">
-            <AuditIntegrityBadge token={token} canVerify={canVerifyAudit} />
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => onOpenWall("G2_MAIN")}
-            >
-              Launch G2_MAIN TV
-            </button>
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={() => onOpenWall("G5_TECH")}
-            >
-              Launch G5_TECH TV
-            </button>
-            {canExportReports && (
-              <button
-                type="button"
-                className="btn btn-success btn-sm"
-                onClick={() => void handleDownloadEvacuationCsv()}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>Station Command &amp; Watchdog Center</Heading>
+          <Text type="supporting" color="secondary">
+            Live base headcount, Entered-Not-Exited ledger &amp; 55&quot; Smart TV corridor links
+          </Text>
+        </VStack>
+        <HStack gap={2} wrap="wrap">
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<TvIcon width={14} height={14} />}
+            label="Launch Main Gate TV"
+            onClick={() => onOpenWall("G2_MAIN")}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<TvIcon width={14} height={14} />}
+            label="Launch Tech Gate TV"
+            onClick={() => onOpenWall("G5_TECH")}
+          />
+          {canExportReports && (
+            <Button
+              size="sm"
+              variant="primary"
+              icon={<DownloadIcon width={14} height={14} />}
+              label="Download Evacuation Roll CSV"
+              onClick={() => void handleDownloadEvacuationCsv()}
+            />
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            isLoading={loading}
+            label={loading ? "Refreshing..." : "Refresh"}
+            onClick={() => void loadCommandData()}
+          />
+        </HStack>
+      </HStack>
+
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
+
+      {summary && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Grid columns={{ minWidth: 210 }} gap={3}>
+              <Card padding={3} variant="muted">
+                <VStack gap={1}>
+                  <Text type="supporting" weight="bold">
+                    TOTAL INSIDE BASE
+                  </Text>
+                  <Heading level={2}>{summary.total_identities_inside}</Heading>
+                  <Text type="supporting" color="secondary">
+                    {summary.quarter_residents_inside} Quarter Residents ·{" "}
+                    {summary.outside_workers_inside} External Staff
+                  </Text>
+                </VStack>
+              </Card>
+
+              <Card padding={3} variant="muted">
+                <VStack gap={1}>
+                  <Text type="supporting" weight="bold">
+                    EXTERNAL WORKERS &amp; STAFF
+                  </Text>
+                  <Heading level={2}>{summary.outside_workers_inside}</Heading>
+                  <Text type="supporting" color="secondary">
+                    Contractors, Domestic &amp; Civil Enclave Inside
+                  </Text>
+                </VStack>
+              </Card>
+
+              <Card padding={3} variant="muted">
+                <VStack gap={1}>
+                  <Text type="supporting" weight="bold">
+                    ACTIVE VISITORS BY ZONE
+                  </Text>
+                  <Heading level={2}>{summary.active_visitors_inside}</Heading>
+                  <HStack gap={1} wrap="wrap">
+                    <Badge
+                      variant="green"
+                      label={`Domestic: ${summary.visitors_by_zone.DOMESTIC_GREEN ?? 0}`}
+                    />
+                    <Badge
+                      variant="yellow"
+                      label={`School: ${summary.visitors_by_zone.SCHOOL_AMBER ?? 0}`}
+                    />
+                    <Badge
+                      variant="red"
+                      label={`Tech Red: ${summary.visitors_by_zone.TECHNICAL_RED ?? 0}`}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+
+              <Card
+                padding={3}
+                variant={summary.critical_watchdog_alerts > 0 ? "red" : "muted"}
               >
-                Export Evacuation Roll CSV
-              </button>
+                <VStack gap={1}>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" weight="bold">
+                      VEHICLES &amp; WATCHDOG ALERTS
+                    </Text>
+                    <StatusDot
+                      variant={
+                        summary.critical_watchdog_alerts > 0
+                          ? "error"
+                          : summary.open_watchdog_alerts > 0
+                            ? "warning"
+                            : "success"
+                      }
+                      isPulsing={summary.critical_watchdog_alerts > 0}
+                      label="Watchdog status"
+                    />
+                  </HStack>
+                  <Heading level={2}>
+                    {summary.vehicles_inside} Vehicles ·{" "}
+                    {summary.open_watchdog_alerts} Alerts
+                  </Heading>
+                  <Text type="supporting" color="secondary">
+                    {summary.critical_watchdog_alerts} Critical Overstays
+                  </Text>
+                </VStack>
+              </Card>
+            </Grid>
+
+            {categoryBreakdown.length > 0 && (
+              <VStack gap={1.5}>
+                <Text type="supporting" weight="semibold">
+                  On-Base Category Composition
+                </Text>
+                <div className="afs-prop-bar" aria-label="On-base breakdown">
+                  {categoryBreakdown.map((seg) => (
+                    <div
+                      key={seg.cat}
+                      className="afs-prop-seg"
+                      style={{
+                        width: `${seg.pct}%`,
+                        backgroundColor: seg.color,
+                      }}
+                      title={`${seg.label}: ${seg.count}`}
+                    />
+                  ))}
+                </div>
+                <HStack gap={2} wrap="wrap">
+                  {categoryBreakdown.map((seg) => (
+                    <Badge
+                      key={seg.cat}
+                      variant="neutral"
+                      label={`${seg.label}: ${seg.count}`}
+                    />
+                  ))}
+                </HStack>
+              </VStack>
             )}
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() => void loadCommandData()}
-              disabled={loading}
-            >
-              {loading ? "Refreshing..." : "Refresh"}
-            </button>
-          </div>
-        </div>
-
-        {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-        {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
-
-        {summary && (
-          <div className="grid-4" style={{ marginTop: "0.75rem" }}>
-            <div className="stat-card">
-              <div className="stat-label">Identities Inside</div>
-              <div className="stat-value">{summary.total_identities_inside}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Outside Workers Inside</div>
-              <div className="stat-value">{summary.outside_workers_inside}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Active Visitors Inside</div>
-              <div className="stat-value">{summary.active_visitors_inside}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Vehicles Inside</div>
-              <div className="stat-value">{summary.vehicles_inside}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Quarter Residents Inside</div>
-              <div className="stat-value">{summary.quarter_residents_inside}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Open Watchdog Alerts</div>
-              <div className="stat-value">{summary.open_watchdog_alerts}</div>
-            </div>
-            <div className="stat-card">
-              <div className="stat-label">Critical Alerts</div>
-              <div
-                className="stat-value"
-                style={{
-                  color:
-                    summary.critical_watchdog_alerts > 0
-                      ? "var(--tier-red-bright)"
-                      : "var(--tier-green-bright)",
-                }}
-              >
-                {summary.critical_watchdog_alerts}
-              </div>
-            </div>
-          </div>
-        )}
-      </div>
+          </VStack>
+        </Card>
+      )}
 
       {/* Entered But Not Exited */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">Entered But Not Exited ({insideRows.length})</h3>
-          <div className="row-actions">
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={excludeResidents}
-                onChange={(e) => setExcludeResidents(e.target.checked)}
+      <Card padding={4}>
+        <VStack gap={3}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <Heading level={3}>
+              Entered But Not Exited ({filteredInsideRows.length})
+            </Heading>
+            <SegmentedControl
+              label="Filter On-Base Subjects"
+              size="sm"
+              value={insideFilter}
+              onChange={(v) => setInsideFilter(v as InsideFilterTab)}
+            >
+              <SegmentedControlItem
+                value="OVERSTAYS"
+                label="Overstays Only"
               />
-              Exclude Quarter Residents
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={overstayOnly}
-                onChange={(e) => setOverstayOnly(e.target.checked)}
+              <SegmentedControlItem
+                value="EXTERNAL_STAFF"
+                label="External Staff Inside"
               />
-              Overstay Only
-            </label>
-          </div>
-        </div>
+              <SegmentedControlItem
+                value="ALL_INSIDE"
+                label="All Residents & Staff"
+              />
+              <SegmentedControlItem
+                value="VISITORS"
+                label="Active Visitors"
+              />
+              <SegmentedControlItem
+                value="VEHICLES"
+                label="Vehicles"
+              />
+            </SegmentedControl>
+          </HStack>
 
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Kind</th>
-                <th>Pass / Plate</th>
-                <th>Name</th>
-                <th>Category / Zone</th>
-                <th>Unit / Host</th>
-                <th>Gate</th>
-                <th>Duration</th>
-                <th>Approved By</th>
-                <th>Action</th>
-              </tr>
-            </thead>
-            <tbody>
-              {insideRows.length === 0 ? (
-                <tr>
-                  <td colSpan={9} style={{ color: "var(--text-muted)" }}>
-                    No matching subjects currently awaiting exit.
-                  </td>
-                </tr>
+          <Table density="compact" hasHover>
+            <TableHeader>
+              <TableRow>
+                <TableHeaderCell>Subject</TableHeaderCell>
+                <TableHeaderCell>Pass / Plate</TableHeaderCell>
+                <TableHeaderCell>Category / Zone</TableHeaderCell>
+                <TableHeaderCell>Unit / Host</TableHeaderCell>
+                <TableHeaderCell>Entry Gate</TableHeaderCell>
+                <TableHeaderCell>Time Inside</TableHeaderCell>
+                <TableHeaderCell>Approved By</TableHeaderCell>
+                <TableHeaderCell>Actions</TableHeaderCell>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {filteredInsideRows.length === 0 ? (
+                <TableRow>
+                  <TableCell>
+                    <Text color="secondary">
+                      No matching subjects currently awaiting exit.
+                    </Text>
+                  </TableCell>
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                </TableRow>
               ) : (
-                insideRows.map((row) => (
-                  <tr key={`${row.subject_kind}-${row.subject_id}`}>
-                    <td>
-                      <span className="badge badge-neutral">{row.subject_kind}</span>
-                    </td>
-                    <td className="mono">{row.identifier_code}</td>
-                    <td>{row.display_name}</td>
-                    <td>{row.category_or_zone}</td>
-                    <td>{row.unit_or_host ?? "—"}</td>
-                    <td className="mono">{row.gate_id}</td>
-                    <td>
-                      <span
-                        className={
-                          row.is_overstay ? "badge badge-red" : "badge badge-green"
-                        }
-                      >
-                        {row.duration_inside_minutes}m
-                        {row.is_overstay ? " OVERSTAY" : ""}
-                      </span>
-                    </td>
-                    <td>{row.approved_by_summary}</td>
-                    <td>
-                      {canManualCheckout ? (
-                        <button
-                          type="button"
-                          className="btn btn-warning btn-sm"
-                          onClick={() => {
-                            setCheckoutTarget(row);
-                            setCheckoutGate(row.gate_id || "G2_MAIN");
-                          }}
-                        >
-                          Manual Checkout
-                        </button>
-                      ) : (
-                        <span className="badge badge-neutral">View Only</span>
-                      )}
-                    </td>
-                  </tr>
+                filteredInsideRows.map((row) => (
+                  <TableRow key={`${row.subject_kind}-${row.subject_id}`}>
+                    <TableCell>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label={row.display_name}
+                        onClick={() => void openRowInspector(row)}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <Text type="code" weight="bold">
+                        {row.identifier_code}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        variant="neutral"
+                        label={humanCategoryLabel(row.category_or_zone)}
+                      />
+                    </TableCell>
+                    <TableCell>{row.unit_or_host ?? "—"}</TableCell>
+                    <TableCell>{humanGateLabel(row.gate_id)}</TableCell>
+                    <TableCell>
+                      <Badge
+                        variant={row.is_overstay ? "red" : "green"}
+                        label={`${row.duration_inside_minutes}m${row.is_overstay ? " OVERSTAY" : ""}`}
+                      />
+                    </TableCell>
+                    <TableCell>{row.approved_by_summary}</TableCell>
+                    <TableCell>
+                      <HStack gap={1.5}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          label="Inspect"
+                          onClick={() => void openRowInspector(row)}
+                        />
+                        {canManualCheckout && (
+                          <Button
+                            size="sm"
+                            variant="primary"
+                            label="Manual Checkout"
+                            onClick={() => {
+                              setCheckoutTarget(row);
+                              setCheckoutGate(row.gate_id || "G2_MAIN");
+                            }}
+                          />
+                        )}
+                      </HStack>
+                    </TableCell>
+                  </TableRow>
                 ))
               )}
-            </tbody>
-          </table>
-        </div>
+            </TableBody>
+          </Table>
+        </VStack>
+      </Card>
 
-        {checkoutTarget && (
-          <div
-            className="card"
-            style={{ marginTop: "0.9rem", borderColor: "var(--tier-yellow-bright)" }}
-          >
-            <div className="card-header">
-              <h4 className="card-title">
-                Manual Workstation Checkout: {checkoutTarget.identifier_code} (
-                {checkoutTarget.display_name})
-              </h4>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setCheckoutTarget(null)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="form-grid">
-              <div className="field-group">
-                <label htmlFor="manual-checkout-gate">Exit Gate</label>
-                <select
-                  id="manual-checkout-gate"
-                  className="select mono"
-                  value={checkoutGate}
-                  onChange={(e) => setCheckoutGate(e.target.value)}
-                >
-                  {STATION_GATES.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field-group">
-                <label htmlFor="manual-checkout-reason">Audit Reason (DPDP-Safe)</label>
-                <input
-                  id="manual-checkout-reason"
-                  className="input"
-                  value={checkoutReason}
-                  onChange={(e) => setCheckoutReason(e.target.value)}
+      {/* Watchdog Alerts & Daily IST Summary */}
+      <Grid columns={{ minWidth: 400 }} gap={4}>
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <Heading level={3}>Overstay &amp; Late-Exit Watchdog Alerts</Heading>
+              {canWatchdog && (
+                <Button
+                  size="sm"
+                  variant="destructive"
+                  label="Run Watchdog Sweep"
+                  onClick={() => void handleRunSweep()}
                 />
-              </div>
-            </div>
-            <div className="row-actions" style={{ marginTop: "0.75rem" }}>
-              <button
-                type="button"
-                className="btn btn-warning"
-                onClick={() => {
-                  if (manualCheckoutRequiresTicket) {
-                    setPendingTicketModal(true);
-                  } else {
-                    void executeManualCheckout();
-                  }
-                }}
-              >
-                {manualCheckoutRequiresTicket
-                  ? "Authorize with Biometric Stamp & Checkout"
-                  : "Confirm Manual Checkout"}
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+              )}
+            </HStack>
 
-      {/* Watchdog Alerts & Sweeps */}
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Overstay &amp; Late-Exit Watchdog Alerts</h3>
-            {canWatchdog && (
-              <button
-                type="button"
-                className="btn btn-danger btn-sm"
-                onClick={() => void handleRunSweep()}
-              >
-                Run Overstay Sweep
-              </button>
-            )}
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Subject</th>
-                  <th>Alert</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
+            <Table density="compact" hasHover>
+              <TableHeader>
+                <TableRow>
+                  <TableHeaderCell>Subject</TableHeaderCell>
+                  <TableHeaderCell>Alert</TableHeaderCell>
+                  <TableHeaderCell>Status</TableHeaderCell>
+                  <TableHeaderCell>Actions</TableHeaderCell>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {alerts.length === 0 ? (
-                  <tr>
-                    <td colSpan={4} style={{ color: "var(--text-muted)" }}>
-                      No watchdog alerts recorded.
-                    </td>
-                  </tr>
+                  <TableRow>
+                    <TableCell>
+                      <Text color="secondary">
+                        No watchdog alerts recorded.
+                      </Text>
+                    </TableCell>
+                    <TableCell />
+                    <TableCell />
+                    <TableCell />
+                  </TableRow>
                 ) : (
                   alerts.map((al) => (
-                    <tr key={al.id}>
-                      <td>
-                        <div className="mono">{al.subject_code}</div>
-                        <div style={{ fontSize: "0.78rem", color: "var(--text-muted)" }}>
-                          {al.subject_display_name} · {al.gate_id}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          className={
-                            al.severity === "CRITICAL"
-                              ? "badge badge-red"
-                              : "badge badge-yellow"
-                          }
-                        >
-                          {al.alert_kind}
-                        </span>
-                        <div style={{ fontSize: "0.78rem", marginTop: "0.2rem" }}>
-                          {al.detail_message}
-                        </div>
-                      </td>
-                      <td>
-                        <span className="badge badge-neutral">{al.status}</span>
-                      </td>
-                      <td>
+                    <TableRow key={al.id}>
+                      <TableCell>
+                        <VStack gap={0.5}>
+                          <Text type="code" weight="bold">
+                            {al.subject_code}
+                          </Text>
+                          <Text type="supporting" color="secondary">
+                            {al.subject_display_name} ·{" "}
+                            {humanGateLabel(al.gate_id)}
+                          </Text>
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <VStack gap={0.5}>
+                          <Badge
+                            variant={
+                              al.severity === "CRITICAL" ? "red" : "yellow"
+                            }
+                            label={
+                              WATCHDOG_KIND_LABELS[al.alert_kind] ??
+                              al.alert_kind
+                            }
+                          />
+                          <Text type="supporting">{al.detail_message}</Text>
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <HStack gap={1} vAlign="center">
+                          <StatusDot
+                            variant={
+                              al.status === "RESOLVED"
+                                ? "neutral"
+                                : al.status === "ACKNOWLEDGED"
+                                  ? "warning"
+                                  : "error"
+                            }
+                            label={al.status}
+                          />
+                          <Text size="sm">{al.status}</Text>
+                        </HStack>
+                      </TableCell>
+                      <TableCell>
                         {canWatchdog && al.status !== "RESOLVED" ? (
-                          <div className="row-actions">
+                          <HStack gap={1.5}>
                             {al.status === "OPEN" && (
-                              <button
-                                type="button"
-                                className="btn btn-secondary btn-sm"
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                label="Ack"
                                 onClick={() =>
                                   void handleAlertAction(al.id, "acknowledge")
                                 }
-                              >
-                                Ack
-                              </button>
+                              />
                             )}
-                            <button
-                              type="button"
-                              className="btn btn-success btn-sm"
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              label="Resolve"
                               onClick={() =>
                                 void handleAlertAction(al.id, "resolve")
                               }
-                            >
-                              Resolve
-                            </button>
-                          </div>
+                            />
+                          </HStack>
                         ) : (
-                          "—"
+                          <Text color="secondary">—</Text>
                         )}
-                      </td>
-                    </tr>
+                      </TableCell>
+                    </TableRow>
                   ))
                 )}
-              </tbody>
-            </table>
-          </div>
-        </div>
+              </TableBody>
+            </Table>
+          </VStack>
+        </Card>
 
-        {/* Daily IST Summary */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Daily IST Attendance Summary</h3>
-            <input
-              type="date"
-              className="input"
-              style={{ width: "auto" }}
-              value={reportDate}
-              onChange={(e) => setReportDate(e.target.value)}
-            />
-          </div>
-          {dailyReport && (
-            <>
-              <div className="grid-4" style={{ marginBottom: "0.85rem" }}>
-                <div className="stat-card">
-                  <div className="stat-label">IN</div>
-                  <div className="stat-value">{dailyReport.total_accepted_in}</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">OUT</div>
-                  <div className="stat-value">{dailyReport.total_accepted_out}</div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">60s Dup</div>
-                  <div className="stat-value">
-                    {dailyReport.total_duplicate_ignored}
-                  </div>
-                </div>
-                <div className="stat-card">
-                  <div className="stat-label">Denied</div>
-                  <div className="stat-value">{dailyReport.total_denied}</div>
-                </div>
-              </div>
-              <div className="table-wrap">
-                <table>
-                  <thead>
-                    <tr>
-                      <th>Unit / Org</th>
-                      <th>IN</th>
-                      <th>OUT</th>
-                      <th>Denied</th>
-                      <th>Inside</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <Heading level={3}>Daily Unit Report (IST)</Heading>
+              <DateInput
+                label="Report Date"
+                isLabelHidden
+                size="sm"
+                format="system_date"
+                presentation="native"
+                value={toIsoDateString(reportDate)}
+                onChange={(v) => setReportDate(v ?? "")}
+              />
+            </HStack>
+            {dailyReport && (
+              <>
+                <Grid columns={{ minWidth: 110 }} gap={2}>
+                  <Card padding={2} variant="muted">
+                    <Text type="supporting">IN</Text>
+                    <Heading level={3}>{dailyReport.total_accepted_in}</Heading>
+                  </Card>
+                  <Card padding={2} variant="muted">
+                    <Text type="supporting">OUT</Text>
+                    <Heading level={3}>{dailyReport.total_accepted_out}</Heading>
+                  </Card>
+                  <Card padding={2} variant="muted">
+                    <Text type="supporting">60s Dup</Text>
+                    <Heading level={3}>
+                      {dailyReport.total_duplicate_ignored}
+                    </Heading>
+                  </Card>
+                  <Card padding={2} variant="muted">
+                    <Text type="supporting">Denied</Text>
+                    <Heading level={3}>{dailyReport.total_denied}</Heading>
+                  </Card>
+                </Grid>
+                <Table density="compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Unit / Org</TableHeaderCell>
+                      <TableHeaderCell>IN</TableHeaderCell>
+                      <TableHeaderCell>OUT</TableHeaderCell>
+                      <TableHeaderCell>Denied</TableHeaderCell>
+                      <TableHeaderCell>Inside</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
                     {dailyReport.unit_breakdown.map((u) => (
-                      <tr key={u.unit_or_org}>
-                        <td>{u.unit_or_org}</td>
-                        <td className="mono">{u.accepted_in_count}</td>
-                        <td className="mono">{u.accepted_out_count}</td>
-                        <td className="mono">{u.denied_count}</td>
-                        <td className="mono">{u.currently_inside_count}</td>
-                      </tr>
+                      <TableRow key={u.unit_or_org}>
+                        <TableCell>{u.unit_or_org}</TableCell>
+                        <TableCell>
+                          <Text type="code">{u.accepted_in_count}</Text>
+                        </TableCell>
+                        <TableCell>
+                          <Text type="code">{u.accepted_out_count}</Text>
+                        </TableCell>
+                        <TableCell>
+                          <Text type="code">{u.denied_count}</Text>
+                        </TableCell>
+                        <TableCell>
+                          <Text type="code">{u.currently_inside_count}</Text>
+                        </TableCell>
+                      </TableRow>
                     ))}
-                  </tbody>
-                </table>
-              </div>
-            </>
-          )}
-        </div>
-      </div>
+                  </TableBody>
+                </Table>
+              </>
+            )}
+          </VStack>
+        </Card>
+      </Grid>
 
       {/* Multi-Parameter Gate Log Search */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">Gate Transaction Log Search</h3>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => void loadCommandData()}
-          >
-            Search Logs
-          </button>
-        </div>
-        <div className="form-grid" style={{ marginBottom: "0.85rem" }}>
-          <div className="field-group">
-            <label htmlFor="log-search-name">Name / Pass</label>
-            <input
-              id="log-search-name"
-              className="input"
+      <Card padding={4}>
+        <VStack gap={3}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <Heading level={3}>Gate Transaction Log Search</Heading>
+            <Button
+              size="sm"
+              variant="secondary"
+              icon="search"
+              label="Search Logs"
+              onClick={() => void loadCommandData()}
+            />
+          </HStack>
+          <Grid columns={{ minWidth: 190 }} gap={2}>
+            <TextInput
+              label="Name / Pass"
               value={searchName}
-              onChange={(e) => setSearchName(e.target.value)}
+              onChange={setSearchName}
               placeholder="Search name"
+              hasClear
             />
-          </div>
-          <div className="field-group">
-            <label htmlFor="log-search-gate">Gate</label>
-            <select
-              id="log-search-gate"
-              className="select"
+            <Selector
+              label="Gate"
               value={searchGate}
-              onChange={(e) => setSearchGate(e.target.value)}
-            >
-              <option value="">ALL GATES</option>
-              {STATION_GATES.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
-          </div>
-          <div className="field-group">
-            <label htmlFor="log-search-unit">Unit / Org</label>
-            <input
-              id="log-search-unit"
-              className="input"
-              value={searchUnit}
-              onChange={(e) => setSearchUnit(e.target.value)}
-              placeholder="e.g. 43 WING"
+              options={[
+                { value: "", label: "All Station Gates" },
+                ...STATION_GATES.map((g) => ({
+                  value: g,
+                  label: humanGateLabel(g),
+                })),
+              ]}
+              onChange={(v) => setSearchGate(v ?? "")}
             />
-          </div>
-          <div className="field-group">
-            <label htmlFor="log-search-decision">Decision</label>
-            <select
-              id="log-search-decision"
-              className="select"
+            <TextInput
+              label="Unit / Org"
+              value={searchUnit}
+              onChange={setSearchUnit}
+              placeholder="e.g. 43 WING"
+              hasClear
+            />
+            <Selector
+              label="Decision"
               value={searchDecision}
-              onChange={(e) => setSearchDecision(e.target.value)}
-            >
-              <option value="">ALL</option>
-              <option value="ACCEPTED_IN">ACCEPTED_IN</option>
-              <option value="ACCEPTED_OUT">ACCEPTED_OUT</option>
-              <option value="DUPLICATE_IGNORED">DUPLICATE_IGNORED</option>
-              <option value="DENIED_TIME_WINDOW">DENIED_TIME_WINDOW</option>
-              <option value="DENIED_GATE_UNAUTHORIZED">
-                DENIED_GATE_UNAUTHORIZED
-              </option>
-              <option value="DENIED_EXPIRED">DENIED_EXPIRED</option>
-              <option value="DENIED_SUSPENDED">DENIED_SUSPENDED</option>
-            </select>
-          </div>
-        </div>
+              options={[
+                { value: "", label: "All Decisions" },
+                ...(Object.keys(PUNCH_DECISION_LABELS) as PunchDecision[]).map(
+                  (d) => ({
+                    value: d,
+                    label: PUNCH_DECISION_LABELS[d],
+                  })
+                ),
+              ]}
+              onChange={(v) => setSearchDecision(v ?? "")}
+            />
+          </Grid>
 
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Time (IST)</th>
-                <th>Pass / Name</th>
-                <th>Gate / FRT</th>
-                <th>Decision</th>
-                <th>Method</th>
-              </tr>
-            </thead>
-            <tbody>
+          <Table density="compact">
+            <TableHeader>
+              <TableRow>
+                <TableHeaderCell>Time (IST)</TableHeaderCell>
+                <TableHeaderCell>Pass / Name</TableHeaderCell>
+                <TableHeaderCell>Gate / Terminal</TableHeaderCell>
+                <TableHeaderCell>Outcome</TableHeaderCell>
+                <TableHeaderCell>Method</TableHeaderCell>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
               {logItems.map((item) => (
-                <tr key={item.id}>
-                  <td className="mono">{formatIstTimestamp(item.event_time)}</td>
-                  <td>
-                    <strong className="mono">
+                <TableRow key={item.id}>
+                  <TableCell>
+                    <Text type="code" size="sm">
+                      {formatIstTimestamp(item.event_time)}
+                    </Text>
+                  </TableCell>
+                  <TableCell>
+                    <Text type="code" weight="bold">
                       {item.service_no_snapshot ?? item.device_pin}
-                    </strong>{" "}
+                    </Text>{" "}
                     {item.full_name_snapshot ?? ""}
-                  </td>
-                  <td>
-                    {item.gate_id} · {item.device_display_name}
-                  </td>
-                  <td>
-                    <span className="badge badge-neutral">{item.decision}</span>
-                  </td>
-                  <td>{item.verify_method}</td>
-                </tr>
+                  </TableCell>
+                  <TableCell>
+                    {humanGateLabel(item.gate_id)} · {item.device_display_name}
+                  </TableCell>
+                  <TableCell>
+                    <Badge
+                      variant={
+                        item.decision.startsWith("ACCEPTED")
+                          ? "green"
+                          : item.decision === "DUPLICATE_IGNORED"
+                            ? "yellow"
+                            : "red"
+                      }
+                      label={
+                        PUNCH_DECISION_LABELS[item.decision] ?? item.decision
+                      }
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {VERIFY_METHOD_LABELS[item.verify_method] ??
+                      item.verify_method}
+                  </TableCell>
+                </TableRow>
               ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+            </TableBody>
+          </Table>
+        </VStack>
+      </Card>
+
+      {/* Guided Manual Checkout Modal */}
+      <Dialog
+        isOpen={checkoutTarget !== null}
+        onOpenChange={(open) => {
+          if (!open) setCheckoutTarget(null);
+        }}
+        width={520}
+        purpose="form"
+        padding={0}
+      >
+        {checkoutTarget && (
+          <Layout
+            padding={4}
+            header={
+              <DialogHeader
+                title="Guided Manual Gate Checkout"
+                subtitle={`${checkoutTarget.identifier_code} — ${checkoutTarget.display_name}`}
+                onOpenChange={(open) => {
+                  if (!open) setCheckoutTarget(null);
+                }}
+              />
+            }
+            content={
+              <LayoutContent>
+                <VStack gap={3}>
+                  <Selector
+                    label="Exit Gate"
+                    value={checkoutGate}
+                    options={STATION_GATES.map((g) => ({
+                      value: g,
+                      label: humanGateLabel(g),
+                    }))}
+                    onChange={(v) => {
+                      if (v) setCheckoutGate(v);
+                    }}
+                  />
+                  <TextInput
+                    label="Audit Reason (DPDP-Safe)"
+                    value={checkoutReason}
+                    onChange={setCheckoutReason}
+                    isRequired
+                  />
+                </VStack>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter hasDivider>
+                <HStack hAlign="end" gap={2} width="100%">
+                  <Button
+                    variant="secondary"
+                    label="Cancel"
+                    onClick={() => setCheckoutTarget(null)}
+                  />
+                  <Button
+                    variant="primary"
+                    label={
+                      manualCheckoutRequiresTicket
+                        ? "Authorize with Biometric Stamp & Checkout"
+                        : "Confirm Manual Checkout"
+                    }
+                    onClick={() => {
+                      if (manualCheckoutRequiresTicket) {
+                        setPendingTicketModal(true);
+                      } else {
+                        void executeManualCheckout();
+                      }
+                    }}
+                  />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        )}
+      </Dialog>
 
       <BiometricApproverModal
         isOpen={pendingTicketModal}
@@ -778,6 +1025,6 @@ export function CommandDashboardTab({
         onConfirm={executeManualCheckout}
         onCancel={() => setPendingTicketModal(false)}
       />
-    </div>
+    </VStack>
   );
 }

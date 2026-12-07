@@ -1,17 +1,32 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Center } from "@astryxdesign/core/Center";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Spinner } from "@astryxdesign/core/Spinner";
+import { Text } from "@astryxdesign/core/Text";
+import { Theme } from "@astryxdesign/core/theme";
+import { VStack } from "@astryxdesign/core/VStack";
 import {
-  ApiError,
   apiRequest,
   getStoredOperatorToken,
-  setStoredKioskToken,
   setStoredOperatorToken,
 } from "./api/client";
 import type {
   ActiveGovernanceBootstrapResponse,
+  DeviceResponse,
+  GateAccessWindowResponse,
   OperatorLoginResponse,
   OperatorMeResponse,
-  StationPolicyPayload,
 } from "./api/types";
+import { defaultThemeSlug, themes } from "./astryx-themes";
+import {
+  EntityInspectorDrawer,
+  type InspectedEntity,
+} from "./components/EntityInspectorDrawer";
+import { formatOperatorError } from "./components/FeedbackBanner";
+import { StationShell, type NavTabItem } from "./components/StationShell";
 import { CommandDashboardTab } from "./pages/CommandDashboardTab";
 import { DevicesAndQueuesTab } from "./pages/DevicesAndQueuesTab";
 import { EnrollmentAndQrRenewTab } from "./pages/EnrollmentAndQrRenewTab";
@@ -29,148 +44,177 @@ export type AppTabId =
   | "devices"
   | "policy";
 
-interface TabDef {
-  id: AppTabId;
-  label: string;
-}
-
-function parseRoute(pathname: string):
-  | { kind: "WALL"; gateId: string }
+type ParsedRoute =
+  | { kind: "WALL"; gateId: string; kioskTokenFromUrl: string | null }
   | { kind: "LOGIN" }
-  | { kind: "APP"; tab: AppTabId } {
-  const clean = pathname.replace(/\/+$/, "") || "/";
-  if (clean.startsWith("/wall/")) {
-    const rawGate = decodeURIComponent(clean.slice("/wall/".length)).split("/")[0];
-    if (rawGate) {
-      return { kind: "WALL", gateId: rawGate.toUpperCase() };
-    }
+  | { kind: "APP"; tab: AppTabId };
+
+function parseRoute(pathname: string, search: string): ParsedRoute {
+  const cleanPath = pathname.replace(/\/+$/, "") || "/";
+  const wallMatch = /^\/wall\/([A-Za-z0-9_-]+)$/i.exec(cleanPath);
+  if (wallMatch && wallMatch[1]) {
+    const qp = new URLSearchParams(search);
+    return {
+      kind: "WALL",
+      gateId: decodeURIComponent(wallMatch[1]).toUpperCase(),
+      kioskTokenFromUrl: qp.get("kiosk_token") || qp.get("token"),
+    };
   }
-  if (clean === "/login") {
+  if (cleanPath === "/login") {
     return { kind: "LOGIN" };
   }
-  if (clean.startsWith("/app/")) {
-    const seg = clean.slice("/app/".length).split("/")[0];
-    if (
-      seg === "command" ||
-      seg === "enrollment" ||
-      seg === "visitors" ||
-      seg === "vehicles" ||
-      seg === "devices" ||
-      seg === "policy"
-    ) {
-      return { kind: "APP", tab: seg };
-    }
+  const appMatch = /^\/app\/(command|enrollment|visitors|vehicles|devices|policy)$/i.exec(
+    cleanPath
+  );
+  if (appMatch && appMatch[1]) {
+    return {
+      kind: "APP",
+      tab: appMatch[1].toLowerCase() as AppTabId,
+    };
   }
   return { kind: "APP", tab: "command" };
 }
 
-export function getPermittedTabs(me: OperatorMeResponse): TabDef[] {
-  const caps = new Set(me.effective_capabilities);
-  const tabs: TabDef[] = [{ id: "command", label: "Command & Watchdog" }];
+export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
+  const caps = new Set(me.effective_capabilities ?? []);
+  const tabs: NavTabItem[] = [
+    {
+      id: "command",
+      label: "Command & Watchdog",
+      section: "OPERATIONS",
+    },
+  ];
 
-  const hasAnyEnrollCap =
+  const canEnroll =
+    me.role === "MASTER_ADMIN" ||
+    me.role === "PASS_AUTHORIZER" ||
     caps.has("ENROLL_MASTER_PERSONNEL") ||
     caps.has("ENROLL_DEPENDENT_AND_DOMESTIC") ||
     caps.has("ENROLL_CONTRACTOR_AND_SCHOOL");
 
-  if (
-    me.role === "MASTER_ADMIN" ||
-    me.role === "PASS_AUTHORIZER" ||
-    (me.role === "DATA_FEEDER" && hasAnyEnrollCap)
-  ) {
-    tabs.push({ id: "enrollment", label: "Pass Gate & 360° Enrollment" });
+  if (canEnroll) {
+    tabs.push({
+      id: "enrollment",
+      label: "Pass Gate & 360° Enrollment",
+      section: "OPERATIONS",
+    });
   }
 
-  if (
+  const canVisitors =
     me.role === "MASTER_ADMIN" ||
     me.role === "PASS_AUTHORIZER" ||
     me.role === "GATE_SENTRY" ||
-    (me.role === "DATA_FEEDER" && caps.has("ISSUE_VISITOR_PASS"))
-  ) {
-    tabs.push({ id: "visitors", label: "Visitors, 200-RFID & BA Check" });
+    caps.has("ISSUE_VISITOR_PASS");
+
+  if (canVisitors) {
+    tabs.push({
+      id: "visitors",
+      label: "Visitors, 200-RFID & BA Check",
+      section: "OPERATIONS",
+    });
   }
 
-  if (
+  const canVehicles =
     me.role === "MASTER_ADMIN" ||
     me.role === "PASS_AUTHORIZER" ||
     me.role === "GATE_SENTRY" ||
     me.role === "COMMAND_VIEWER" ||
-    (me.role === "DATA_FEEDER" && caps.has("REGISTER_AND_UPDATE_VEHICLE"))
-  ) {
-    tabs.push({ id: "vehicles", label: "Vehicles & ANPR" });
+    caps.has("REGISTER_AND_UPDATE_VEHICLE");
+
+  if (canVehicles) {
+    tabs.push({
+      id: "vehicles",
+      label: "Vehicles & ANPR",
+      section: "OPERATIONS",
+    });
   }
 
   if (me.role === "MASTER_ADMIN" || me.role === "PASS_AUTHORIZER") {
-    tabs.push({ id: "devices", label: "38-FRT Devices & Queues" });
+    tabs.push({
+      id: "devices",
+      label: "38-FRT Devices & Queues",
+      section: "ADMIN",
+    });
   }
 
   if (me.role === "MASTER_ADMIN") {
-    tabs.push({ id: "policy", label: "Policy & Rule Studio" });
+    tabs.push({
+      id: "policy",
+      label: "Policy & Rule Studio",
+      section: "ADMIN",
+    });
   }
 
   return tabs;
 }
 
 export function App() {
-  const [pathname, setPathname] = useState<string>(() => window.location.pathname);
-  const [token, setToken] = useState<string | null>(() => getStoredOperatorToken());
+  const [route, setRoute] = useState<ParsedRoute>(() =>
+    parseRoute(window.location.pathname, window.location.search)
+  );
+  const [token, setToken] = useState<string | null>(() =>
+    getStoredOperatorToken()
+  );
   const [me, setMe] = useState<OperatorMeResponse | null>(null);
   const [governance, setGovernance] =
     useState<ActiveGovernanceBootstrapResponse | null>(null);
-  const [authError, setAuthError] = useState<string | null>(null);
-  const [hydrating, setHydrating] = useState<boolean>(false);
+  const [windows, setWindows] = useState<GateAccessWindowResponse[]>([]);
+  const [devices, setDevices] = useState<DeviceResponse[]>([]);
+  const [inspectedEntity, setInspectedEntity] =
+    useState<InspectedEntity | null>(null);
+  const [refreshSignal, setRefreshSignal] = useState(0);
 
-  const navigate = useCallback((nextPath: string) => {
-    window.history.pushState({}, "", nextPath);
-    setPathname(nextPath);
+  const [loadingSession, setLoadingSession] = useState<boolean>(() =>
+    Boolean(getStoredOperatorToken())
+  );
+  const [sessionError, setSessionError] = useState<string | null>(null);
+
+  const navigateTo = useCallback((path: string) => {
+    window.history.pushState(null, "", path);
+    setRoute(parseRoute(window.location.pathname, window.location.search));
   }, []);
 
   useEffect(() => {
-    function onPopState() {
-      setPathname(window.location.pathname);
-    }
+    const onPopState = () => {
+      setRoute(parseRoute(window.location.pathname, window.location.search));
+    };
     window.addEventListener("popstate", onPopState);
     return () => {
       window.removeEventListener("popstate", onPopState);
     };
   }, []);
 
-  const route = useMemo(() => parseRoute(pathname), [pathname]);
-
-  const hydrateOperatorSession = useCallback(
-    async (activeToken: string) => {
-      setHydrating(true);
-      setAuthError(null);
-      try {
-        const [meResp, govResp] = await Promise.all([
-          apiRequest<OperatorMeResponse>("/api/v1/auth/me", {
-            token: activeToken,
-          }),
-          apiRequest<ActiveGovernanceBootstrapResponse>(
-            "/api/v1/policies/active",
-            { token: activeToken }
-          ).catch(() => null),
-        ]);
-        setMe(meResp);
-        setGovernance(govResp);
-      } catch (err) {
-        if (err instanceof ApiError && err.status === 401) {
-          setStoredOperatorToken(null);
-          setToken(null);
-          setMe(null);
-        } else {
-          setAuthError(
-            err instanceof ApiError
-              ? err.detail
-              : "Failed to hydrate operator workspace"
-          );
-        }
-      } finally {
-        setHydrating(false);
-      }
-    },
-    []
-  );
+  const hydrateSession = useCallback(async (tok: string) => {
+    setLoadingSession(true);
+    setSessionError(null);
+    try {
+      const [meResp, govResp, winResp, devResp] = await Promise.all([
+        apiRequest<OperatorMeResponse>("/api/v1/auth/me", { token: tok }),
+        apiRequest<ActiveGovernanceBootstrapResponse>(
+          "/api/v1/policies/active/bootstrap",
+          { token: tok }
+        ).catch(() => null),
+        apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", {
+          token: tok,
+        }).catch(() => []),
+        apiRequest<DeviceResponse[]>("/api/v1/devices", { token: tok }).catch(
+          () => []
+        ),
+      ]);
+      setMe(meResp);
+      setGovernance(govResp);
+      setWindows(winResp);
+      setDevices(devResp);
+    } catch (err) {
+      setSessionError(
+        formatOperatorError(err, "Failed to validate operator session")
+      );
+      setMe(null);
+      setGovernance(null);
+    } finally {
+      setLoadingSession(false);
+    }
+  }, []);
 
   useEffect(() => {
     if (route.kind === "WALL") {
@@ -178,40 +222,16 @@ export function App() {
     }
     if (!token) {
       setMe(null);
+      setGovernance(null);
+      setLoadingSession(false);
       return;
     }
-    void hydrateOperatorSession(token);
-  }, [hydrateOperatorSession, route.kind, token]);
-
-  const permittedTabs = useMemo(() => (me ? getPermittedTabs(me) : []), [me]);
-
-  const activeTab: AppTabId = useMemo(() => {
-    if (route.kind !== "APP" || permittedTabs.length === 0) {
-      return "command";
-    }
-    const allowed = permittedTabs.some((t) => t.id === route.tab);
-    return allowed ? route.tab : permittedTabs[0]?.id ?? "command";
-  }, [permittedTabs, route]);
-
-  if (route.kind === "WALL") {
-    return (
-      <GateTvWallScreen
-        gateId={route.gateId}
-        onExitWall={() => navigate(token ? "/app/command" : "/login")}
-      />
-    );
-  }
-
-  function handleOpenWall(gateId: string, kioskToken?: string) {
-    if (kioskToken) {
-      setStoredKioskToken(gateId, kioskToken);
-    }
-    navigate(`/wall/${encodeURIComponent(gateId.trim().toUpperCase())}`);
-  }
+    void hydrateSession(token);
+  }, [token, route.kind, hydrateSession]);
 
   function handleLoginSuccess(loginData: OperatorLoginResponse) {
     setToken(loginData.access_token);
-    navigate("/app/command");
+    navigateTo("/app/command");
   }
 
   function handleLogout() {
@@ -219,131 +239,205 @@ export function App() {
     setToken(null);
     setMe(null);
     setGovernance(null);
-    navigate("/login");
+    setInspectedEntity(null);
+    navigateTo("/login");
   }
 
-  if (!token || route.kind === "LOGIN") {
+  async function refreshGovernanceOnly() {
+    if (!token) return;
+    try {
+      const gov = await apiRequest<ActiveGovernanceBootstrapResponse>(
+        "/api/v1/policies/active/bootstrap",
+        { token }
+      );
+      setGovernance(gov);
+    } catch {
+      // Keep prior governance state on transient error
+    }
+  }
+
+  async function handleInspectorDataChanged() {
+    setRefreshSignal((prev) => prev + 1);
+  }
+
+  // Dedicated 55" HDMI-2 Smart TV Kiosk Wall Screen (self-wrapped in Theme)
+  if (route.kind === "WALL") {
     return (
-      <LoginScreen
-        onLoginSuccess={handleLoginSuccess}
-        onOpenWall={(g) => handleOpenWall(g)}
+      <GateTvWallScreen
+        gateId={route.gateId}
+        initialKioskToken={route.kioskTokenFromUrl}
+        onExitWall={() => navigateTo("/app/command")}
       />
     );
   }
 
-  if (!me) {
+  if (!token || route.kind === "LOGIN") {
     return (
-      <div className="login-shell">
-        <div className="login-card">
-          <h2 className="card-title">
-            {hydrating ? "Loading Station Workspace..." : "Session Error"}
-          </h2>
-          {authError && <div className="alert-banner alert-error">{authError}</div>}
-          <button type="button" className="btn btn-secondary" onClick={handleLogout}>
-            Return to Login
-          </button>
-        </div>
-      </div>
+      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+        <LoginScreen
+          onLoginSuccess={handleLoginSuccess}
+          onOpenWall={(gateId) =>
+            navigateTo(`/wall/${encodeURIComponent(gateId)}`)
+          }
+        />
+      </Theme>
     );
   }
 
-  const activePolicy: StationPolicyPayload | null =
-    governance?.active_policy.policy_payload ?? null;
-  const manualCheckoutGrant =
-    governance?.role_capability_matrix?.[me.role]?.SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET;
-  const manualCheckoutRequiresTicket = Boolean(
-    me.role !== "MASTER_ADMIN" && manualCheckoutGrant?.requires_approver_ticket
+  if (loadingSession) {
+    return (
+      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+        <Center minHeight="100vh" padding={6}>
+          <Card padding={6} maxWidth={420}>
+            <VStack gap={3} hAlign="center">
+              <Spinner size="lg" label="Authenticating session" />
+              <Text weight="semibold">
+                Hydrating Air Force Station Sulur Access Control...
+              </Text>
+              <Text type="supporting" color="secondary">
+                Verifying JWT clearance and station governance posture
+              </Text>
+            </VStack>
+          </Card>
+        </Center>
+      </Theme>
+    );
+  }
+
+  if (sessionError || !me) {
+    return (
+      <Theme theme={themes[defaultThemeSlug]} mode="dark">
+        <Center minHeight="100vh" padding={6}>
+          <Card padding={5} maxWidth={480}>
+            <VStack gap={3}>
+              <Banner
+                status="error"
+                title="Operator Session Unavailable"
+                description={sessionError ?? "Unable to load operator profile."}
+                collapsible={false}
+              />
+              <HStack gap={2} hAlign="end">
+                <Button
+                  variant="secondary"
+                  label="Retry Verification"
+                  onClick={() => token && void hydrateSession(token)}
+                />
+                <Button
+                  variant="primary"
+                  label="Return to Sign In"
+                  onClick={handleLogout}
+                />
+              </HStack>
+            </VStack>
+          </Card>
+        </Center>
+      </Theme>
+    );
+  }
+
+  const permittedTabs = getPermittedTabs(me);
+  const requestedTab: AppTabId =
+    route.kind === "APP" ? route.tab : "command";
+  const effectiveTab: AppTabId = permittedTabs.some(
+    (t) => t.id === requestedTab
+  )
+    ? requestedTab
+    : permittedTabs[0]?.id ?? "command";
+
+  const activePolicy = governance?.active_policy.policy_payload ?? null;
+  const sentryNoTicketAllowed = Boolean(
+    me.effective_capabilities?.includes(
+      "SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET"
+    )
   );
+  const manualCheckoutRequiresTicket =
+    me.role === "GATE_SENTRY" && !sentryNoTicketAllowed;
 
   return (
-    <div className="app-shell">
-      <header className="topbar">
-        <div className="topbar-brand">
-          <div className="brand-emblem">AFS</div>
-          <div>
-            <h1 className="topbar-title">
-              AFS Sulur — Trident Access Command Console
-            </h1>
-            <p className="topbar-subtitle">
-              100% Air-Gapped LAN · Policy v
-              {governance?.active_policy.version_no ?? 1}
-            </p>
-          </div>
-        </div>
-
-        <div className="topbar-meta">
-          <span className="badge badge-sky">
-            {me.rank} {me.full_name} ({me.service_no})
-          </span>
-          <span className="badge badge-green">{me.role}</span>
-          {me.can_approve_passes && (
-            <span className="badge badge-yellow">CAN_APPROVE_PASS</span>
-          )}
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={handleLogout}
-          >
-            Sign Out
-          </button>
-        </div>
-      </header>
-
-      <nav className="nav-tabs" aria-label="Workspace Tabs">
-        {permittedTabs.map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            className={`nav-tab ${activeTab === tab.id ? "active" : ""}`}
-            onClick={() => navigate(`/app/${tab.id}`)}
-          >
-            {tab.label}
-          </button>
-        ))}
-      </nav>
-
-      <main className="main-content">
-        {activeTab === "command" && (
+    <Theme theme={themes[defaultThemeSlug]} mode="dark">
+      <StationShell
+        me={me}
+        token={token}
+        governance={governance}
+        permittedTabs={permittedTabs}
+        activeTab={effectiveTab}
+        onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
+        onInspectEntity={setInspectedEntity}
+        onLogout={handleLogout}
+      >
+        {effectiveTab === "command" && (
           <CommandDashboardTab
             me={me}
             token={token}
             manualCheckoutRequiresTicket={manualCheckoutRequiresTicket}
-            onOpenWall={(g) => handleOpenWall(g)}
+            refreshSignal={refreshSignal}
+            onOpenWall={(gateId) =>
+              navigateTo(`/wall/${encodeURIComponent(gateId)}`)
+            }
+            onInspectEntity={setInspectedEntity}
           />
         )}
-        {activeTab === "enrollment" && (
+
+        {effectiveTab === "enrollment" && (
           <EnrollmentAndQrRenewTab
             me={me}
             token={token}
             activePolicy={activePolicy}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
           />
         )}
-        {activeTab === "visitors" && (
+
+        {effectiveTab === "visitors" && (
           <VisitorRfidAndBaTab
             me={me}
             token={token}
             activePolicy={activePolicy}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
           />
         )}
-        {activeTab === "vehicles" && (
-          <VehicleComplianceTab me={me} token={token} />
+
+        {effectiveTab === "vehicles" && (
+          <VehicleComplianceTab
+            me={me}
+            token={token}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
+          />
         )}
-        {activeTab === "devices" && (
+
+        {effectiveTab === "devices" && (
           <DevicesAndQueuesTab
             me={me}
             token={token}
-            onOpenWall={(g, k) => handleOpenWall(g, k)}
+            refreshSignal={refreshSignal}
+            onOpenWall={(gateId) =>
+              navigateTo(`/wall/${encodeURIComponent(gateId)}`)
+            }
           />
         )}
-        {activeTab === "policy" && me.role === "MASTER_ADMIN" && (
+
+        {effectiveTab === "policy" && (
           <PolicyAndRuleStudioTab
             me={me}
             token={token}
-            onGovernanceChanged={() => hydrateOperatorSession(token)}
+            onGovernanceUpdated={refreshGovernanceOnly}
           />
         )}
-      </main>
-    </div>
+      </StationShell>
+
+      <EntityInspectorDrawer
+        entity={inspectedEntity}
+        me={me}
+        token={token}
+        windows={windows}
+        devices={devices}
+        onClose={() => setInspectedEntity(null)}
+        onEntityUpdated={setInspectedEntity}
+        onDataChanged={handleInspectorDataChanged}
+      />
+    </Theme>
   );
 }
 export default App;

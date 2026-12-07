@@ -1,5 +1,30 @@
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, apiRequest, formatIstTimestamp } from "../api/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import { NumberInput } from "@astryxdesign/core/NumberInput";
+import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Switch } from "@astryxdesign/core/Switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { ToggleButton } from "@astryxdesign/core/ToggleButton";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest, formatIstTimestamp, setStoredKioskToken } from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
@@ -12,123 +37,164 @@ import {
   type OperatorMeResponse,
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { RefreshIcon, TvIcon } from "../components/Icons";
+import {
+  DOCK_STATE_LABELS,
+  humanGateDescription,
+  humanGateLabel,
+  OPERATIONAL_MODE_META,
+} from "../utils/humanLabels";
 
 interface DevicesAndQueuesTabProps {
   me: OperatorMeResponse;
   token: string;
-  onOpenWall: (gateId: string, kioskToken?: string) => void;
+  refreshSignal?: number;
+  onOpenWall: (gateId: string) => void;
 }
 
-type PendingDeviceAction =
-  | {
-      kind: "PATCH_DEVICE";
-      serial: string;
-      patchBody: Record<string, unknown>;
-    }
-  | { kind: "RESYNC_DEVICE"; serial: string }
-  | { kind: "MINT_KIOSK" };
+type PendingDeviceBioAction =
+  | { kind: "UPDATE_DEVICE"; serial: string; payload: Record<string, unknown> }
+  | { kind: "RESYNC_SPARE"; serial: string }
+  | { kind: "MINT_KIOSK_TOKEN" };
 
 export function DevicesAndQueuesTab({
   me,
   token,
+  refreshSignal = 0,
   onOpenWall,
 }: DevicesAndQueuesTabProps) {
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
-  const [queues, setQueues] = useState<
-    Record<string, DeviceQueueStatusResponse>
-  >({});
-  const [editingSerial, setEditingSerial] = useState<string | null>(null);
+  const [queues, setQueues] = useState<DeviceQueueStatusResponse[]>([]);
+  const [gateFilter, setGateFilter] = useState<string>("ALL");
+  const [loading, setLoading] = useState(false);
+
+  const [editingDevice, setEditingDevice] = useState<DeviceResponse | null>(null);
   const [editDisplayName, setEditDisplayName] = useState("");
-  const [editGateId, setEditGateId] = useState("G2_MAIN");
   const [editMode, setEditMode] =
     useState<DeviceOperationalMode>("BIDIRECTIONAL_GATE");
   const [editDockState, setEditDockState] =
     useState<DeviceDockState>("OUTDOOR_MOUNTED");
-  const [editCooldown, setEditCooldown] = useState(60);
+  const [editCooldownSec, setEditCooldownSec] = useState<number>(60);
   const [editEnabled, setEditEnabled] = useState(true);
 
-  // Scoped 55" HDMI-2 Kiosk Provisioner
-  const [kioskGateId, setKioskGateId] = useState("G2_MAIN");
-  const [kioskLabel, setKioskLabel] = useState("Main Gate 55-inch HDMI-2 TV");
-  const [kioskTtlDays, setKioskTtlDays] = useState(30);
+  const [kioskGate, setKioskGate] = useState("G2_MAIN");
+  const [kioskLabel, setKioskLabel] = useState("Main Gate 55-inch Smart TV");
+  const [kioskTtlDays, setKioskTtlDays] = useState<number>(365);
   const [mintedKiosk, setMintedKiosk] =
     useState<KioskDisplayTokenResponse | null>(null);
 
-  const [pendingAction, setPendingAction] =
-    useState<PendingDeviceAction | null>(null);
+  const [bioAction, setBioAction] = useState<PendingDeviceBioAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const loadDevices = useCallback(async () => {
+  const loadFleet = useCallback(async () => {
+    setLoading(true);
     try {
-      const [devList, queueList] = await Promise.all([
+      const [devs, qs] = await Promise.all([
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }),
         apiRequest<DeviceQueueStatusResponse[]>("/api/v1/adms/queues", {
           token,
-        }),
+        }).catch(() => []),
       ]);
-      setDevices(devList);
-      const qMap: Record<string, DeviceQueueStatusResponse> = {};
-      for (const q of queueList) {
-        qMap[q.serial_number] = q;
-      }
-      setQueues(qMap);
+      setDevices(devs);
+      setQueues(qs);
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Failed to load FRT fleet"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to load 38-FRT fleet state"));
+    } finally {
+      setLoading(false);
     }
   }, [token]);
 
   useEffect(() => {
-    void loadDevices();
-  }, [loadDevices]);
+    void loadFleet();
+  }, [loadFleet, refreshSignal]);
 
-  function beginEdit(dev: DeviceResponse) {
-    setEditingSerial(dev.serial_number);
+  const queueBySerial = useMemo(() => {
+    const map = new Map<string, DeviceQueueStatusResponse>();
+    for (const q of queues) {
+      map.set(q.serial_number, q);
+    }
+    return map;
+  }, [queues]);
+
+  const fleetSummary = useMemo(() => {
+    const enabled = devices.filter((d) => d.is_enabled).length;
+    const pending = queues.reduce((acc, q) => acc + q.pending_count, 0);
+    const failed = queues.reduce((acc, q) => acc + q.failed_count, 0);
+    return { total: devices.length, enabled, pending, failed };
+  }, [devices, queues]);
+
+  const gateGroups = useMemo(() => {
+    const orderedGates =
+      gateFilter === "ALL" ? [...STATION_GATES] : [gateFilter];
+    return orderedGates
+      .map((gateId) => ({
+        gateId,
+        items: devices.filter((d) => d.gate_id === gateId),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [devices, gateFilter]);
+
+  function openDeviceEditor(dev: DeviceResponse) {
+    setEditingDevice(dev);
     setEditDisplayName(dev.display_name);
-    setEditGateId(dev.gate_id);
     setEditMode(dev.operational_mode);
     setEditDockState(dev.dock_state);
-    setEditCooldown(dev.duplicate_cooldown_sec);
+    setEditCooldownSec(dev.duplicate_cooldown_sec);
     setEditEnabled(dev.is_enabled);
   }
 
-  async function submitDeviceUpdate(dev: DeviceResponse) {
+  async function applyDevicePatch(
+    serial: string,
+    payload: Record<string, unknown>,
+    ticket?: string
+  ) {
     setErrorMsg(null);
     setStatusMsg(null);
-    const patchBody: Record<string, unknown> = {
-      display_name: editDisplayName.trim(),
-      gate_id: editGateId,
-      operational_mode: editMode,
-      dock_state: editDockState,
-      duplicate_cooldown_sec: Number(editCooldown),
-      is_enabled: editEnabled,
-    };
-    const requiresBiometric =
-      editMode !== dev.operational_mode || (!editEnabled && dev.is_enabled);
-
-    if (requiresBiometric) {
-      setPendingAction({
-        kind: "PATCH_DEVICE",
-        serial: dev.serial_number,
-        patchBody,
-      });
-      return;
-    }
-
     try {
       const updated = await apiRequest<DeviceResponse>(
-        `/api/v1/devices/${encodeURIComponent(dev.serial_number)}`,
-        { method: "PATCH", token, body: patchBody }
+        `/api/v1/devices/${encodeURIComponent(serial)}`,
+        {
+          method: "PATCH",
+          token,
+          approverTicket: ticket,
+          body: payload,
+        }
       );
       setStatusMsg(
-        `Updated ${updated.display_name} (${updated.serial_number}) · Dock: ${updated.dock_state}`
+        `Updated terminal ${updated.serial_number} (${OPERATIONAL_MODE_META[updated.operational_mode].label}).`
       );
-      setEditingSerial(null);
-      await loadDevices();
+      setEditingDevice(null);
+      setBioAction(null);
+      void loadFleet();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "Device update failed");
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Failed to update terminal config"));
+    }
+  }
+
+  function handleSaveDeviceConfig() {
+    if (!editingDevice) return;
+    const payload = {
+      display_name: editDisplayName.trim() || editingDevice.display_name,
+      operational_mode: editMode,
+      dock_state: editDockState,
+      duplicate_cooldown_sec: editCooldownSec,
+      is_enabled: editEnabled,
+    };
+    const needsBio =
+      editMode !== editingDevice.operational_mode ||
+      (!editEnabled && editingDevice.is_enabled);
+
+    if (needsBio) {
+      setBioAction({
+        kind: "UPDATE_DEVICE",
+        serial: editingDevice.serial_number,
+        payload,
+      });
+    } else {
+      void applyDevicePatch(editingDevice.serial_number, payload);
     }
   }
 
@@ -136,379 +202,426 @@ export function DevicesAndQueuesTab({
     ticket: string,
     _stamp: ApproverStampRecord | null
   ) {
-    if (!pendingAction) {
-      return;
-    }
+    if (!bioAction) return;
     setErrorMsg(null);
     setStatusMsg(null);
 
-    if (pendingAction.kind === "PATCH_DEVICE") {
-      const updated = await apiRequest<DeviceResponse>(
-        `/api/v1/devices/${encodeURIComponent(pendingAction.serial)}`,
-        {
-          method: "PATCH",
-          token,
-          approverTicket: ticket,
-          body: pendingAction.patchBody,
-        }
-      );
-      setStatusMsg(
-        `Mode/state updated on ${updated.display_name} (${updated.operational_mode})`
-      );
-      setEditingSerial(null);
-    } else if (pendingAction.kind === "RESYNC_DEVICE") {
-      const res = await apiRequest<DeviceResyncResponse>(
-        `/api/v1/adms/devices/${encodeURIComponent(pendingAction.serial)}/resync`,
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-        }
-      );
-      setStatusMsg(
-        `Spare FRT Resync queued ${res.queued_commands} commands for ${res.serial_number} (${res.gate_id})`
-      );
-    } else if (pendingAction.kind === "MINT_KIOSK") {
-      const tok = await apiRequest<KioskDisplayTokenResponse>(
-        "/api/v1/auth/kiosk-display-token",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            gate_id: kioskGateId,
-            ttl_days: Number(kioskTtlDays),
-            workstation_label: kioskLabel.trim(),
-          },
-        }
-      );
-      setMintedKiosk(tok);
-      setStatusMsg(
-        `Minted gate-locked WALL_KIOSK token for ${tok.gate_id} (expires ${formatIstTimestamp(tok.expires_at)})`
-      );
+    try {
+      if (bioAction.kind === "UPDATE_DEVICE") {
+        await applyDevicePatch(bioAction.serial, bioAction.payload, ticket);
+        return;
+      }
+      if (bioAction.kind === "RESYNC_SPARE") {
+        const res = await apiRequest<DeviceResyncResponse>(
+          `/api/v1/adms/devices/${encodeURIComponent(bioAction.serial)}/resync`,
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+          }
+        );
+        setStatusMsg(
+          `Hot-Swap Spare Resync Queued on ${res.serial_number}: ${res.queued_commands} ADMS command(s) pushed.`
+        );
+        setBioAction(null);
+        void loadFleet();
+        return;
+      }
+      if (bioAction.kind === "MINT_KIOSK_TOKEN") {
+        const resp = await apiRequest<KioskDisplayTokenResponse>(
+          "/api/v1/auth/kiosk-display-token",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              gate_id: kioskGate,
+              ttl_days: kioskTtlDays,
+              workstation_label: kioskLabel.trim() || `${kioskGate} Smart TV`,
+            },
+          }
+        );
+        setMintedKiosk(resp);
+        setStatusMsg(
+          `Minted scoped WALL_KIOSK token for ${humanGateLabel(resp.gate_id)}.`
+        );
+        setBioAction(null);
+      }
+    } catch (err) {
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Biometric device operation failed"));
     }
-
-    setPendingAction(null);
-    await loadDevices();
   }
 
-  const editingDev = devices.find((d) => d.serial_number === editingSerial);
+  const kioskUrl = mintedKiosk
+    ? `${window.location.origin}/wall/${mintedKiosk.gate_id}?kiosk_token=${encodeURIComponent(
+        mintedKiosk.kiosk_token
+      )}`
+    : null;
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-      {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>
+            38-FRT Biometric Terminals &amp; ADMS Queues
+          </Heading>
+          <Text type="supporting" color="secondary">
+            Station eSSL ZAM70 fleet health, Gumti dock sync, hot-swap resync &amp; 55" HDMI-2 TV kiosk provisioning
+          </Text>
+        </VStack>
 
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">
-              38-FRT Fleet Registry, Gumti Docking &amp; ADMS Watermark Queues
-            </h2>
-            <p className="topbar-subtitle">
-              Server-editable device naming, MAC-spoof protected Gumti IP hops, and Spare FRT 1-click resync
-            </p>
-          </div>
-          <button
-            type="button"
-            className="btn btn-secondary btn-sm"
-            onClick={() => void loadDevices()}
-          >
-            Refresh Fleet
-          </button>
-        </div>
+        <HStack gap={2} wrap="wrap">
+          <Badge label={`${fleetSummary.enabled}/${fleetSummary.total} Active`} variant="green" />
+          <Badge
+            label={`Queued: ${fleetSummary.pending}`}
+            variant={fleetSummary.pending > 0 ? "yellow" : "neutral"}
+          />
+          {fleetSummary.failed > 0 && (
+            <Badge label={`Failed: ${fleetSummary.failed}`} variant="red" />
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            label="Refresh Fleet"
+            isLoading={loading}
+            onClick={() => void loadFleet()}
+          />
+        </HStack>
+      </HStack>
 
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Serial / MAC</th>
-                <th>Display Name &amp; Gate</th>
-                <th>Mode &amp; Gumti Dock</th>
-                <th>ADMS Queue (P / S / A / F)</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {devices.map((dev) => {
-                const q = queues[dev.serial_number];
-                return (
-                  <tr key={dev.serial_number}>
-                    <td>
-                      <div className="mono" style={{ fontWeight: 700 }}>
-                        {dev.serial_number}
-                      </div>
-                      <div className="mono" style={{ fontSize: "0.74rem", color: "var(--text-muted)" }}>
-                        {dev.mac_address ?? "NO MAC"} · {dev.last_known_ip ?? "—"}
-                      </div>
-                    </td>
-                    <td>
-                      <div>
-                        <strong>{dev.display_name}</strong>
-                      </div>
-                      <span className="badge badge-sky mono">{dev.gate_id}</span>
-                    </td>
-                    <td>
-                      <div>
-                        <span className="badge badge-neutral">
-                          {dev.operational_mode}
-                        </span>
-                      </div>
-                      <div style={{ marginTop: "0.25rem" }}>
-                        <span
-                          className={
-                            dev.dock_state === "GUMTI_DOCKED_SYNC"
-                              ? "badge badge-yellow"
-                              : "badge badge-green"
-                          }
-                        >
-                          {dev.dock_state}
-                        </span>
-                      </div>
-                    </td>
-                    <td className="mono">
-                      {q
-                        ? `${q.pending_count} / ${q.sent_inflight_count} / ${q.acked_ok_count} / ${q.failed_count}`
-                        : "0 / 0 / 0 / 0"}
-                    </td>
-                    <td>
-                      <div className="row-actions">
-                        {me.role === "MASTER_ADMIN" && (
-                          <button
-                            type="button"
-                            className="btn btn-secondary btn-sm"
-                            onClick={() => beginEdit(dev)}
-                          >
-                            Edit
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          onClick={() =>
-                            setPendingAction({
-                              kind: "RESYNC_DEVICE",
-                              serial: dev.serial_number,
-                            })
-                          }
-                        >
-                          Spare Resync
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                );
-              })}
-            </tbody>
-          </table>
-        </div>
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
 
-        {editingDev && (
-          <div
-            className="card"
-            style={{ marginTop: "0.9rem", borderColor: "var(--accent-sky)" }}
-          >
-            <div className="card-header">
-              <h4 className="card-title">
-                Edit Terminal: {editingDev.serial_number}
-              </h4>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => setEditingSerial(null)}
-              >
-                Close
-              </button>
-            </div>
-            <div className="form-grid">
-              <div className="field-group">
-                <label>Display Name (Where Placed)</label>
-                <input
-                  className="input"
-                  value={editDisplayName}
-                  onChange={(e) => setEditDisplayName(e.target.value)}
+      <HStack gap={1.5} wrap="wrap">
+        <ToggleButton
+          label={`All Gates (${devices.length})`}
+          isPressed={gateFilter === "ALL"}
+          size="sm"
+          onPressedChange={() => setGateFilter("ALL")}
+        />
+        {STATION_GATES.map((g) => {
+          const count = devices.filter((d) => d.gate_id === g).length;
+          return (
+            <ToggleButton
+              key={g}
+              label={`${humanGateLabel(g)} (${count})`}
+              isPressed={gateFilter === g}
+              size="sm"
+              onPressedChange={() => setGateFilter(g)}
+            />
+          );
+        })}
+      </HStack>
+
+      <VStack gap={3}>
+        {gateGroups.map(({ gateId, items }) => (
+          <Card key={gateId} padding={4}>
+            <VStack gap={3}>
+              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                <VStack gap={0}>
+                  <Heading level={3}>{humanGateLabel(gateId)}</Heading>
+                  <Text type="supporting" color="secondary">
+                    {humanGateDescription(gateId)}
+                  </Text>
+                </VStack>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<TvIcon width={14} height={14} />}
+                  label={`Open ${gateId} Wall`}
+                  onClick={() => onOpenWall(gateId)}
                 />
-              </div>
-              <div className="field-group">
-                <label>Assigned Gate</label>
-                <select
-                  className="select mono"
-                  value={editGateId}
-                  onChange={(e) => setEditGateId(e.target.value)}
-                >
-                  {STATION_GATES.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field-group">
-                <label>Operational Mode</label>
-                <select
-                  className="select"
-                  value={editMode}
-                  onChange={(e) =>
-                    setEditMode(e.target.value as DeviceOperationalMode)
-                  }
-                >
-                  <option value="BIDIRECTIONAL_GATE">BIDIRECTIONAL_GATE</option>
-                  <option value="PASS_GATE_ENROLL_IN">PASS_GATE_ENROLL_IN</option>
-                  <option value="ENROLLMENT_DESK">ENROLLMENT_DESK</option>
-                  <option value="HANDHELD_ROAMING">HANDHELD_ROAMING</option>
-                  <option value="DORMANT_STANDBY">DORMANT_STANDBY</option>
-                </select>
-              </div>
-              <div className="field-group">
-                <label>Gumti Dock State</label>
-                <select
-                  className="select"
-                  value={editDockState}
-                  onChange={(e) =>
-                    setEditDockState(e.target.value as DeviceDockState)
-                  }
-                >
-                  <option value="OUTDOOR_MOUNTED">OUTDOOR_MOUNTED</option>
-                  <option value="GUMTI_DOCKED_SYNC">GUMTI_DOCKED_SYNC</option>
-                  <option value="OFFLINE_ROAMING">OFFLINE_ROAMING</option>
-                </select>
-              </div>
-              <div className="field-group">
-                <label>Cooldown (sec)</label>
-                <input
-                  type="number"
-                  className="input mono"
-                  min={10}
-                  max={3600}
-                  value={editCooldown}
-                  onChange={(e) => setEditCooldown(Number(e.target.value))}
-                />
-              </div>
-              <div className="field-group">
-                <label>Enabled</label>
-                <label className="row-actions" style={{ marginTop: "0.4rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={editEnabled}
-                    onChange={(e) => setEditEnabled(e.target.checked)}
-                  />
-                  Terminal Active
-                </label>
-              </div>
-            </div>
-            <div className="row-actions" style={{ marginTop: "0.75rem" }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => void submitDeviceUpdate(editingDev)}
-              >
-                Save Terminal Configuration
-              </button>
-            </div>
-          </div>
-        )}
-      </div>
+              </HStack>
 
-      {/* Scoped 55" HDMI-2 Smart TV Kiosk Token Issuer (MASTER_ADMIN) */}
-      {me.role === "MASTER_ADMIN" && (
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h3 className="card-title">
-                55&quot; HDMI-2 Smart TV Kiosk Token Provisioner (WALL_KIOSK)
-              </h3>
-              <p className="topbar-subtitle">
-                Issues least-privilege, gate-locked read-only display tokens with zero PII/admin access
-              </p>
-            </div>
-          </div>
-          <div className="form-grid">
-            <div className="field-group">
-              <label htmlFor="kiosk-prov-gate">Target Gate</label>
-              <select
-                id="kiosk-prov-gate"
-                className="select mono"
-                value={kioskGateId}
-                onChange={(e) => setKioskGateId(e.target.value)}
-              >
-                {STATION_GATES.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="kiosk-prov-label">Workstation Label</label>
-              <input
-                id="kiosk-prov-label"
-                className="input"
-                value={kioskLabel}
-                onChange={(e) => setKioskLabel(e.target.value)}
+              <Table hasHover density="compact">
+                <TableHeader>
+                  <TableRow>
+                    <TableHeaderCell>Terminal &amp; Serial</TableHeaderCell>
+                    <TableHeaderCell>Operational Mode</TableHeaderCell>
+                    <TableHeaderCell>Dock &amp; Cooldown</TableHeaderCell>
+                    <TableHeaderCell>Last Heartbeat</TableHeaderCell>
+                    <TableHeaderCell>ADMS Queue</TableHeaderCell>
+                    <TableHeaderCell>Actions</TableHeaderCell>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {items.map((dev) => {
+                    const q = queueBySerial.get(dev.serial_number);
+                    return (
+                      <TableRow key={dev.id}>
+                        <TableCell>
+                          <HStack gap={1.5} vAlign="center">
+                            <StatusDot
+                              variant={dev.is_enabled ? "success" : "warning"}
+                              label={dev.is_enabled ? "Enabled" : "Disabled"}
+                            />
+                            <VStack gap={0}>
+                              <Text weight="semibold">{dev.display_name}</Text>
+                              <Text type="code" color="secondary">
+                                {dev.serial_number} · {dev.last_known_ip ?? "Offline / Dock"}
+                              </Text>
+                            </VStack>
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            label={OPERATIONAL_MODE_META[dev.operational_mode].label}
+                            variant={
+                              dev.operational_mode === "DORMANT_STANDBY"
+                                ? "neutral"
+                                : "info"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <Text type="supporting">
+                            {DOCK_STATE_LABELS[dev.dock_state]} ·{" "}
+                            {dev.duplicate_cooldown_sec}s
+                          </Text>
+                        </TableCell>
+                        <TableCell>
+                          {dev.last_seen_at
+                            ? formatIstTimestamp(dev.last_seen_at)
+                            : "No sync yet"}
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1} wrap="wrap">
+                            <Badge
+                              label={`Q:${q?.pending_count ?? 0}`}
+                              variant={
+                                (q?.pending_count ?? 0) > 0 ? "yellow" : "neutral"
+                              }
+                            />
+                            <Badge
+                              label={`ACK:${q?.acked_ok_count ?? 0}`}
+                              variant="green"
+                            />
+                            {(q?.failed_count ?? 0) > 0 && (
+                              <Badge
+                                label={`ERR:${q?.failed_count ?? 0}`}
+                                variant="red"
+                              />
+                            )}
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1}>
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              label="Configure"
+                              onClick={() => openDeviceEditor(dev)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              label="Resync Spare"
+                              onClick={() =>
+                                setBioAction({
+                                  kind: "RESYNC_SPARE",
+                                  serial: dev.serial_number,
+                                })
+                              }
+                            />
+                          </HStack>
+                        </TableCell>
+                      </TableRow>
+                    );
+                  })}
+                </TableBody>
+              </Table>
+            </VStack>
+          </Card>
+        ))}
+      </VStack>
+
+      {(me.role === "MASTER_ADMIN" || me.role === "PASS_AUTHORIZER") && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>
+              55" HDMI-2 Gate Smart TV Kiosk Provisioning
+            </Heading>
+            <Text type="supporting" color="secondary">
+              Mint a dedicated read-only WALL_KIOSK display URL for Ubuntu/Mint Firefox fullscreen kiosks at G2 Main or G5 Technical gates.
+            </Text>
+
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={2}>
+              <Selector
+                label="Target Display Gate"
+                value={kioskGate}
+                onChange={setKioskGate}
+                options={STATION_GATES.map((g) => ({
+                  label: humanGateLabel(g),
+                  value: g,
+                }))}
               />
-            </div>
-            <div className="field-group">
-              <label htmlFor="kiosk-prov-ttl">TTL (Days, 1–365)</label>
-              <input
-                id="kiosk-prov-ttl"
-                type="number"
-                className="input mono"
+              <TextInput
+                label="Workstation / TV Label"
+                value={kioskLabel}
+                onChange={setKioskLabel}
+              />
+              <NumberInput
+                label="Token Validity (Days)"
+                value={kioskTtlDays}
+                onChange={setKioskTtlDays}
                 min={1}
                 max={365}
-                value={kioskTtlDays}
-                onChange={(e) => setKioskTtlDays(Number(e.target.value))}
+                isIntegerOnly
               />
-            </div>
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button
-                type="button"
-                className="btn btn-primary"
-                onClick={() => setPendingAction({ kind: "MINT_KIOSK" })}
-              >
-                Mint Scoped Kiosk Display Token
-              </button>
-            </div>
-          </div>
-          {mintedKiosk && (
-            <div className="alert-banner alert-info" style={{ marginTop: "0.75rem" }}>
-              <div style={{ wordBreak: "break-all" }} className="mono">
-                /wall/{mintedKiosk.gate_id}?kiosk_token={mintedKiosk.kiosk_token}
-              </div>
-              <div className="row-actions" style={{ marginTop: "0.5rem" }}>
-                <button
-                  type="button"
-                  className="btn btn-success btn-sm"
-                  onClick={() =>
-                    onOpenWall(mintedKiosk.gate_id, mintedKiosk.kiosk_token)
-                  }
-                >
-                  Open {mintedKiosk.gate_id} Kiosk Display
-                </button>
-              </div>
-            </div>
-          )}
-        </div>
+            </Grid>
+
+            <HStack hAlign="end">
+              <Button
+                variant="primary"
+                icon={<TvIcon width={14} height={14} />}
+                label="Mint WALL_KIOSK Token (Biometric Seal)"
+                onClick={() => setBioAction({ kind: "MINT_KIOSK_TOKEN" })}
+              />
+            </HStack>
+
+            {mintedKiosk && kioskUrl && (
+              <Banner
+                status="success"
+                title={`Kiosk URL Ready for ${humanGateLabel(mintedKiosk.gate_id)}`}
+                description={kioskUrl}
+                collapsible={false}
+                endContent={
+                  <HStack gap={1.5}>
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Copy URL"
+                      onClick={() => {
+                        void navigator.clipboard?.writeText(kioskUrl);
+                        setStatusMsg("Copied WALL_KIOSK URL to clipboard.");
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      label="Launch Wall Now"
+                      onClick={() => {
+                        setStoredKioskToken(
+                          mintedKiosk.gate_id,
+                          mintedKiosk.kiosk_token
+                        );
+                        onOpenWall(mintedKiosk.gate_id);
+                      }}
+                    />
+                  </HStack>
+                }
+              />
+            )}
+          </VStack>
+        </Card>
       )}
 
+      <Dialog
+        isOpen={editingDevice !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingDevice(null);
+        }}
+        aria-label="Configure Terminal"
+        width={520}
+      >
+        <Layout>
+          <DialogHeader
+            title={
+              editingDevice
+                ? `Configure ${editingDevice.serial_number}`
+                : "Configure Terminal"
+            }
+            subtitle={editingDevice ? humanGateLabel(editingDevice.gate_id) : undefined}
+            onOpenChange={(open) => {
+              if (!open) setEditingDevice(null);
+            }}
+          />
+          <LayoutContent>
+            <VStack gap={3}>
+              <TextInput
+                label="Display Name"
+                value={editDisplayName}
+                onChange={setEditDisplayName}
+              />
+              <Selector
+                label="Operational Mode"
+                value={editMode}
+                onChange={(v) => setEditMode(v as DeviceOperationalMode)}
+                options={(
+                  Object.keys(OPERATIONAL_MODE_META) as DeviceOperationalMode[]
+                ).map((m) => ({
+                  label: OPERATIONAL_MODE_META[m].label,
+                  value: m,
+                }))}
+              />
+              <Selector
+                label="Mounting / Dock State"
+                value={editDockState}
+                onChange={(v) => setEditDockState(v as DeviceDockState)}
+                options={(Object.keys(DOCK_STATE_LABELS) as DeviceDockState[]).map(
+                  (d) => ({
+                    label: DOCK_STATE_LABELS[d],
+                    value: d,
+                  })
+                )}
+              />
+              <NumberInput
+                label="Duplicate Scan Cooldown (seconds)"
+                value={editCooldownSec}
+                onChange={setEditCooldownSec}
+                min={10}
+                max={3600}
+                isIntegerOnly
+              />
+              <Switch
+                label="Terminal Enabled in Active Polling"
+                value={editEnabled}
+                onChange={setEditEnabled}
+              />
+            </VStack>
+          </LayoutContent>
+          <LayoutFooter>
+            <HStack hAlign="end" gap={2}>
+              <Button
+                variant="secondary"
+                label="Cancel"
+                onClick={() => setEditingDevice(null)}
+              />
+              <Button
+                variant="primary"
+                label="Save Terminal Configuration"
+                onClick={handleSaveDeviceConfig}
+              />
+            </HStack>
+          </LayoutFooter>
+        </Layout>
+      </Dialog>
+
       <BiometricApproverModal
-        isOpen={pendingAction !== null}
+        isOpen={bioAction !== null}
         actionLabel={
-          pendingAction?.kind === "MINT_KIOSK"
-            ? `Mint WALL_KIOSK Display Token (${kioskGateId})`
-            : pendingAction?.kind === "RESYNC_DEVICE"
-              ? `Full Resync Spare FRT (${pendingAction.serial})`
-              : `Update Terminal Mode (${pendingAction?.serial ?? ""})`
+          bioAction?.kind === "RESYNC_SPARE"
+            ? `Resync Spare Terminal ${bioAction.serial}`
+            : bioAction?.kind === "MINT_KIOSK_TOKEN"
+            ? `Mint Scoped WALL_KIOSK Token (${humanGateLabel(kioskGate)})`
+            : `Modify Terminal Mode (${bioAction?.serial ?? ""})`
         }
         expectedAction={
-          pendingAction?.kind === "MINT_KIOSK"
+          bioAction?.kind === "MINT_KIOSK_TOKEN"
             ? "POLICY_GOVERNANCE_MUTATION"
             : "DEVICE_MODE_CHANGE"
         }
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}
-        onCancel={() => setPendingAction(null)}
+        onCancel={() => setBioAction(null)}
       />
-    </div>
+    </VStack>
   );
 }

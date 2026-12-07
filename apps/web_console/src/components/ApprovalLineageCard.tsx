@@ -1,5 +1,16 @@
+import { Badge } from "@astryxdesign/core/Badge";
+import { Card } from "@astryxdesign/core/Card";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Text } from "@astryxdesign/core/Text";
+import { VStack } from "@astryxdesign/core/VStack";
 import { formatIstTimestamp } from "../api/client";
 import type { ApprovalLineageSummary } from "../api/types";
+import { SPONSOR_TYPE_LABELS } from "../utils/humanLabels";
+import { ShieldIcon } from "./Icons";
 
 interface ApprovalLineageCardProps {
   lineage: ApprovalLineageSummary;
@@ -14,102 +25,141 @@ export function ApprovalLineageCard({
 }: ApprovalLineageCardProps) {
   const created = lineage.created_approval;
   const renewed = lineage.last_renewal_approval;
+  const isMultiQuarter = lineage.active_sponsors.length > 1;
 
   return (
-    <section className="lineage-card" aria-label={title}>
-      <div className="lineage-header">
-        <h4 className="lineage-title">{title}</h4>
-        {qrVersion !== undefined && qrVersion !== null && (
-          <span className="badge badge-sky mono">QR Slip v{qrVersion}</span>
-        )}
-      </div>
+    <section className="afs-lineage-seal" aria-label={title}>
+      <VStack gap={3}>
+        <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+          <HStack gap={2} vAlign="center">
+            <ShieldIcon width={16} height={16} />
+            <Heading level={4}>{title}</Heading>
+          </HStack>
+          <HStack gap={2} vAlign="center">
+            {isMultiQuarter && (
+              <Badge
+                variant="purple"
+                label={`Multi-Quarter (${lineage.active_sponsors.length} houses)`}
+              />
+            )}
+            {qrVersion !== undefined && qrVersion !== null && (
+              <Badge variant="blue" label={`QR Slip v${qrVersion}`} />
+            )}
+          </HStack>
+        </HStack>
 
-      <div className="lineage-grid">
-        <div className="lineage-block">
-          <div className="lineage-block-label">Approved &amp; Created By</div>
-          <div>
-            <strong>
-              {created.approver_rank} {created.approver_full_name}
-            </strong>{" "}
-            <span className="mono">({created.approver_service_no})</span>
-          </div>
-          <div className="row-actions" style={{ marginTop: "0.35rem" }}>
-            <span className="badge badge-green">{created.verify_method}</span>
-            <span className="badge badge-neutral">
-              {created.device_display_name} ({created.device_serial})
-            </span>
-          </div>
-          <div style={{ marginTop: "0.3rem", color: "var(--text-muted)" }}>
-            {formatIstTimestamp(created.approved_at)}
-          </div>
-        </div>
+        <Divider />
 
-        <div className="lineage-block">
-          <div className="lineage-block-label">Last Renewed / Extended By</div>
-          {renewed ? (
-            <>
-              <div>
-                <strong>
-                  {renewed.approver_rank} {renewed.approver_full_name}
-                </strong>{" "}
-                <span className="mono">({renewed.approver_service_no})</span>
-              </div>
-              <div className="row-actions" style={{ marginTop: "0.35rem" }}>
-                <span className="badge badge-sky">{renewed.verify_method}</span>
-                <span className="badge badge-neutral">
-                  {renewed.device_display_name} ({renewed.device_serial})
-                </span>
-              </div>
-              <div style={{ marginTop: "0.3rem", color: "var(--text-muted)" }}>
-                {formatIstTimestamp(renewed.approved_at)}
-              </div>
-            </>
-          ) : (
-            <div style={{ color: "var(--text-muted)" }}>
-              Initial Issue (No subsequent renewals recorded)
-            </div>
-          )}
-        </div>
+        <Grid columns={{ minWidth: 210 }} gap={3}>
+          <Card padding={3}>
+            <VStack gap={1.5}>
+              <Text type="supporting" weight="bold">
+                AUTHORIZED AT CREATION BY
+              </Text>
+              <Text weight="bold">
+                {created.approver_rank} {created.approver_full_name}
+              </Text>
+              <Text type="code" color="secondary">
+                Service No: {created.approver_service_no}
+              </Text>
+              <HStack gap={1.5} wrap="wrap" vAlign="center">
+                <StatusDot variant="success" label="Biometric verified" />
+                <Badge variant="green" label={created.verify_method} />
+                <Badge
+                  variant="neutral"
+                  label={`${created.device_display_name} (${created.device_serial})`}
+                />
+              </HStack>
+              <Text type="supporting" color="secondary">
+                {formatIstTimestamp(created.approved_at)}
+              </Text>
+            </VStack>
+          </Card>
 
-        <div className="lineage-block">
-          <div className="lineage-block-label">Accountable Sponsor(s)</div>
-          {lineage.active_sponsors.length > 0 ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.4rem" }}>
-              {lineage.active_sponsors.map((sp) => (
-                <div key={sp.link_id}>
-                  <div>
-                    <strong>
-                      {sp.sponsor_rank_or_title ? `${sp.sponsor_rank_or_title} ` : ""}
-                      {sp.sponsor_full_name}
-                    </strong>{" "}
-                    <span className="mono">({sp.sponsor_display_pass_code})</span>
-                  </div>
-                  <div className="row-actions" style={{ marginTop: "0.2rem" }}>
-                    <span className="badge badge-neutral">{sp.relationship_label}</span>
-                    {sp.quarter_no && (
-                      <span className="badge badge-sky">Qtr: {sp.quarter_no}</span>
-                    )}
-                    {sp.is_primary_sponsor && (
-                      <span className="badge badge-green">PRIMARY</span>
-                    )}
-                  </div>
-                </div>
-              ))}
-            </div>
-          ) : lineage.sponsor_full_name || lineage.sponsor_service_no ? (
-            <div>
-              <strong>{lineage.sponsor_full_name ?? "Sponsor"}</strong>{" "}
-              {lineage.sponsor_service_no && (
-                <span className="mono">({lineage.sponsor_service_no})</span>
+          <Card padding={3}>
+            <VStack gap={1.5}>
+              <Text type="supporting" weight="bold">
+                LAST RENEWED / EXTENDED BY
+              </Text>
+              {renewed ? (
+                <>
+                  <Text weight="bold">
+                    {renewed.approver_rank} {renewed.approver_full_name}
+                  </Text>
+                  <Text type="code" color="secondary">
+                    Service No: {renewed.approver_service_no}
+                  </Text>
+                  <HStack gap={1.5} wrap="wrap" vAlign="center">
+                    <StatusDot variant="accent" label="Renewal biometric verified" />
+                    <Badge variant="blue" label={renewed.verify_method} />
+                    <Badge
+                      variant="neutral"
+                      label={`${renewed.device_display_name} (${renewed.device_serial})`}
+                    />
+                  </HStack>
+                  <Text type="supporting" color="secondary">
+                    {formatIstTimestamp(renewed.approved_at)}
+                  </Text>
+                </>
+              ) : (
+                <Text type="supporting" color="secondary">
+                  Original Issue — No Renewals Recorded Yet
+                </Text>
               )}
-            </div>
-          ) : (
-            <div style={{ color: "var(--text-muted)" }}>
-              Self-Sponsored / Master Station Account
-            </div>
-          )}
-        </div>
-      </div>
+            </VStack>
+          </Card>
+
+          <Card padding={3}>
+            <VStack gap={1.5}>
+              <Text type="supporting" weight="bold">
+                ACCOUNTABLE SPONSOR(S) &amp; QUARTERS
+              </Text>
+              {lineage.active_sponsors.length > 0 ? (
+                <VStack gap={2}>
+                  {lineage.active_sponsors.map((sp) => (
+                    <VStack key={sp.link_id} gap={1}>
+                      <Text weight="semibold">
+                        {sp.sponsor_rank_or_title
+                          ? `${sp.sponsor_rank_or_title} `
+                          : ""}
+                        {sp.sponsor_full_name}{" "}
+                        <Text type="code" color="secondary">
+                          ({sp.sponsor_display_pass_code})
+                        </Text>
+                      </Text>
+                      <HStack gap={1} wrap="wrap">
+                        <Badge
+                          variant="neutral"
+                          label={`${sp.relationship_label} · ${SPONSOR_TYPE_LABELS[sp.sponsor_type] ?? sp.sponsor_type}`}
+                        />
+                        {sp.quarter_no && (
+                          <Badge variant="cyan" label={`Qtr: ${sp.quarter_no}`} />
+                        )}
+                        {sp.is_primary_sponsor && (
+                          <Badge variant="green" label="PRIMARY" />
+                        )}
+                      </HStack>
+                    </VStack>
+                  ))}
+                </VStack>
+              ) : lineage.sponsor_full_name || lineage.sponsor_service_no ? (
+                <Text weight="semibold">
+                  {lineage.sponsor_full_name ?? "Sponsor"}{" "}
+                  {lineage.sponsor_service_no && (
+                    <Text type="code" color="secondary">
+                      ({lineage.sponsor_service_no})
+                    </Text>
+                  )}
+                </Text>
+              ) : (
+                <Text type="supporting" color="secondary">
+                  Self-Sponsored / Master Station Account
+                </Text>
+              )}
+            </VStack>
+          </Card>
+        </Grid>
+      </VStack>
     </section>
   );
 }

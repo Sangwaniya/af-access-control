@@ -1,13 +1,42 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, apiRequest } from "../api/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { NumberInput } from "@astryxdesign/core/NumberInput";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { ToggleButton } from "@astryxdesign/core/ToggleButton";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest, formatIstTimestamp } from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
   type BreathalyzerCheckResponse,
   type BreathalyzerResult,
+  type DeviceResponse,
   type OperatorMeResponse,
   type ParsedOfflineVisitorDemographics,
-  type PresenceState,
+  type RfidCardColorBatch,
   type RfidCardResponse,
   type RfidPoolSeedResponse,
   type SecurityZone,
@@ -17,109 +46,192 @@ import {
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import {
+  PrinterIcon,
+  QrCodeIcon,
+  RefreshIcon,
+  ShieldIcon,
+  VisitorPassIcon,
+} from "../components/Icons";
+import { IdentityPickerField } from "../components/IdentityPickerField";
+import {
+  BA_RESULT_LABELS,
+  humanGateLabel,
+  RFID_BATCH_LABELS,
+  RFID_STATUS_LABELS,
+  SECURITY_ZONE_META,
+  VISITOR_STATUS_LABELS,
+} from "../utils/humanLabels";
 
 interface VisitorRfidAndBaTabProps {
   me: OperatorMeResponse;
   token: string;
   activePolicy: StationPolicyPayload | null;
+  refreshSignal?: number;
+  onInspectEntity?: (entity: InspectedEntity) => void;
 }
 
-type PendingModal = "ISSUE_VISITOR" | "SENTRY_OVERRIDE" | null;
+type VisitorWorkspaceTab = "VISITOR_DESK" | "SENTRY_CHECKS";
+type RfidGridFilter = "MATCH_ZONE" | "AVAILABLE_ONLY" | "ALL" | RfidCardColorBatch;
+
+const SUBZONES = [
+  { code: "COE", label: "COE · Station HQ / Tech Wing" },
+  { code: "COM", label: "COM · Shopping & Community" },
+  { code: "V2M", label: "V2M · Visiting Quarters" },
+  { code: "HT", label: "HT · Hired Transport / Hangar" },
+] as const;
+
+function tileBatchClass(batch: RfidCardColorBatch): string {
+  switch (batch) {
+    case "PINK_DOMESTIC":
+      return "batch-pink";
+    case "AMBER_SCHOOL":
+      return "batch-amber";
+    case "RED_TECHNICAL":
+      return "batch-red";
+    case "BLUE_SPECIAL":
+      return "batch-blue";
+  }
+}
+
+function defaultBatchForZone(zone: SecurityZone): RfidCardColorBatch {
+  if (zone === "SCHOOL_AMBER") return "AMBER_SCHOOL";
+  if (zone === "TECHNICAL_RED") return "RED_TECHNICAL";
+  return "PINK_DOMESTIC";
+}
 
 export function VisitorRfidAndBaTab({
   me,
   token,
   activePolicy,
+  refreshSignal = 0,
+  onInspectEntity,
 }: VisitorRfidAndBaTabProps) {
-  const [passes, setPasses] = useState<VisitorPassResponse[]>([]);
-  const [selectedPass, setSelectedPass] = useState<VisitorPassResponse | null>(
-    null
-  );
-  const [availableCards, setAvailableCards] = useState<RfidCardResponse[]>([]);
+  const [workspaceTab, setWorkspaceTab] =
+    useState<VisitorWorkspaceTab>("VISITOR_DESK");
 
-  // Offline QR Parser
-  const [rawQrPayload, setRawQrPayload] = useState("");
+  const [rfidCards, setRfidCards] = useState<RfidCardResponse[]>([]);
+  const [visitorPasses, setVisitorPasses] = useState<VisitorPassResponse[]>([]);
+  const [devices, setDevices] = useState<DeviceResponse[]>([]);
+  const [loadingLists, setLoadingLists] = useState(false);
+
+  const [offlineQrPayload, setOfflineQrPayload] = useState("");
   const [parsedQr, setParsedQr] =
     useState<ParsedOfflineVisitorDemographics | null>(null);
-
-  // Visitor Issue Form
-  const [visitorName, setVisitorName] = useState("");
-  const [visitorLocality, setVisitorLocality] = useState("");
+  const [visitorFullName, setVisitorFullName] = useState("");
+  const [visitorPhone, setVisitorPhone] = useState("");
+  const [localitySummary, setLocalitySummary] = useState("");
   const [assignedZone, setAssignedZone] =
     useState<SecurityZone>("DOMESTIC_GREEN");
-  const [subzones, setSubzones] = useState<string[]>([]);
-  const [hostId, setHostId] = useState("");
-  const [hostQuarterOrUnit, setHostQuarterOrUnit] = useState("QTR-P1");
-  const [escortId, setEscortId] = useState("");
-  const [rfidCardNo, setRfidCardNo] = useState<string>("");
-  const [purpose, setPurpose] = useState("Official station duty visit");
-  const [gateId, setGateId] = useState("G1_PASS");
+  const [selectedSubzones, setSelectedSubzones] = useState<string[]>(["COM"]);
+  const [hostIdentityId, setHostIdentityId] = useState("");
+  const [hostQuarterOrUnit, setHostQuarterOrUnit] = useState("");
+  const [escortIdentityId, setEscortIdentityId] = useState("");
+  const [purposeOfVisit, setPurposeOfVisit] = useState("Official / Domestic Visit");
+  const [checkedInGate, setCheckedInGate] = useState("G1_PASS");
 
-  // BA Check Form
-  const [baGateId, setBaGateId] = useState("G2_MAIN");
-  const [analyzerSerial, setAnalyzerSerial] = useState("BA-SULUR-01");
-  const [baSubjectIdentityId, setBaSubjectIdentityId] = useState("");
-  const [baSubjectVisitorId, setBaSubjectVisitorId] = useState("");
-  const [bacReading, setBacReading] = useState("0.0");
-  const [baResult, setBaResult] =
-    useState<BreathalyzerResult>("PASS_ZERO_BAC");
-  const [baNotes, setBaNotes] = useState("");
-
-  // Sentry Cooldown Override Form
-  const [overrideIdentityId, setOverrideIdentityId] = useState("");
-  const [overrideDeviceSerial, setOverrideDeviceSerial] =
-    useState("ESSL-SULUR-003");
-  const [overrideDirection, setOverrideDirection] =
-    useState<PresenceState>("OUTSIDE");
-  const [overrideReason, setOverrideReason] = useState(
-    "Verified dual sentry visual clearance"
+  const [rfidFilter, setRfidFilter] = useState<RfidGridFilter>("MATCH_ZONE");
+  const [selectedRfidCard, setSelectedRfidCard] = useState<number | null>(null);
+  const [printablePass, setPrintablePass] = useState<VisitorPassResponse | null>(
+    null
   );
 
-  const [pendingModal, setPendingModal] = useState<PendingModal>(null);
+  const [baGateId, setBaGateId] = useState("G2_MAIN");
+  const [analyzerSerial, setAnalyzerSerial] = useState("BA-ALK-SULUR-01");
+  const [baSubjectKind, setBaSubjectKind] = useState<"IDENTITY" | "VISITOR_PASS">(
+    "IDENTITY"
+  );
+  const [baIdentityId, setBaIdentityId] = useState("");
+  const [baVisitorPassId, setBaVisitorPassId] = useState("");
+  const [baBacValue, setBaBacValue] = useState<number>(0);
+  const [baNotes, setBaNotes] = useState("");
+  const [lastBaResult, setLastBaResult] =
+    useState<BreathalyzerCheckResponse | null>(null);
+
+  const [overrideIdentityId, setOverrideIdentityId] = useState("");
+  const [overrideDeviceSerial, setOverrideDeviceSerial] = useState("");
+  const [overrideDirection, setOverrideDirection] = useState<"IN" | "OUT">("IN");
+  const [overrideReason, setOverrideReason] = useState("");
+
+  const [pendingBioKind, setPendingBioKind] = useState<
+    "ISSUE_VISITOR_PASS" | "COOLDOWN_OVERRIDE" | null
+  >(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const canIssueVisitor =
-    (me.role === "MASTER_ADMIN" ||
-      me.role === "PASS_AUTHORIZER" ||
-      me.role === "DATA_FEEDER") &&
-    me.effective_capabilities.includes("ISSUE_VISITOR_PASS");
+  const escortRequiredZones = useMemo(
+    () => activePolicy?.visitor_escort_zones ?? ["TECHNICAL_RED"],
+    [activePolicy]
+  );
+  const requiresEscort = escortRequiredZones.includes(assignedZone);
 
-  const canSentryActions =
-    me.role === "MASTER_ADMIN" ||
-    me.role === "PASS_AUTHORIZER" ||
-    me.role === "GATE_SENTRY";
-
-  const escortRequired = (
-    activePolicy?.visitor_escort_zones ?? ["TECHNICAL_RED"]
-  ).includes(assignedZone);
-
-  const loadVisitorData = useCallback(async () => {
+  const loadAll = useCallback(async () => {
+    setLoadingLists(true);
     try {
-      const [passList, cards] = await Promise.all([
-        apiRequest<VisitorPassResponse[]>("/api/v1/visitors/passes", {
-          token,
-          params: { limit: 40 },
-        }),
+      const [cards, passes, devs] = await Promise.all([
         apiRequest<RfidCardResponse[]>("/api/v1/visitors/rfid-cards", {
           token,
-          params: { status: "AVAILABLE" },
-        }),
+        }).catch(() => []),
+        apiRequest<VisitorPassResponse[]>("/api/v1/visitors/passes", {
+          token,
+          params: { limit: 100 },
+        }).catch(() => []),
+        apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
       ]);
-      setPasses(passList);
-      setAvailableCards(cards);
-    } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Failed to load visitor pool"
-      );
+      setRfidCards(cards);
+      setVisitorPasses(passes);
+      setDevices(devs);
+      const firstGateDev = devs.find((d) => d.is_enabled);
+      if (firstGateDev) {
+        setOverrideDeviceSerial((prev) => prev || firstGateDev.serial_number);
+      }
+    } finally {
+      setLoadingLists(false);
     }
   }, [token]);
 
   useEffect(() => {
-    void loadVisitorData();
-  }, [loadVisitorData]);
+    void loadAll();
+  }, [loadAll, refreshSignal]);
+
+  const rfidCounts = useMemo(() => {
+    let available = 0;
+    let issued = 0;
+    let retiredOrLost = 0;
+    for (const c of rfidCards) {
+      if (c.status === "AVAILABLE") available += 1;
+      else if (c.status === "ISSUED") issued += 1;
+      else retiredOrLost += 1;
+    }
+    return { total: rfidCards.length, available, issued, retiredOrLost };
+  }, [rfidCards]);
+
+  const visibleRfidCards = useMemo(() => {
+    const zoneBatch = defaultBatchForZone(assignedZone);
+    return rfidCards.filter((card) => {
+      if (rfidFilter === "AVAILABLE_ONLY") {
+        return card.status === "AVAILABLE";
+      }
+      if (rfidFilter === "MATCH_ZONE") {
+        return (
+          card.color_batch === zoneBatch || card.color_batch === "BLUE_SPECIAL"
+        );
+      }
+      if (rfidFilter === "ALL") {
+        return true;
+      }
+      return card.color_batch === rfidFilter;
+    });
+  }, [rfidCards, rfidFilter, assignedZone]);
 
   async function handleParseOfflineQr() {
+    if (!offlineQrPayload.trim()) {
+      setErrorMsg("Scan or paste an offline e-Aadhaar / Secure QR string first.");
+      return;
+    }
     setErrorMsg(null);
     setStatusMsg(null);
     try {
@@ -128,63 +240,206 @@ export function VisitorRfidAndBaTab({
         {
           method: "POST",
           token,
-          body: { raw_qr_payload: rawQrPayload.trim() },
+          body: { raw_qr_payload: offlineQrPayload.trim() },
         }
       );
       setParsedQr(parsed);
-      setVisitorName(parsed.full_name);
-      setVisitorLocality(parsed.locality_city_state ?? "");
+      setVisitorFullName(parsed.full_name);
+      if (parsed.locality_city_state) {
+        setLocalitySummary(parsed.locality_city_state);
+      }
       setStatusMsg(
-        `Offline QR parsed in RAM: ${parsed.full_name} (${parsed.id_redaction_marker})`
+        `Offline QR decoded in RAM: ${parsed.full_name} (${parsed.id_redaction_marker})`
       );
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Offline QR parsing failed"
-      );
+      setErrorMsg(formatOperatorError(err, "Unable to parse offline QR payload"));
     }
   }
 
   async function handleSeedRfidPool() {
     setErrorMsg(null);
+    setStatusMsg(null);
     try {
       const res = await apiRequest<RfidPoolSeedResponse>(
         "/api/v1/visitors/rfid-cards/seed",
-        { method: "POST", token }
-      );
-      setStatusMsg(
-        `RFID Pool synced: ${res.total_cards} total (${res.newly_seeded_count} newly seeded)`
-      );
-      await loadVisitorData();
-    } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "RFID seed failed");
-    }
-  }
-
-  async function handleCheckoutPass(passId: string) {
-    setErrorMsg(null);
-    try {
-      const closed = await apiRequest<VisitorPassResponse>(
-        `/api/v1/visitors/passes/${passId}/checkout`,
         {
           method: "POST",
           token,
-          body: { checked_out_gate_id: gateId },
         }
       );
       setStatusMsg(
-        `Checked out ${closed.pass_number} · RFID ${closed.rfid_card_label ?? "none"} returned`
+        `200-Card RFID Pool ready: ${res.total_cards} cards (${res.newly_seeded_count} newly created).`
       );
-      setSelectedPass(closed);
-      await loadVisitorData();
+      void loadAll();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "Checkout failed");
+      setErrorMsg(formatOperatorError(err, "Failed to seed 200-card RFID pool"));
     }
   }
 
-  async function handleRecordBaCheck(e: FormEvent) {
-    e.preventDefault();
+  function handleZoneChange(nextZone: SecurityZone) {
+    setAssignedZone(nextZone);
+    if (nextZone === "TECHNICAL_RED") {
+      setSelectedSubzones(["COE"]);
+    } else if (nextZone === "SCHOOL_AMBER") {
+      setSelectedSubzones(["COM"]);
+    }
+    if (selectedRfidCard !== null) {
+      const card = rfidCards.find((c) => c.card_number === selectedRfidCard);
+      if (card && card.allowed_zone !== nextZone && card.color_batch !== "BLUE_SPECIAL") {
+        setSelectedRfidCard(null);
+      }
+    }
+  }
+
+  function handleRequestIssuePass() {
+    setErrorMsg(null);
+    setWarningMsg(null);
+
+    if (!offlineQrPayload.trim() && !visitorFullName.trim()) {
+      setErrorMsg(
+        "Scan an offline QR code or enter Visitor Full Name before issuing a pass."
+      );
+      return;
+    }
+    if (!hostIdentityId.trim() || !hostQuarterOrUnit.trim()) {
+      setErrorMsg(
+        "Host Identity UUID and Host Quarter / Unit are required before issuing a visitor pass."
+      );
+      return;
+    }
+    if (requiresEscort && !escortIdentityId.trim()) {
+      setErrorMsg(
+        `Mandatory Escort Required: ${SECURITY_ZONE_META[assignedZone].label} requires linking an authorised Escort Identity UUID.`
+      );
+      return;
+    }
+    if (!purposeOfVisit.trim()) {
+      setErrorMsg("Enter a brief Purpose of Visit.");
+      return;
+    }
+    setPendingBioKind("ISSUE_VISITOR_PASS");
+  }
+
+  async function handleConfirmBiometric(
+    ticket: string,
+    _stamp: ApproverStampRecord | null
+  ) {
     setErrorMsg(null);
     setStatusMsg(null);
+
+    try {
+      if (pendingBioKind === "ISSUE_VISITOR_PASS") {
+        const created = await apiRequest<VisitorPassResponse>(
+          "/api/v1/visitors/passes",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              offline_qr_payload: offlineQrPayload.trim() || null,
+              visitor_full_name: visitorFullName.trim() || null,
+              visitor_phone: visitorPhone.trim() || null,
+              locality_summary: localitySummary.trim() || null,
+              id_verification_source: parsedQr ? "OFFLINE_QR_SCAN" : "MANUAL_GOVT_ID",
+              visitor_photo_b64: parsedQr?.embedded_photo_b64 ?? null,
+              assigned_zone: assignedZone,
+              granular_subzones: selectedSubzones,
+              host_identity_id: hostIdentityId.trim(),
+              host_quarter_or_unit: hostQuarterOrUnit.trim(),
+              escort_identity_id: escortIdentityId.trim() || null,
+              rfid_card_number: selectedRfidCard,
+              purpose_of_visit: purposeOfVisit.trim(),
+              checked_in_gate_id: checkedInGate,
+            },
+          }
+        );
+        setPrintablePass(created);
+        setStatusMsg(
+          `Issued Visitor Pass ${created.pass_number} for ${created.visitor_full_name}${
+            created.rfid_card_label ? ` (RFID ${created.rfid_card_label})` : ""
+          }.`
+        );
+        setPendingBioKind(null);
+        setOfflineQrPayload("");
+        setParsedQr(null);
+        setVisitorFullName("");
+        setVisitorPhone("");
+        setLocalitySummary("");
+        setSelectedRfidCard(null);
+        void loadAll();
+        return;
+      }
+
+      if (pendingBioKind === "COOLDOWN_OVERRIDE") {
+        const resp = await apiRequest<SentryCooldownOverrideResponse>(
+          "/api/v1/adms/sentry-override",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              identity_id: overrideIdentityId.trim(),
+              device_serial: overrideDeviceSerial.trim(),
+              forced_direction: overrideDirection,
+              reason_note: overrideReason.trim(),
+            },
+          }
+        );
+        setStatusMsg(
+          `Cooldown Override Sealed: ${resp.display_pass_code} forced ${resp.resulting_presence} at ${humanGateLabel(resp.gate_id)}.`
+        );
+        setPendingBioKind(null);
+        setOverrideReason("");
+      }
+    } catch (err) {
+      setPendingBioKind(null);
+      setErrorMsg(formatOperatorError(err, "Biometric visitor/sentry operation failed"));
+    }
+  }
+
+  async function handleCheckoutVisitor(pass: VisitorPassResponse) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const updated = await apiRequest<VisitorPassResponse>(
+        `/api/v1/visitors/passes/${pass.id}/checkout`,
+        {
+          method: "POST",
+          token,
+          body: { checked_out_gate_id: checkedInGate },
+        }
+      );
+      setStatusMsg(
+        `Checked out ${updated.visitor_full_name} (${updated.pass_number}) and released RFID card.`
+      );
+      if (printablePass?.id === updated.id) {
+        setPrintablePass(updated);
+      }
+      void loadAll();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Visitor checkout failed"));
+    }
+  }
+
+  async function handleQuickBaSubmit(result: BreathalyzerResult) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (baSubjectKind === "IDENTITY" && !baIdentityId.trim()) {
+      setErrorMsg("Pick a Subject Identity UUID before recording a Breathalyzer check.");
+      return;
+    }
+    if (baSubjectKind === "VISITOR_PASS" && !baVisitorPassId.trim()) {
+      setErrorMsg("Select an Active Visitor Pass before recording a Breathalyzer check.");
+      return;
+    }
+
+    const bacVal =
+      result === "PASS_ZERO_BAC"
+        ? 0
+        : baBacValue > 0
+        ? baBacValue
+        : 0.05;
+
     try {
       const res = await apiRequest<BreathalyzerCheckResponse>(
         "/api/v1/visitors/ba-checks",
@@ -193,605 +448,807 @@ export function VisitorRfidAndBaTab({
           token,
           body: {
             gate_id: baGateId,
-            analyzer_serial_no: analyzerSerial.trim(),
-            subject_identity_id: baSubjectIdentityId.trim() || null,
-            subject_visitor_pass_id: baSubjectVisitorId.trim() || null,
-            bac_mg_per_100ml: Number(bacReading),
-            result: baResult,
+            analyzer_serial_no: analyzerSerial.trim() || "BA-ALK-SULUR-01",
+            subject_identity_id:
+              baSubjectKind === "IDENTITY" ? baIdentityId.trim() : null,
+            subject_visitor_pass_id:
+              baSubjectKind === "VISITOR_PASS" ? baVisitorPassId.trim() : null,
+            bac_mg_per_100ml: bacVal,
+            result,
             notes: baNotes.trim() || null,
           },
         }
       );
-      setStatusMsg(
-        res.auto_suspended_access
-          ? `BA CHECK FAILED (${res.result}) — Subject automatically suspended (${res.subject_new_status})`
-          : `BA Check PASSED (${res.bac_mg_per_100ml} mg/100ml)`
-      );
-      await loadVisitorData();
+      setLastBaResult(res);
+      if (res.auto_suspended_access) {
+        setWarningMsg(
+          `BA Check ${BA_RESULT_LABELS[res.result]}: Subject automatically SUSPENDED and station access revoked!`
+        );
+      } else {
+        setStatusMsg(
+          `BA Check recorded at ${humanGateLabel(res.gate_id)}: 0.00 mg PASS.`
+        );
+      }
+      void loadAll();
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "BA Check submission failed"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to record Breathalyzer check"));
     }
   }
 
-  async function handleConfirmBiometric(
-    ticket: string,
-    _stamp: ApproverStampRecord | null
-  ) {
-    if (pendingModal === "ISSUE_VISITOR") {
-      const created = await apiRequest<VisitorPassResponse>(
-        "/api/v1/visitors/passes",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            offline_qr_payload: rawQrPayload.trim() || null,
-            visitor_full_name: visitorName.trim() || null,
-            locality_summary: visitorLocality.trim() || null,
-            assigned_zone: assignedZone,
-            granular_subzones: subzones,
-            host_identity_id: hostId.trim(),
-            host_quarter_or_unit: hostQuarterOrUnit.trim(),
-            escort_identity_id: escortId.trim() || null,
-            rfid_card_number: rfidCardNo ? Number(rfidCardNo) : null,
-            purpose_of_visit: purpose.trim(),
-            checked_in_gate_id: gateId,
-          },
-        }
-      );
-      setStatusMsg(
-        `Issued visitor pass ${created.pass_number} (${created.id_redaction_status})`
-      );
-      setSelectedPass(created);
-    } else if (pendingModal === "SENTRY_OVERRIDE") {
-      const ov = await apiRequest<SentryCooldownOverrideResponse>(
-        "/api/v1/adms/sentry-override",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            identity_id: overrideIdentityId.trim(),
-            device_serial: overrideDeviceSerial.trim(),
-            forced_direction: overrideDirection,
-            reason_note: overrideReason.trim(),
-          },
-        }
-      );
-      setStatusMsg(
-        `Cooldown Override executed for ${ov.display_pass_code} -> ${ov.resulting_presence}`
-      );
-    }
-    setPendingModal(null);
-    await loadVisitorData();
-  }
+  const activeVisitors = useMemo(
+    () =>
+      visitorPasses.filter(
+        (v) =>
+          v.status === "CHECKED_IN_ACTIVE" || v.status === "OVERSTAY_ALERT"
+      ),
+    [visitorPasses]
+  );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-      {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>Visitors, 200-RFID Cards &amp; Gate BA Check</Heading>
+          <Text type="supporting" color="secondary">
+            Zero-retention offline QR reception, visual 001–200 RFID card assignment &amp; 2-click gate breathalyzer logging
+          </Text>
+        </VStack>
 
-      {/* Offline QR & Issue Pass */}
-      {canIssueVisitor && (
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">
-                Visitor Pass Gate &amp; 001–200 Serialized RFID Pool
-              </h2>
-              <p className="topbar-subtitle">
-                DPDP-23 RAM-only QR parsing — raw national ID digits are never persisted or echoed
-              </p>
-            </div>
-            {me.role === "MASTER_ADMIN" && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => void handleSeedRfidPool()}
-              >
-                Seed 200 RFID Pool ({availableCards.length} available)
-              </button>
-            )}
-          </div>
-
-          <div className="card" style={{ background: "var(--bg-elevated)", marginBottom: "0.9rem" }}>
-            <div className="card-header" style={{ marginBottom: "0.45rem" }}>
-              <h4 className="card-title">Offline 2D QR Scanner (RAM-Only Redaction)</h4>
-              {parsedQr && (
-                <span className="badge badge-green">
-                  {parsedQr.id_redaction_marker}
-                </span>
-              )}
-            </div>
-            <div className="row-actions">
-              <input
-                className="input mono"
-                style={{ flex: 1, minWidth: "240px" }}
-                placeholder="Paste offline QR scanner payload (JSON / XML / numeric)"
-                value={rawQrPayload}
-                onChange={(e) => setRawQrPayload(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary"
-                onClick={() => void handleParseOfflineQr()}
-              >
-                Parse Offline QR
-              </button>
-            </div>
-            {parsedQr && (
-              <div style={{ marginTop: "0.5rem", fontSize: "0.84rem" }}>
-                Parsed: <strong>{parsedQr.full_name}</strong> · YOB:{" "}
-                {parsedQr.year_of_birth ?? "—"} · Locality:{" "}
-                {parsedQr.locality_city_state ?? "—"}
-              </div>
-            )}
-          </div>
-
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setPendingModal("ISSUE_VISITOR");
-            }}
-            className="form-grid"
+        <HStack gap={2} wrap="wrap">
+          <SegmentedControl
+            label="Reception vs Sentry tool switcher"
+            value={workspaceTab}
+            onChange={(v) => setWorkspaceTab(v as VisitorWorkspaceTab)}
           >
-            <div className="field-group">
-              <label htmlFor="vis-name">Visitor Full Name</label>
-              <input
-                id="vis-name"
-                className="input"
-                value={visitorName}
-                onChange={(e) => setVisitorName(e.target.value)}
-                required={!rawQrPayload.trim()}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-locality">City / Locality</label>
-              <input
-                id="vis-locality"
-                className="input"
-                value={visitorLocality}
-                onChange={(e) => setVisitorLocality(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-zone">Assigned Security Zone</label>
-              <select
-                id="vis-zone"
-                className="select"
-                value={assignedZone}
-                onChange={(e) => setAssignedZone(e.target.value as SecurityZone)}
-              >
-                <option value="DOMESTIC_GREEN">DOMESTIC_GREEN</option>
-                <option value="SCHOOL_AMBER">SCHOOL_AMBER</option>
-                <option value="TECHNICAL_RED">TECHNICAL_RED</option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-host">Host Identity UUID</label>
-              <input
-                id="vis-host"
-                className="input mono"
-                value={hostId}
-                onChange={(e) => setHostId(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-qtr">Host Quarter / Unit</label>
-              <input
-                id="vis-qtr"
-                className="input"
-                value={hostQuarterOrUnit}
-                onChange={(e) => setHostQuarterOrUnit(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-escort">
-                Escort Identity UUID{escortRequired ? " (MANDATORY)" : " (Optional)"}
-              </label>
-              <input
-                id="vis-escort"
-                className="input mono"
-                value={escortId}
-                onChange={(e) => setEscortId(e.target.value)}
-                required={escortRequired}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-rfid">001–200 Physical RFID Card</label>
-              <select
-                id="vis-rfid"
-                className="select mono"
-                value={rfidCardNo}
-                onChange={(e) => setRfidCardNo(e.target.value)}
-              >
-                <option value="">No RFID Card</option>
-                {availableCards.map((c) => (
-                  <option key={c.card_number} value={c.card_number}>
-                    {c.card_label} ({c.color_batch} · {c.allowed_zone})
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-purpose">Purpose</label>
-              <input
-                id="vis-purpose"
-                className="input"
-                value={purpose}
-                onChange={(e) => setPurpose(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="vis-gate">Check-In Gate</label>
-              <select
-                id="vis-gate"
-                className="select mono"
-                value={gateId}
-                onChange={(e) => setGateId(e.target.value)}
-              >
-                {STATION_GATES.map((g) => (
-                  <option key={g} value={g}>
-                    {g}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field-group">
-              <label>Subzones (COE / COM / V2M / HT)</label>
-              <div className="row-actions">
-                {(["COE", "COM", "V2M", "HT"] as const).map((sz) => (
-                  <label key={sz} className="row-actions" style={{ fontSize: "0.78rem" }}>
-                    <input
-                      type="checkbox"
-                      checked={subzones.includes(sz)}
-                      onChange={(e) =>
-                        setSubzones((prev) =>
-                          e.target.checked
-                            ? [...prev, sz]
-                            : prev.filter((item) => item !== sz)
-                        )
-                      }
+            <SegmentedControlItem
+              value="VISITOR_DESK"
+              label="Visitor Reception & 200-RFID"
+              icon={<VisitorPassIcon width={14} height={14} />}
+            />
+            <SegmentedControlItem
+              value="SENTRY_CHECKS"
+              label="BA Check & 60s Override"
+              icon={<ShieldIcon width={14} height={14} />}
+            />
+          </SegmentedControl>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            label="Refresh"
+            isLoading={loadingLists}
+            onClick={() => void loadAll()}
+          />
+        </HStack>
+      </HStack>
+
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        warningMsg={warningMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissWarning={() => setWarningMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
+
+      {workspaceTab === "VISITOR_DESK" && (
+        <VStack gap={4}>
+          <Grid columns={{ minWidth: 380, max: 2 }} gap={4}>
+            <VStack gap={3}>
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <HStack hAlign="between" vAlign="center">
+                    <Heading level={3}>1. Offline ID / QR Reception</Heading>
+                    <Badge label="[Aadhaar Redacted] Policy" variant="green" />
+                  </HStack>
+
+                  <HStack gap={2} vAlign="end" wrap="wrap">
+                    <div style={{ flex: "1 1 280px" }}>
+                      <TextInput
+                        label="Offline Govt QR / Secure QR Payload"
+                        value={offlineQrPayload}
+                        onChange={setOfflineQrPayload}
+                        placeholder="Scan XML / Secure QR or skip to manual name entry..."
+                        hasClear
+                      />
+                    </div>
+                    <Button
+                      variant="secondary"
+                      icon={<QrCodeIcon width={14} height={14} />}
+                      label="Decode QR in RAM"
+                      onClick={() => void handleParseOfflineQr()}
                     />
-                    {sz}
-                  </label>
-                ))}
-              </div>
-            </div>
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button type="submit" className="btn btn-primary">
-                Approve Biometrically &amp; Issue Pass
-              </button>
-            </div>
-          </form>
-        </div>
+                  </HStack>
+
+                  {parsedQr && (
+                    <Banner
+                      status="success"
+                      title={`QR Verified · ${parsedQr.id_redaction_marker}`}
+                      description={`Name: ${parsedQr.full_name} · Locality: ${parsedQr.locality_city_state ?? "Verified"}${
+                        parsedQr.year_of_birth ? ` · YOB: ${parsedQr.year_of_birth}` : ""
+                      }`}
+                      collapsible={false}
+                    />
+                  )}
+
+                  <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                    <TextInput
+                      label="Visitor Full Name"
+                      value={visitorFullName}
+                      onChange={setVisitorFullName}
+                      isRequired={!offlineQrPayload.trim()}
+                      placeholder="Full name"
+                    />
+                    <TextInput
+                      label="Visitor Mobile"
+                      value={visitorPhone}
+                      onChange={setVisitorPhone}
+                      isOptional
+                      placeholder="10-digit mobile"
+                    />
+                    <TextInput
+                      label="City / Locality Summary"
+                      value={localitySummary}
+                      onChange={setLocalitySummary}
+                      isOptional
+                      placeholder="e.g., Sulur, Coimbatore"
+                    />
+                    <TextInput
+                      label="Purpose of Visit"
+                      value={purposeOfVisit}
+                      onChange={setPurposeOfVisit}
+                      isRequired
+                    />
+                  </Grid>
+                </VStack>
+              </Card>
+
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <Heading level={3}>2. Security Zone, Host &amp; Escort</Heading>
+
+                  <VStack gap={1}>
+                    <Text type="supporting" weight="semibold">
+                      Security Zone Classification
+                    </Text>
+                    <SegmentedControl
+                      label="Visitor security zone"
+                      value={assignedZone}
+                      onChange={(v) => handleZoneChange(v as SecurityZone)}
+                      layout="fill"
+                    >
+                      {(Object.keys(SECURITY_ZONE_META) as SecurityZone[]).map(
+                        (zoneKey) => (
+                          <SegmentedControlItem
+                            key={zoneKey}
+                            value={zoneKey}
+                            label={SECURITY_ZONE_META[zoneKey].label}
+                          />
+                        )
+                      )}
+                    </SegmentedControl>
+                    <Text type="supporting" color="secondary">
+                      {SECURITY_ZONE_META[assignedZone].description}
+                    </Text>
+                  </VStack>
+
+                  {requiresEscort && (
+                    <Banner
+                      status="warning"
+                      title="Mandatory Escort Enforcement Active"
+                      description={`${SECURITY_ZONE_META[assignedZone].label} requires linking an authorised station Escort Identity UUID before pass issuance is permitted.`}
+                      collapsible={false}
+                    />
+                  )}
+
+                  <VStack gap={1}>
+                    <Text type="supporting" weight="semibold">
+                      Granular Enclave Subzones
+                    </Text>
+                    <HStack gap={1.5} wrap="wrap">
+                      {SUBZONES.map((sz) => {
+                        const active = selectedSubzones.includes(sz.code);
+                        return (
+                          <ToggleButton
+                            key={sz.code}
+                            label={sz.label}
+                            isPressed={active}
+                            size="sm"
+                            onPressedChange={(sel) =>
+                              setSelectedSubzones((prev) =>
+                                sel
+                                  ? [...new Set([...prev, sz.code])]
+                                  : prev.filter((item) => item !== sz.code)
+                              )
+                            }
+                          />
+                        );
+                      })}
+                    </HStack>
+                  </VStack>
+
+                  <IdentityPickerField
+                    label="Host Identity UUID"
+                    value={hostIdentityId}
+                    onChange={(idVal, picked) => {
+                      setHostIdentityId(idVal);
+                      if (picked && !hostQuarterOrUnit.trim()) {
+                        setHostQuarterOrUnit(
+                          picked.quarter_or_address ??
+                            picked.unit_or_org ??
+                            picked.display_pass_code
+                        );
+                      }
+                    }}
+                    token={token}
+                    isRequired
+                  />
+
+                  <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                    <TextInput
+                      label="Host Quarter or Unit"
+                      value={hostQuarterOrUnit}
+                      onChange={setHostQuarterOrUnit}
+                      isRequired
+                      placeholder="e.g., Qtr 14-B or 43 Wing Ops"
+                    />
+                    <Selector
+                      label="Check-In Gate Corridor"
+                      value={checkedInGate}
+                      onChange={setCheckedInGate}
+                      options={STATION_GATES.map((g) => ({
+                        label: humanGateLabel(g),
+                        value: g,
+                      }))}
+                    />
+                  </Grid>
+
+                  <IdentityPickerField
+                    label={
+                      requiresEscort
+                        ? "Mandatory Authorised Escort Identity UUID"
+                        : "Escort Identity UUID (Optional in Green/Amber)"
+                    }
+                    value={escortIdentityId}
+                    onChange={(idVal) => setEscortIdentityId(idVal)}
+                    token={token}
+                    isRequired={requiresEscort}
+                    isOptional={!requiresEscort}
+                  />
+                </VStack>
+              </Card>
+            </VStack>
+
+            <VStack gap={3}>
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Heading level={3}>
+                        3. Visual 001–200 RFID Card Pool Picker
+                      </Heading>
+                      <Text type="supporting" color="secondary">
+                        Available: {rfidCounts.available} · Issued: {rfidCounts.issued} · Lost/Retired: {rfidCounts.retiredOrLost}
+                      </Text>
+                    </VStack>
+                    {me.role === "MASTER_ADMIN" && rfidCounts.total === 0 && (
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        label="Seed 200-Card Pool (001–200)"
+                        onClick={() => void handleSeedRfidPool()}
+                      />
+                    )}
+                  </HStack>
+
+                  <HStack gap={1.5} wrap="wrap">
+                    {(
+                      [
+                        { id: "MATCH_ZONE", label: "Match Selected Zone" },
+                        { id: "PINK_DOMESTIC", label: "Pink 001–120" },
+                        { id: "AMBER_SCHOOL", label: "Amber 121–160" },
+                        { id: "RED_TECHNICAL", label: "Red 161–200" },
+                        { id: "AVAILABLE_ONLY", label: "Available Only" },
+                        { id: "ALL", label: "All 200 Cards" },
+                      ] as const
+                    ).map((chip) => (
+                      <ToggleButton
+                        key={chip.id}
+                        label={chip.label}
+                        isPressed={rfidFilter === chip.id}
+                        size="sm"
+                        onPressedChange={() => setRfidFilter(chip.id)}
+                      />
+                    ))}
+                  </HStack>
+
+                  {visibleRfidCards.length === 0 ? (
+                    <EmptyState
+                      title="No RFID cards in filter"
+                      description="Switch filter or seed the 200-card station pool."
+                      isCompact
+                    />
+                  ) : (
+                    <div
+                      className="afs-rfid-grid"
+                      role="listbox"
+                      aria-label="200-Card RFID Visual Grid"
+                    >
+                      {visibleRfidCards.map((card) => {
+                        const isAvail = card.status === "AVAILABLE";
+                        const isSel = selectedRfidCard === card.card_number;
+                        return (
+                          <button
+                            key={card.card_number}
+                            type="button"
+                            className={`afs-rfid-tile ${tileBatchClass(
+                              card.color_batch
+                            )} ${isSel ? "is-selected" : ""}`}
+                            disabled={!isAvail}
+                            aria-selected={isSel}
+                            aria-label={`RFID Card ${String(card.card_number).padStart(
+                              3,
+                              "0"
+                            )} ${RFID_BATCH_LABELS[card.color_batch]} ${
+                              RFID_STATUS_LABELS[card.status]
+                            }`}
+                            onClick={() =>
+                              setSelectedRfidCard((prev) =>
+                                prev === card.card_number
+                                  ? null
+                                  : card.card_number
+                              )
+                            }
+                          >
+                            <span>{String(card.card_number).padStart(3, "0")}</span>
+                            <span style={{ fontSize: "0.62rem", opacity: 0.85 }}>
+                              {card.status === "AVAILABLE"
+                                ? "FREE"
+                                : card.status === "ISSUED"
+                                ? "OUT"
+                                : "BLK"}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  <Divider />
+
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">
+                        Selected RFID Card:{" "}
+                        {selectedRfidCard !== null
+                          ? `#${String(selectedRfidCard).padStart(3, "0")}`
+                          : "None (Paper Slip Only)"}
+                      </Text>
+                      <Text type="supporting" color="secondary">
+                        Pass sealed via Authorizer Face / Fingerprint at Pass Gate
+                      </Text>
+                    </VStack>
+
+                    <Button
+                      variant="primary"
+                      size="lg"
+                      label="Issue Visitor Pass (Biometric Seal)"
+                      isDisabled={
+                        !hostIdentityId.trim() ||
+                        (requiresEscort && !escortIdentityId.trim())
+                      }
+                      onClick={handleRequestIssuePass}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+
+              {printablePass && (
+                <Card padding={4}>
+                  <VStack gap={3}>
+                    <HStack hAlign="between" vAlign="center">
+                      <Heading level={3}>Printable Visitor Gate Pass</Heading>
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        icon={<PrinterIcon width={14} height={14} />}
+                        label="Print Visitor Pass"
+                        onClick={() => window.print()}
+                      />
+                    </HStack>
+
+                    <div
+                      className="afs-printable-pass"
+                      data-testid="printable-visitor-pass"
+                    >
+                      <VStack gap={1.5}>
+                        <HStack hAlign="between" vAlign="center">
+                          <strong>AFS SULUR · VISITOR GATE PASS</strong>
+                          <strong>{printablePass.printable_pass_summary.pass_number}</strong>
+                        </HStack>
+                        <div>
+                          <strong>Visitor:</strong>{" "}
+                          {printablePass.printable_pass_summary.visitor_full_name}
+                        </div>
+                        <div>
+                          <strong>DPDP-23 Verification:</strong>{" "}
+                          {printablePass.printable_pass_summary.id_redaction_status}
+                        </div>
+                        <div>
+                          <strong>Zone &amp; Subzones:</strong>{" "}
+                          {
+                            SECURITY_ZONE_META[
+                              printablePass.printable_pass_summary.assigned_zone
+                            ].label
+                          }{" "}
+                          (
+                          {printablePass.printable_pass_summary.granular_subzones.join(
+                            ", "
+                          ) || "General"}
+                          )
+                        </div>
+                        <div>
+                          <strong>RFID Card:</strong>{" "}
+                          {printablePass.printable_pass_summary.rfid_card_label ??
+                            "No RFID Card"}
+                        </div>
+                        <div>
+                          <strong>Host:</strong>{" "}
+                          {printablePass.printable_pass_summary.host_summary}
+                        </div>
+                        {printablePass.printable_pass_summary.escort_summary && (
+                          <div>
+                            <strong>Mandatory Escort:</strong>{" "}
+                            {printablePass.printable_pass_summary.escort_summary}
+                          </div>
+                        )}
+                        <div>
+                          <strong>Valid IST:</strong>{" "}
+                          {printablePass.printable_pass_summary.valid_from_ist} →{" "}
+                          {printablePass.printable_pass_summary.valid_until_ist}
+                        </div>
+                        <div style={{ fontSize: "0.78rem", opacity: 0.85 }}>
+                          <strong>Sealed By:</strong>{" "}
+                          {printablePass.printable_pass_summary.approved_by}
+                        </div>
+                      </VStack>
+                    </div>
+
+                    <ApprovalLineageCard
+                      lineage={printablePass.approval_lineage}
+                      title={`Pass Approval · ${printablePass.pass_number}`}
+                    />
+                  </VStack>
+                </Card>
+              )}
+            </VStack>
+          </Grid>
+
+          <Card padding={4}>
+            <VStack gap={3}>
+              <HStack hAlign="between" vAlign="center">
+                <Heading level={3}>Visitor Passes Register</Heading>
+                <Badge label={`${visitorPasses.length} loaded`} variant="info" />
+              </HStack>
+
+              {visitorPasses.length === 0 ? (
+                <EmptyState
+                  title="No visitor passes issued yet"
+                  description="Issued domestic, school, and escorted technical passes appear here."
+                  isCompact
+                />
+              ) : (
+                <Table hasHover density="compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Pass No</TableHeaderCell>
+                      <TableHeaderCell>Visitor</TableHeaderCell>
+                      <TableHeaderCell>Zone &amp; RFID</TableHeaderCell>
+                      <TableHeaderCell>Host / Escort</TableHeaderCell>
+                      <TableHeaderCell>Valid Until (IST)</TableHeaderCell>
+                      <TableHeaderCell>Status</TableHeaderCell>
+                      <TableHeaderCell>Actions</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {visitorPasses.map((vp) => (
+                      <TableRow key={vp.id}>
+                        <TableCell>
+                          <Badge label={vp.pass_number} variant="info" />
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0}>
+                            <Text weight="semibold">{vp.visitor_full_name}</Text>
+                            <Text type="supporting" color="secondary">
+                              {vp.id_redaction_status}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1} vAlign="center">
+                            <Badge
+                              label={SECURITY_ZONE_META[vp.assigned_zone].label}
+                              variant={SECURITY_ZONE_META[vp.assigned_zone].badgeVariant}
+                            />
+                            {vp.rfid_card_label && (
+                              <Badge label={vp.rfid_card_label} variant="neutral" />
+                            )}
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0}>
+                            <Text type="supporting">
+                              Host: {vp.host_full_name} ({vp.host_quarter_or_unit})
+                            </Text>
+                            {vp.escort_full_name && (
+                              <Text type="supporting" color="secondary">
+                                Escort: {vp.escort_full_name}
+                              </Text>
+                            )}
+                          </VStack>
+                        </TableCell>
+                        <TableCell>{formatIstTimestamp(vp.valid_until)}</TableCell>
+                        <TableCell>
+                          <Badge
+                            label={VISITOR_STATUS_LABELS[vp.status]}
+                            variant={
+                              vp.status === "CHECKED_IN_ACTIVE"
+                                ? "green"
+                                : vp.status === "OVERSTAY_ALERT"
+                                ? "red"
+                                : "neutral"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1}>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              label="Slip"
+                              onClick={() => setPrintablePass(vp)}
+                            />
+                            {onInspectEntity && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                label="Inspect"
+                                onClick={() =>
+                                  onInspectEntity({ kind: "VISITOR_PASS", data: vp })
+                                }
+                              />
+                            )}
+                            {(vp.status === "CHECKED_IN_ACTIVE" ||
+                              vp.status === "OVERSTAY_ALERT") && (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                label="Check Out"
+                                onClick={() => void handleCheckoutVisitor(vp)}
+                              />
+                            )}
+                          </HStack>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </VStack>
+          </Card>
+        </VStack>
       )}
 
-      {/* Active Visitor Passes + Printable Preview */}
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Visitor Passes ({passes.length})</h3>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Pass #</th>
-                  <th>Visitor</th>
-                  <th>Zone / RFID</th>
-                  <th>Status</th>
-                  <th>Actions</th>
-                </tr>
-              </thead>
-              <tbody>
-                {passes.map((vp) => (
-                  <tr key={vp.id}>
-                    <td className="mono">{vp.pass_number}</td>
-                    <td>
-                      <div>
-                        <strong>{vp.visitor_full_name}</strong>
-                      </div>
-                      <span className="badge badge-green">
-                        {vp.id_redaction_status}
-                      </span>
-                    </td>
-                    <td>
-                      <div>{vp.assigned_zone}</div>
-                      <div className="mono" style={{ fontSize: "0.76rem" }}>
-                        {vp.rfid_card_label ?? "NO RFID"}
-                      </div>
-                    </td>
-                    <td>
-                      <span className="badge badge-sky">{vp.status}</span>
-                    </td>
-                    <td>
-                      <div className="row-actions">
-                        <button
-                          type="button"
-                          className="btn btn-secondary btn-sm"
-                          onClick={() => setSelectedPass(vp)}
-                        >
-                          Inspect
-                        </button>
-                        {(vp.status === "CHECKED_IN_ACTIVE" ||
-                          vp.status === "OVERSTAY_ALERT") &&
-                          (canIssueVisitor || canSentryActions) && (
-                            <button
-                              type="button"
-                              className="btn btn-warning btn-sm"
-                              onClick={() => void handleCheckoutPass(vp.id)}
-                            >
-                              Checkout
-                            </button>
-                          )}
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {workspaceTab === "SENTRY_CHECKS" && (
+        <Grid columns={{ minWidth: 380, max: 2 }} gap={4}>
+          <Card padding={4}>
+            <VStack gap={3}>
+              <VStack gap={0.5}>
+                <Heading level={3}>Fast 2-Click Breathalyzer (BA Check)</Heading>
+                <Text type="supporting" color="secondary">
+                  A positive BAC or refused test immediately revokes and suspends gate access until Pass Section reinstatement
+                </Text>
+              </VStack>
 
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">
-              Visitor Pass Preview &amp; ApprovalLineage
-            </h3>
-            {selectedPass && (
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => window.print()}
-              >
-                Print Slip
-              </button>
-            )}
-          </div>
-          {selectedPass ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}>
-              <ApprovalLineageCard lineage={selectedPass.approval_lineage} />
-              <div className="printable-slip">
-                <div
-                  style={{
-                    display: "flex",
-                    justifyContent: "space-between",
-                    fontWeight: 800,
-                    marginBottom: "0.4rem",
-                  }}
-                >
-                  <span>AFS SULUR VISITOR PASS</span>
-                  <span className="mono">
-                    {selectedPass.printable_pass_summary.pass_number}
-                  </span>
-                </div>
-                <div>
-                  Visitor:{" "}
-                  <strong>
-                    {selectedPass.printable_pass_summary.visitor_full_name}
-                  </strong>
-                </div>
-                <div>
-                  Zone: {selectedPass.printable_pass_summary.assigned_zone}{" "}
-                  {selectedPass.printable_pass_summary.granular_subzones.join(", ")}
-                </div>
-                <div>
-                  Host: {selectedPass.printable_pass_summary.host_summary}
-                </div>
-                {selectedPass.printable_pass_summary.escort_summary && (
-                  <div>
-                    Escort: {selectedPass.printable_pass_summary.escort_summary}
-                  </div>
-                )}
-                <div>
-                  RFID Card:{" "}
-                  {selectedPass.printable_pass_summary.rfid_card_label ?? "None"}
-                </div>
-                <div>
-                  Valid: {selectedPass.printable_pass_summary.valid_from_ist} →{" "}
-                  {selectedPass.printable_pass_summary.valid_until_ist}
-                </div>
-                <div>
-                  Privacy:{" "}
-                  <strong>
-                    {selectedPass.printable_pass_summary.id_redaction_status}
-                  </strong>{" "}
-                  · Approved By: {selectedPass.printable_pass_summary.approved_by}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <p style={{ color: "var(--text-muted)" }}>
-              Select any visitor pass to inspect its ApprovalLineage and printable slip.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* Sentry BA Check & Cooldown Override */}
-      {canSentryActions && (
-        <div className="grid-2">
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">Sentry Breathalyzer (BA Check)</h3>
-              <span className="badge badge-red">Auto-Suspends on Positive/Refusal</span>
-            </div>
-            <form
-              onSubmit={(e) => void handleRecordBaCheck(e)}
-              className="form-grid"
-            >
-              <div className="field-group">
-                <label htmlFor="ba-gate">Gate</label>
-                <select
-                  id="ba-gate"
-                  className="select mono"
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <Selector
+                  label="Gate Location"
                   value={baGateId}
-                  onChange={(e) => setBaGateId(e.target.value)}
-                >
-                  {STATION_GATES.map((g) => (
-                    <option key={g} value={g}>
-                      {g}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-analyzer">Analyzer Serial</label>
-                <input
-                  id="ba-analyzer"
-                  className="input mono"
+                  onChange={setBaGateId}
+                  options={STATION_GATES.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  }))}
+                />
+                <TextInput
+                  label="Alcometer Serial No"
                   value={analyzerSerial}
-                  onChange={(e) => setAnalyzerSerial(e.target.value)}
-                  required
+                  onChange={setAnalyzerSerial}
                 />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-id-uuid">Subject Identity UUID</label>
-                <input
-                  id="ba-id-uuid"
-                  className="input mono"
-                  value={baSubjectIdentityId}
-                  onChange={(e) => setBaSubjectIdentityId(e.target.value)}
-                  placeholder="Optional if visitor pass UUID set"
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-vis-uuid">Or Visitor Pass UUID</label>
-                <input
-                  id="ba-vis-uuid"
-                  className="input mono"
-                  value={baSubjectVisitorId}
-                  onChange={(e) => setBaSubjectVisitorId(e.target.value)}
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-bac">BAC (mg / 100ml)</label>
-                <input
-                  id="ba-bac"
-                  className="input mono"
-                  type="number"
-                  step="0.1"
-                  value={bacReading}
-                  onChange={(e) => setBacReading(e.target.value)}
-                  required
-                />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-res">Result</label>
-                <select
-                  id="ba-res"
-                  className="select"
-                  value={baResult}
-                  onChange={(e) =>
-                    setBaResult(e.target.value as BreathalyzerResult)
-                  }
-                >
-                  <option value="PASS_ZERO_BAC">PASS_ZERO_BAC</option>
-                  <option value="FAIL_POSITIVE_BAC">FAIL_POSITIVE_BAC</option>
-                  <option value="REFUSED_TEST">REFUSED_TEST</option>
-                </select>
-              </div>
-              <div className="field-group">
-                <label htmlFor="ba-notes">Sentry Notes</label>
-                <input
-                  id="ba-notes"
-                  className="input"
-                  value={baNotes}
-                  onChange={(e) => setBaNotes(e.target.value)}
-                />
-              </div>
-              <div style={{ display: "flex", alignItems: "flex-end" }}>
-                <button type="submit" className="btn btn-danger">
-                  Record Breathalyzer Check
-                </button>
-              </div>
-            </form>
-          </div>
+              </Grid>
 
-          <div className="card">
-            <div className="card-header">
-              <h3 className="card-title">Sentry 60s Cooldown Override</h3>
-            </div>
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                setPendingModal("SENTRY_OVERRIDE");
-              }}
-              className="form-grid"
-            >
-              <div className="field-group">
-                <label htmlFor="ov-id">Identity UUID</label>
-                <input
-                  id="ov-id"
-                  className="input mono"
-                  value={overrideIdentityId}
-                  onChange={(e) => setOverrideIdentityId(e.target.value)}
-                  required
+              <SegmentedControl
+                label="BA Check Subject Type"
+                value={baSubjectKind}
+                onChange={(v) =>
+                  setBaSubjectKind(v as "IDENTITY" | "VISITOR_PASS")
+                }
+              >
+                <SegmentedControlItem
+                  value="IDENTITY"
+                  label="Station Pass Holder"
                 />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ov-dev">Gate Terminal Serial</label>
-                <input
-                  id="ov-dev"
-                  className="input mono"
-                  value={overrideDeviceSerial}
-                  onChange={(e) => setOverrideDeviceSerial(e.target.value)}
-                  required
+                <SegmentedControlItem
+                  value="VISITOR_PASS"
+                  label="Active Visitor Pass"
                 />
-              </div>
-              <div className="field-group">
-                <label htmlFor="ov-dir">Forced Direction</label>
-                <select
-                  id="ov-dir"
-                  className="select"
-                  value={overrideDirection}
-                  onChange={(e) =>
-                    setOverrideDirection(e.target.value as PresenceState)
+              </SegmentedControl>
+
+              {baSubjectKind === "IDENTITY" ? (
+                <IdentityPickerField
+                  label="Subject Identity UUID"
+                  value={baIdentityId}
+                  onChange={(idVal) => setBaIdentityId(idVal)}
+                  token={token}
+                  isRequired
+                />
+              ) : (
+                <Selector
+                  label="Active Visitor Pass"
+                  value={baVisitorPassId}
+                  onChange={setBaVisitorPassId}
+                  options={
+                    activeVisitors.length > 0
+                      ? activeVisitors.map((vp) => ({
+                          label: `${vp.pass_number} · ${vp.visitor_full_name}`,
+                          value: vp.id,
+                        }))
+                      : [{ label: "No active visitor passes", value: "" }]
                   }
-                >
-                  <option value="OUTSIDE">OUTSIDE</option>
-                  <option value="INSIDE">INSIDE</option>
-                </select>
-              </div>
-              <div className="field-group">
-                <label htmlFor="ov-reason">Audit Reason</label>
-                <input
-                  id="ov-reason"
-                  className="input"
-                  value={overrideReason}
-                  onChange={(e) => setOverrideReason(e.target.value)}
-                  required
                 />
-              </div>
-              <div style={{ display: "flex", alignItems: "flex-end" }}>
-                <button type="submit" className="btn btn-warning">
-                  Override 60s Cooldown (Biometric)
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
+              )}
+
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <NumberInput
+                  label="Measured BAC (mg / 100 mL)"
+                  value={baBacValue}
+                  onChange={setBaBacValue}
+                  min={0}
+                  max={500}
+                  step={0.01}
+                />
+                <TextInput
+                  label="Sentry Duty Remarks"
+                  value={baNotes}
+                  onChange={setBaNotes}
+                  isOptional
+                  placeholder="Optional observation note"
+                />
+              </Grid>
+
+              <HStack gap={2} wrap="wrap">
+                <Button
+                  variant="primary"
+                  label="Log 0.00 PASS (Clear)"
+                  onClick={() => void handleQuickBaSubmit("PASS_ZERO_BAC")}
+                />
+                <Button
+                  variant="destructive"
+                  label="Log POSITIVE FAIL (Auto-Suspend)"
+                  onClick={() => void handleQuickBaSubmit("FAIL_POSITIVE_BAC")}
+                />
+                <Button
+                  variant="secondary"
+                  label="Log TEST REFUSED (Auto-Suspend)"
+                  onClick={() => void handleQuickBaSubmit("REFUSED_TEST")}
+                />
+              </HStack>
+
+              {lastBaResult && (
+                <Card padding={3} variant="muted">
+                  <MetadataList columns={2}>
+                    <MetadataListItem label="Last BA Result">
+                      {BA_RESULT_LABELS[lastBaResult.result]}
+                    </MetadataListItem>
+                    <MetadataListItem label="BAC Reading">
+                      {lastBaResult.bac_mg_per_100ml} mg/100mL
+                    </MetadataListItem>
+                    <MetadataListItem label="Auto-Suspended">
+                      {lastBaResult.auto_suspended_access ? "YES" : "NO"}
+                    </MetadataListItem>
+                    <MetadataListItem label="Recorded At">
+                      {formatIstTimestamp(lastBaResult.checked_at)}
+                    </MetadataListItem>
+                  </MetadataList>
+                </Card>
+              )}
+            </VStack>
+          </Card>
+
+          <Card padding={4}>
+            <VStack gap={3}>
+              <VStack gap={0.5}>
+                <Heading level={3}>60-Second Cooldown Sentry Override</Heading>
+                <Text type="supporting" color="secondary">
+                  Authorizes an immediate second scan within the 60s duplicate protection window with Authorizer biometric approval
+                </Text>
+              </VStack>
+
+              <IdentityPickerField
+                label="Subject Identity UUID"
+                value={overrideIdentityId}
+                onChange={(idVal) => setOverrideIdentityId(idVal)}
+                token={token}
+                isRequired
+              />
+
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <Selector
+                  label="Target FRT Reader Serial"
+                  value={overrideDeviceSerial}
+                  onChange={setOverrideDeviceSerial}
+                  options={
+                    devices.length > 0
+                      ? devices.map((d) => ({
+                          label: `${d.serial_number} (${humanGateLabel(d.gate_id)})`,
+                          value: d.serial_number,
+                        }))
+                      : [{ label: "ESSL-SULUR-001", value: "ESSL-SULUR-001" }]
+                  }
+                />
+                <Selector
+                  label="Forced Direction"
+                  value={overrideDirection}
+                  onChange={(v) => setOverrideDirection(v as "IN" | "OUT")}
+                  options={[
+                    { label: "Force ENTRY (IN)", value: "IN" },
+                    { label: "Force EXIT (OUT)", value: "OUT" },
+                  ]}
+                />
+              </Grid>
+
+              <TextInput
+                label="Operational Reason Note"
+                value={overrideReason}
+                onChange={setOverrideReason}
+                isRequired
+                placeholder="e.g., Forgot item immediately inside gate"
+              />
+
+              <HStack hAlign="end">
+                <Button
+                  variant="primary"
+                  label="Seal & Execute Cooldown Override"
+                  isDisabled={
+                    !overrideIdentityId.trim() ||
+                    !overrideDeviceSerial.trim() ||
+                    overrideReason.trim().length < 3
+                  }
+                  onClick={() => setPendingBioKind("COOLDOWN_OVERRIDE")}
+                />
+              </HStack>
+            </VStack>
+          </Card>
+        </Grid>
       )}
 
       <BiometricApproverModal
-        isOpen={pendingModal !== null}
+        isOpen={pendingBioKind !== null}
         actionLabel={
-          pendingModal === "ISSUE_VISITOR"
-            ? `Issue Visitor Pass (${assignedZone})`
-            : "Sentry 60s Cooldown Override"
+          pendingBioKind === "COOLDOWN_OVERRIDE"
+            ? `Override 60s Cooldown (${overrideDirection}) on ${overrideDeviceSerial}`
+            : `Issue Visitor Pass (${SECURITY_ZONE_META[assignedZone].label})`
         }
-        expectedAction="PASS_APPROVAL"
+        expectedAction={
+          pendingBioKind === "COOLDOWN_OVERRIDE"
+            ? "SENTRY_COOLDOWN_OVERRIDE"
+            : "VISITOR_PASS_ISSUE"
+        }
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}
-        onCancel={() => setPendingModal(null)}
+        onCancel={() => setPendingBioKind(null)}
       />
-    </div>
+    </VStack>
   );
 }

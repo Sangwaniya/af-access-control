@@ -1,7 +1,39 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ApiError, apiRequest } from "../api/client";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { DateInput } from "@astryxdesign/core/DateInput";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { NumberInput } from "@astryxdesign/core/NumberInput";
 import {
-  MODULE_CATEGORY_OPTIONS,
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { SelectableCard } from "@astryxdesign/core/SelectableCard";
+import { Selector } from "@astryxdesign/core/Selector";
+import { StatusDot } from "@astryxdesign/core/StatusDot";
+import { Step, Stepper } from "@astryxdesign/core/Stepper";
+import { Switch } from "@astryxdesign/core/Switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest } from "../api/client";
+import {
   STATION_GATES,
   type ApproverStampRecord,
   type BatchQrRenewResponse,
@@ -10,14 +42,10 @@ import {
   type EnrollmentModule,
   type GateAccessWindowResponse,
   type GatePermissionInput,
-  type GatePermissionsSyncPlanResponse,
   type IdentityDetailResponse,
-  type IdentityStatus,
   type OperatorMeResponse,
   type PoliceVerificationStatus,
-  type QrStickySlipResponse,
   type ResidencyType,
-  type RoleCapabilityKey,
   type SponsorType,
   type StationCategory,
   type StationPolicyPayload,
@@ -25,19 +53,66 @@ import {
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { CameraIcon, IdBadgeIcon, QrCodeIcon, RefreshIcon } from "../components/Icons";
+import { IdentityPickerField } from "../components/IdentityPickerField";
+import {
+  ENROLLMENT_MODULE_META,
+  formatDaysUntil,
+  humanCategoryLabel,
+  humanGateDescription,
+  humanGateLabel,
+  IDENTITY_STATUS_LABELS,
+  PV_STATUS_LABELS,
+  RESIDENCY_LABELS,
+  SPONSOR_TYPE_LABELS,
+  toIsoDateString,
+} from "../utils/humanLabels";
 
 interface EnrollmentAndQrRenewTabProps {
   me: OperatorMeResponse;
   token: string;
   activePolicy: StationPolicyPayload | null;
+  refreshSignal?: number;
+  onInspectEntity?: (entity: InspectedEntity) => void;
+}
+
+type WorkspaceMode = "WIZARD" | "QR_RENEWAL" | "DIRECTORY";
+
+interface QueuedQrSlip {
+  qr_token: string;
+  identity: IdentityDetailResponse;
 }
 
 type PendingBioAction =
-  | { kind: "ENROLL" }
-  | { kind: "RENEW" }
-  | { kind: "GATE_MATRIX" }
-  | { kind: "STATUS_CHANGE"; newStatus: IdentityStatus; reason: string }
+  | { kind: "CREATE_IDENTITY" }
   | { kind: "BATCH_QR_RENEW" };
+
+const ALL_MODULES: EnrollmentModule[] = [
+  "MASTER_PERSONNEL",
+  "DEPENDENT_FAMILY",
+  "DOMESTIC_AND_GUEST",
+  "CONTRACTOR_INSTITUTIONAL",
+  "SCHOOL_AND_VETERAN",
+];
+
+const MODULE_CATEGORIES: Record<EnrollmentModule, StationCategory[]> = {
+  MASTER_PERSONNEL: [
+    "IAF_SERVING",
+    "DEFENCE_CIVILIAN",
+    "ALLIED_FORCE_DRDO",
+    "DSC_PERSONNEL",
+  ],
+  DEPENDENT_FAMILY: ["FAMILY_DEPENDENT"],
+  DOMESTIC_AND_GUEST: ["DOMESTIC_SERVANT", "QUARTER_GUEST"],
+  CONTRACTOR_INSTITUTIONAL: [
+    "MES_WORKER",
+    "PARTNER_AGENCY",
+    "COMMERCIAL_SHOP_MESS",
+  ],
+  SCHOOL_AND_VETERAN: ["SCHOOL_GUARDIAN_STUDENT", "EX_SERVICEMAN"],
+};
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -45,255 +120,383 @@ function todayIso(): string {
 
 function addDaysIso(days: number): string {
   const dt = new Date();
-  dt.setDate(dt.getDate() + days);
+  dt.setUTCDate(dt.getUTCDate() + days);
   return dt.toISOString().slice(0, 10);
 }
 
-function capabilityForModule(mod: EnrollmentModule): RoleCapabilityKey {
-  if (mod === "MASTER_PERSONNEL") {
-    return "ENROLL_MASTER_PERSONNEL";
+function endOfMonthIso(): string {
+  const now = new Date();
+  const lastDay = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 0));
+  return lastDay.toISOString().slice(0, 10);
+}
+
+function defaultGatesForModule(mod: EnrollmentModule): Record<string, GatePermissionInput> {
+  const map: Record<string, GatePermissionInput> = {};
+  const defaults =
+    mod === "MASTER_PERSONNEL"
+      ? new Set(["G1_PASS", "G2_MAIN", "G3_KADAMPADI", "G5_TECH"])
+      : mod === "SCHOOL_AND_VETERAN"
+      ? new Set(["G1_PASS", "G2_MAIN", "G4_KV_SCHOOL", "G6_WELFARE"])
+      : new Set(["G1_PASS", "G2_MAIN", "G3_KADAMPADI"]);
+  for (const gateId of STATION_GATES) {
+    map[gateId] = {
+      gate_id: gateId,
+      window_code: null,
+      is_allowed: defaults.has(gateId),
+    };
   }
-  if (mod === "DEPENDENT_FAMILY" || mod === "DOMESTIC_AND_GUEST") {
-    return "ENROLL_DEPENDENT_AND_DOMESTIC";
-  }
-  return "ENROLL_CONTRACTOR_AND_SCHOOL";
+  return map;
 }
 
 export function EnrollmentAndQrRenewTab({
   me,
   token,
   activePolicy,
+  refreshSignal = 0,
+  onInspectEntity,
 }: EnrollmentAndQrRenewTabProps) {
-  const [identities, setIdentities] = useState<IdentityDetailResponse[]>([]);
-  const [selectedIdentity, setSelectedIdentity] =
-    useState<IdentityDetailResponse | null>(null);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("WIZARD");
+  const [wizardStep, setWizardStep] = useState<number>(0);
+
   const [windows, setWindows] = useState<GateAccessWindowResponse[]>([]);
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
 
-  const [searchQuery, setSearchQuery] = useState("");
-  const [moduleFilter, setModuleFilter] = useState<EnrollmentModule>(
-    "MASTER_PERSONNEL"
-  );
+  const [module, setModule] = useState<EnrollmentModule>("MASTER_PERSONNEL");
   const [category, setCategory] = useState<StationCategory>("IAF_SERVING");
   const [fullName, setFullName] = useState("");
+  const [serviceNo, setServiceNo] = useState("");
   const [rankOrTitle, setRankOrTitle] = useState("");
-  const [serviceOrEmpNo, setServiceOrEmpNo] = useState("");
-  const [unitOrOrg, setUnitOrOrg] = useState("43 WING");
-  const [residencyType, setResidencyType] =
-    useState<ResidencyType>("INSIDE_QUARTER");
+  const [unitOrOrg, setUnitOrOrg] = useState("");
+  const [tradeOrBranch, setTradeOrBranch] = useState("");
+  const [residencyType, setResidencyType] = useState<ResidencyType>("INSIDE_QUARTER");
   const [quarterOrAddress, setQuarterOrAddress] = useState("");
   const [phone, setPhone] = useState("");
-  const [validFrom, setValidFrom] = useState(todayIso());
-  const [validUntil, setValidUntil] = useState(addDaysIso(365));
+  const [rfidCardNo, setRfidCardNo] = useState("");
+  const [govIdVerifiedOffline, setGovIdVerifiedOffline] = useState(true);
+  const [govIdType, setGovIdType] = useState("Station ID / Offline Verification");
+  const [validFrom, setValidFrom] = useState<string>(() => todayIso());
+  const [validUntil, setValidUntil] = useState<string>(() => addDaysIso(1827));
+
   const [sponsorId, setSponsorId] = useState("");
   const [sponsorType, setSponsorType] = useState<SponsorType>("AF_PERSONNEL");
   const [relationshipLabel, setRelationshipLabel] = useState("SPOUSE");
-  const [orgPrefix, setOrgPrefix] = useState("MES-SULUR");
-  const [pvStatus, setPvStatus] =
-    useState<PoliceVerificationStatus>("NOT_REQUIRED");
-  const [pvValidUntil, setPvValidUntil] = useState("");
-  const [schoolCode, setSchoolCode] = useState("KV-SULUR");
+  const [quarterNo, setQuarterNo] = useState("");
+  const [isGovtEmployee, setIsGovtEmployee] = useState(false);
+
+  const [pvStatus, setPvStatus] = useState<PoliceVerificationStatus>("VERIFIED");
+  const [pvReferenceNo, setPvReferenceNo] = useState("");
+  const [pvValidUntil, setPvValidUntil] = useState<string>(() => addDaysIso(365));
+  const [orgPrefix, setOrgPrefix] = useState("");
+
+  const [echsOrPpoNo, setEchsOrPpoNo] = useState("");
+  const [schoolCode, setSchoolCode] = useState("KVS-SULUR");
   const [studentRoll, setStudentRoll] = useState("");
-  const [echsPpoNo, setEchsPpoNo] = useState("");
+  const [dormantStudent, setDormantStudent] = useState(false);
+  const [relationToStudent, setRelationToStudent] = useState("PARENT");
+  const [studentClassSection, setStudentClassSection] = useState("");
+
   const [customValues, setCustomValues] = useState<Record<string, unknown>>({});
 
-  const [enrollGates, setEnrollGates] = useState<Record<string, GatePermissionInput>>({
-    G2_MAIN: { gate_id: "G2_MAIN", window_code: null, is_allowed: true },
-  });
-
-  // Detail drawer states
-  const [drawerGates, setDrawerGates] = useState<Record<string, GatePermissionInput>>({});
-  const [renewValidUntil, setRenewValidUntil] = useState(addDaysIso(365));
-  const [cameraDeviceSerial, setCameraDeviceSerial] =
-    useState("ESSL-SULUR-001");
-  const [cameraBioType, setCameraBioType] = useState<1 | 9>(9);
-  const [qrSlip, setQrSlip] = useState<QrStickySlipResponse | null>(null);
-  const [syncPlan, setSyncPlan] =
-    useState<GatePermissionsSyncPlanResponse | null>(null);
-
-  // Batch QR Renewal
-  const [qrScanInput, setQrScanInput] = useState("");
-  const [batchTokens, setBatchTokens] = useState<string[]>([]);
-  const [batchNewValidUntil, setBatchNewValidUntil] = useState(addDaysIso(180));
-
-  const [pendingAction, setPendingAction] = useState<PendingBioAction | null>(
-    null
+  const [gatePerms, setGatePerms] = useState<Record<string, GatePermissionInput>>(() =>
+    defaultGatesForModule("MASTER_PERSONNEL")
   );
+
+  const [selectedDeskSerial, setSelectedDeskSerial] = useState<string>("ESSL-SULUR-001");
+  const [lastCreatedIdentity, setLastCreatedIdentity] =
+    useState<IdentityDetailResponse | null>(null);
+  const [triggerBusy, setTriggerBusy] = useState(false);
+
+  const [qrScanInput, setQrScanInput] = useState("");
+  const [qrResolving, setQrResolving] = useState(false);
+  const [scannedQueue, setScannedQueue] = useState<QueuedQrSlip[]>([]);
+  const [batchNewValidUntil, setBatchNewValidUntil] = useState<string>(() => addDaysIso(180));
+
+  const [dirNameQuery, setDirNameQuery] = useState("");
+  const [dirPassQuery, setDirPassQuery] = useState("");
+  const [dirCatFilter, setDirCatFilter] = useState<string>("");
+  const [directoryRows, setDirectoryRows] = useState<IdentityDetailResponse[]>([]);
+  const [dirLoading, setDirLoading] = useState(false);
+
+  const [bioAction, setBioAction] = useState<PendingBioAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const permittedModules = useMemo(() => {
-    const all: EnrollmentModule[] = [
-      "MASTER_PERSONNEL",
-      "DEPENDENT_FAMILY",
-      "DOMESTIC_AND_GUEST",
-      "CONTRACTOR_INSTITUTIONAL",
-      "SCHOOL_AND_VETERAN",
-    ];
-    return all.filter((m) =>
-      me.effective_capabilities.includes(capabilityForModule(m))
-    );
-  }, [me.effective_capabilities]);
+  const policyMaxDays = useMemo(() => {
+    const fromPolicy = activePolicy?.max_validity_days_by_category?.[category];
+    if (typeof fromPolicy === "number" && fromPolicy > 0) {
+      return fromPolicy;
+    }
+    return ENROLLMENT_MODULE_META[module].defaultValidityDays;
+  }, [activePolicy, category, module]);
 
   const activeCustomFields: CustomFieldDefinition[] = useMemo(() => {
-    if (!activePolicy) {
-      return [];
-    }
-    return activePolicy.custom_field_definitions.filter(
-      (f) => f.is_active && f.applies_to_modules.includes(moduleFilter)
+    return (activePolicy?.custom_field_definitions ?? []).filter(
+      (f) => f.is_active && f.applies_to_modules.includes(module)
     );
-  }, [activePolicy, moduleFilter]);
+  }, [activePolicy, module]);
 
-  const loadWorkspace = useCallback(async () => {
+  const deskOptions = useMemo(() => {
+    const enrollDevs = devices.filter(
+      (d) =>
+        d.is_enabled &&
+        (d.operational_mode === "ENROLLMENT_DESK" ||
+          d.operational_mode === "PASS_GATE_ENROLL_IN")
+    );
+    const list = enrollDevs.length > 0 ? enrollDevs : devices;
+    if (list.length === 0) {
+      return [{ label: "ESSL-SULUR-001 (Pass Gate Desk)", value: "ESSL-SULUR-001" }];
+    }
+    return list.map((d) => ({
+      label: `${d.serial_number} · ${d.display_name}`,
+      value: d.serial_number,
+    }));
+  }, [devices]);
+
+  const loadReferenceData = useCallback(async () => {
     try {
-      const [idsResp, winResp, devResp] = await Promise.all([
-        apiRequest<IdentityDetailResponse[]>("/api/v1/identities", {
-          token,
-          params: searchQuery.trim()
-            ? { full_name: searchQuery.trim(), limit: 40 }
-            : { limit: 40 },
-        }),
-        apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", {
-          token,
-        }),
-        apiRequest<DeviceResponse[]>("/api/v1/devices", { token }),
+      const [wins, devs] = await Promise.all([
+        apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", { token }).catch(
+          () => []
+        ),
+        apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
       ]);
-      setIdentities(idsResp);
-      setWindows(winResp);
-      setDevices(devResp);
-      const desk = devResp.find(
+      setWindows(wins);
+      setDevices(devs);
+      const firstDesk = devs.find(
         (d) =>
           d.is_enabled &&
-          (d.operational_mode === "PASS_GATE_ENROLL_IN" ||
-            d.operational_mode === "ENROLLMENT_DESK")
+          (d.operational_mode === "ENROLLMENT_DESK" ||
+            d.operational_mode === "PASS_GATE_ENROLL_IN")
       );
-      if (desk) {
-        setCameraDeviceSerial(desk.serial_number);
+      if (firstDesk) {
+        setSelectedDeskSerial((prev) => prev || firstDesk.serial_number);
       }
+    } catch {
+      // Non-fatal reference fetch
+    }
+  }, [token]);
+
+  const loadDirectory = useCallback(async () => {
+    setDirLoading(true);
+    try {
+      const rows = await apiRequest<IdentityDetailResponse[]>("/api/v1/identities", {
+        token,
+        params: {
+          full_name: dirNameQuery.trim() || undefined,
+          display_pass_code: dirPassQuery.trim().toUpperCase() || undefined,
+          category: dirCatFilter || undefined,
+          limit: 100,
+        },
+      });
+      setDirectoryRows(rows);
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Failed to load enrollment data"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to load Pass Directory"));
+    } finally {
+      setDirLoading(false);
     }
-  }, [searchQuery, token]);
+  }, [token, dirNameQuery, dirPassQuery, dirCatFilter]);
 
   useEffect(() => {
-    void loadWorkspace();
-  }, [loadWorkspace]);
+    void loadReferenceData();
+  }, [loadReferenceData]);
 
   useEffect(() => {
-    const firstAllowed = MODULE_CATEGORY_OPTIONS[moduleFilter][0];
-    if (firstAllowed) {
-      setCategory(firstAllowed);
-    }
-  }, [moduleFilter]);
+    void loadDirectory();
+  }, [loadDirectory, refreshSignal]);
 
-  function selectIdentityForDrawer(person: IdentityDetailResponse) {
-    setSelectedIdentity(person);
-    setQrSlip(null);
-    setSyncPlan(null);
-    const map: Record<string, GatePermissionInput> = {};
-    for (const perm of person.gate_permissions) {
-      map[perm.gate_id] = {
-        gate_id: perm.gate_id,
-        window_code: perm.window_code,
-        is_allowed: perm.is_allowed,
-      };
+  function handleSelectModule(nextMod: EnrollmentModule) {
+    setModule(nextMod);
+    const cats = MODULE_CATEGORIES[nextMod];
+    const nextCat = cats[0] ?? "IAF_SERVING";
+    setCategory(nextCat);
+
+    const days =
+      activePolicy?.max_validity_days_by_category?.[nextCat] ??
+      ENROLLMENT_MODULE_META[nextMod].defaultValidityDays;
+    setValidUntil(addDaysIso(days));
+
+    if (nextMod === "MASTER_PERSONNEL" || nextMod === "DEPENDENT_FAMILY") {
+      setResidencyType("INSIDE_QUARTER");
+    } else if (nextMod === "CONTRACTOR_INSTITUTIONAL") {
+      setResidencyType("OUTSIDE_CIVIL");
+      setSponsorType("LABOUR_SUPERVISOR");
+      setRelationshipLabel("CONTRACT_WORKER");
+      setPvStatus(activePolicy?.provisional_pv_allowed ? "PROVISIONAL_ONLINE" : "VERIFIED");
+    } else if (nextMod === "DOMESTIC_AND_GUEST") {
+      setResidencyType("OUTSIDE_CIVIL");
+      setSponsorType("AF_PERSONNEL");
+      setRelationshipLabel("DOMESTIC_HELPER");
+      setPvStatus("VERIFIED");
+    } else {
+      setResidencyType("OUTSIDE_CIVIL");
     }
-    setDrawerGates(map);
+
+    setGatePerms(defaultGatesForModule(nextMod));
+  }
+
+  function handleSelectCategory(nextCat: StationCategory) {
+    setCategory(nextCat);
+    const days =
+      activePolicy?.max_validity_days_by_category?.[nextCat] ??
+      ENROLLMENT_MODULE_META[module].defaultValidityDays;
+    setValidUntil(addDaysIso(days));
+    if (nextCat === "QUARTER_GUEST") {
+      setRelationshipLabel("QUARTER_GUEST");
+    }
+  }
+
+  function handleValidateStep0(): string | null {
+    if (!fullName.trim()) {
+      return "Enter the pass holder's full name before continuing.";
+    }
+    if (module === "MASTER_PERSONNEL" && !serviceNo.trim()) {
+      return "Service Number or Employee ID is mandatory for Station Personnel.";
+    }
+    if (module === "CONTRACTOR_INSTITUTIONAL" && !serviceNo.trim()) {
+      return "Contractor Worker ID / Permit Reference is required for Contractors.";
+    }
+    if (module === "SCHOOL_AND_VETERAN" && category === "EX_SERVICEMAN" && !echsOrPpoNo.trim() && !serviceNo.trim()) {
+      return "Provide ECHS Card / PPO Number or Service Number for Ex-Servicemen.";
+    }
+    if (
+      module === "SCHOOL_AND_VETERAN" &&
+      category === "SCHOOL_GUARDIAN_STUDENT" &&
+      (!schoolCode.trim() || !studentRoll.trim())
+    ) {
+      return "School Code and Student Roll Number are required for KV School passes.";
+    }
+    for (const cf of activeCustomFields) {
+      if (cf.required) {
+        const val = customValues[cf.field_key];
+        if (val === undefined || val === null || String(val).trim() === "") {
+          return `Station policy requires custom field "${cf.label}".`;
+        }
+      }
+    }
+    return null;
+  }
+
+  function handleAdvanceToStep1() {
+    setErrorMsg(null);
+    const issue = handleValidateStep0();
+    if (issue) {
+      setErrorMsg(issue);
+      return;
+    }
+    setWizardStep(1);
+  }
+
+  function handleAdvanceToStep2() {
+    setErrorMsg(null);
+    if (
+      (module === "DEPENDENT_FAMILY" || module === "DOMESTIC_AND_GUEST") &&
+      !sponsorId.trim()
+    ) {
+      setErrorMsg("Link a valid Sponsor Identity UUID before advancing to biometric seal.");
+      return;
+    }
+    setWizardStep(2);
   }
 
   function buildEnrollPayload(): Record<string, unknown> {
-    const gatePermissions = Object.values(enrollGates).filter(
-      (g) => g.is_allowed
-    );
-    const cleanMeta: Record<string, unknown> = {};
-    for (const def of activeCustomFields) {
-      const rawVal = customValues[def.field_key];
-      if (rawVal === undefined || rawVal === "") {
-        continue;
-      }
-      if (def.field_type === "INTEGER") {
-        cleanMeta[def.field_key] = Number(rawVal);
-      } else if (def.field_type === "BOOLEAN") {
-        cleanMeta[def.field_key] = Boolean(rawVal);
-      } else {
-        cleanMeta[def.field_key] = rawVal;
+    const cleanedCustom: Record<string, unknown> = {};
+    for (const cf of activeCustomFields) {
+      const val = customValues[cf.field_key];
+      if (val !== undefined && val !== null && String(val).trim() !== "") {
+        cleanedCustom[cf.field_key] = val;
       }
     }
 
-    const base = {
+    const base: Record<string, unknown> = {
       full_name: fullName.trim(),
       rank_or_title: rankOrTitle.trim() || null,
       unit_or_org: unitOrOrg.trim() || null,
+      trade_or_branch: tradeOrBranch.trim() || null,
       residency_type: residencyType,
       quarter_or_address: quarterOrAddress.trim() || null,
       phone: phone.trim() || null,
+      rfid_card_no: rfidCardNo.trim() || null,
+      gov_id_verified_offline: govIdVerifiedOffline,
+      gov_id_type: govIdType.trim() || null,
       valid_from: validFrom,
       valid_until: validUntil,
-      gate_permissions: gatePermissions,
-      custom_metadata: cleanMeta,
+      gate_permissions: Object.values(gatePerms),
+      custom_metadata: cleanedCustom,
     };
 
-    if (moduleFilter === "MASTER_PERSONNEL") {
+    if (module === "MASTER_PERSONNEL") {
       return {
         ...base,
-        enrollment_module: moduleFilter,
+        enrollment_module: module,
         category,
-        service_or_emp_no: serviceOrEmpNo.trim(),
+        service_or_emp_no: serviceNo.trim().toUpperCase(),
       };
     }
-    if (moduleFilter === "DEPENDENT_FAMILY") {
+
+    if (module === "DEPENDENT_FAMILY") {
       return {
         ...base,
-        enrollment_module: moduleFilter,
+        enrollment_module: module,
         category: "FAMILY_DEPENDENT",
         sponsor_identity_id: sponsorId.trim(),
         sponsor_type: sponsorType,
-        relationship_label: relationshipLabel.trim(),
-        quarter_no: quarterOrAddress.trim() || null,
-        service_or_emp_no: serviceOrEmpNo.trim() || null,
+        relationship_label: relationshipLabel.trim() || "DEPENDENT",
+        quarter_no: quarterNo.trim() || null,
+        service_or_emp_no: serviceNo.trim() || null,
+        is_govt_employee: isGovtEmployee,
       };
     }
-    if (moduleFilter === "DOMESTIC_AND_GUEST") {
+
+    if (module === "DOMESTIC_AND_GUEST") {
       return {
         ...base,
-        enrollment_module: moduleFilter,
+        enrollment_module: module,
         category,
-        service_or_emp_no: serviceOrEmpNo.trim() || null,
+        service_or_emp_no: serviceNo.trim() || null,
         pv_status: pvStatus,
-        pv_valid_until: pvValidUntil || null,
+        pv_reference_no: pvReferenceNo.trim() || null,
+        pv_valid_until: pvStatus === "NOT_REQUIRED" ? null : pvValidUntil || null,
         sponsors: [
           {
             sponsor_identity_id: sponsorId.trim(),
             sponsor_type: sponsorType,
             relationship_label: relationshipLabel.trim() || "DOMESTIC_HELPER",
-            quarter_no: quarterOrAddress.trim() || null,
+            quarter_no: quarterNo.trim() || null,
             is_primary_sponsor: true,
           },
         ],
       };
     }
-    if (moduleFilter === "CONTRACTOR_INSTITUTIONAL") {
+
+    if (module === "CONTRACTOR_INSTITUTIONAL") {
       return {
         ...base,
-        enrollment_module: moduleFilter,
+        enrollment_module: module,
         category,
-        org_prefix: orgPrefix.trim() || null,
-        service_or_emp_no: serviceOrEmpNo.trim() || null,
+        org_prefix: orgPrefix.trim().toUpperCase() || null,
+        service_or_emp_no: serviceNo.trim().toUpperCase() || null,
+        sponsor_type: sponsorType,
+        relationship_label: relationshipLabel.trim() || "CONTRACT_WORKER",
         pv_status: pvStatus,
-        pv_valid_until: pvValidUntil || null,
+        pv_reference_no: pvReferenceNo.trim() || null,
+        pv_valid_until: pvStatus === "NOT_REQUIRED" ? null : pvValidUntil || null,
       };
     }
+
     return {
       ...base,
-      enrollment_module: moduleFilter,
+      enrollment_module: "SCHOOL_AND_VETERAN",
       category,
-      echs_or_ppo_no: echsPpoNo.trim() || null,
-      service_or_emp_no: serviceOrEmpNo.trim() || null,
+      echs_or_ppo_no: echsOrPpoNo.trim() || null,
+      service_or_emp_no: serviceNo.trim() || null,
       school_code: schoolCode.trim() || null,
       student_roll: studentRoll.trim() || null,
-      dormant_student: category === "SCHOOL_GUARDIAN_STUDENT",
+      dormant_student: category === "SCHOOL_GUARDIAN_STUDENT" && dormantStudent,
+      relation_to_student:
+        category === "SCHOOL_GUARDIAN_STUDENT" ? relationToStudent.trim() || null : null,
+      student_class_section:
+        category === "SCHOOL_GUARDIAN_STUDENT" ? studentClassSection.trim() || null : null,
     };
   }
 
@@ -301,929 +504,1179 @@ export function EnrollmentAndQrRenewTab({
     ticket: string,
     _stamp: ApproverStampRecord | null
   ) {
-    if (!pendingAction) {
-      return;
-    }
+    if (!bioAction) return;
     setErrorMsg(null);
     setStatusMsg(null);
-    if (pendingAction.kind === "ENROLL") {
-      const created = await apiRequest<IdentityDetailResponse>(
-        "/api/v1/identities",
-        {
+    try {
+      if (bioAction.kind === "CREATE_IDENTITY") {
+        const created = await apiRequest<IdentityDetailResponse>("/api/v1/identities", {
           method: "POST",
           token,
           approverTicket: ticket,
           body: buildEnrollPayload(),
-        }
-      );
-      setStatusMsg(
-        `Enrolled ${created.display_pass_code} (${created.full_name}) · Presence: ${created.presence_state}`
-      );
-      selectIdentityForDrawer(created);
-      setFullName("");
-      setServiceOrEmpNo("");
-    } else if (pendingAction.kind === "RENEW" && selectedIdentity) {
-      const updated = await apiRequest<IdentityDetailResponse>(
-        `/api/v1/identities/${selectedIdentity.id}/renew`,
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: { valid_until: renewValidUntil },
-        }
-      );
-      setStatusMsg(`Renewed ${updated.display_pass_code} until ${updated.valid_until}`);
-      selectIdentityForDrawer(updated);
-    } else if (pendingAction.kind === "GATE_MATRIX" && selectedIdentity) {
-      const plan = await apiRequest<GatePermissionsSyncPlanResponse>(
-        `/api/v1/identities/${selectedIdentity.id}/gate-permissions`,
-        {
-          method: "PUT",
-          token,
-          approverTicket: ticket,
-          body: { permissions: Object.values(drawerGates) },
-        }
-      );
-      setSyncPlan(plan);
-      setStatusMsg(
-        `Updated Gate x Time-Window matrix for ${plan.display_pass_code}`
-      );
-    } else if (pendingAction.kind === "STATUS_CHANGE" && selectedIdentity) {
-      await apiRequest(`/api/v1/lifecycle/identities/${selectedIdentity.id}/status`, {
-        method: "POST",
-        token,
-        approverTicket: ticket,
-        body: {
-          new_status: pendingAction.newStatus,
-          reason_note: pendingAction.reason,
-        },
-      });
-      setStatusMsg(
-        `Transitioned ${selectedIdentity.display_pass_code} to ${pendingAction.newStatus}`
-      );
-    } else if (pendingAction.kind === "BATCH_QR_RENEW") {
-      const res = await apiRequest<BatchQrRenewResponse>(
-        "/api/v1/lifecycle/batch-renew",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            qr_tokens: batchTokens,
-            new_valid_until: batchNewValidUntil,
-          },
-        }
-      );
-      setStatusMsg(
-        `Batch renewed ${res.renewed_count} pass(es): ${res.renewed_pass_codes.join(", ")}`
-      );
-      setBatchTokens([]);
+        });
+        setLastCreatedIdentity(created);
+        setStatusMsg(
+          `Pass ${created.display_pass_code} (${created.full_name}) enrolled and sealed (PIN ${created.device_pin ?? "Pending"}).`
+        );
+        setBioAction(null);
+        void loadDirectory();
+        return;
+      }
+
+      if (bioAction.kind === "BATCH_QR_RENEW") {
+        const resp = await apiRequest<BatchQrRenewResponse>(
+          "/api/v1/lifecycle/batch-renew",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              qr_tokens: scannedQueue.map((item) => item.qr_token),
+              new_valid_until: batchNewValidUntil,
+            },
+          }
+        );
+        setStatusMsg(
+          `Batch renewed ${resp.renewed_count} pass(es) until ${batchNewValidUntil}: ${resp.renewed_pass_codes.join(", ")}`
+        );
+        setScannedQueue([]);
+        setBioAction(null);
+        void loadDirectory();
+      }
+    } catch (err) {
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Biometric sealed operation failed"));
     }
-    setPendingAction(null);
-    await loadWorkspace();
   }
 
-  async function handleTriggerEnrollCamera() {
-    if (!selectedIdentity) {
-      return;
-    }
+  async function handleTriggerRemoteEnroll(bioType: 1 | 9) {
+    if (!lastCreatedIdentity) return;
+    setTriggerBusy(true);
     setErrorMsg(null);
     setStatusMsg(null);
     try {
-      const res = await apiRequest<TriggerRemoteEnrollResponse>(
-        `/api/v1/adms/devices/${encodeURIComponent(cameraDeviceSerial)}/trigger-enroll`,
+      const resp = await apiRequest<TriggerRemoteEnrollResponse>(
+        `/api/v1/adms/devices/${encodeURIComponent(selectedDeskSerial)}/trigger-enroll`,
         {
           method: "POST",
           token,
           body: {
-            identity_id: selectedIdentity.id,
-            bio_type: cameraBioType,
+            identity_id: lastCreatedIdentity.id,
+            bio_type: bioType,
             slot_no: 0,
             overwrite: true,
           },
         }
       );
       setStatusMsg(
-        `Queued ENROLL_BIO (${res.queued_commands} ADMS cmd) on ${res.serial_number} for PIN ${res.device_pin}`
+        `Queued ${bioType === 9 ? "Face Camera" : "Fingerprint"} capture on ${resp.serial_number} for ${lastCreatedIdentity.display_pass_code} (PIN ${resp.device_pin}).`
       );
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Remote camera trigger failed"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to queue remote biometric capture"));
+    } finally {
+      setTriggerBusy(false);
     }
   }
 
-  async function handleLoadQrSlip() {
-    if (!selectedIdentity) {
-      return;
-    }
+  async function handleResolveQrToken() {
+    const raw = qrScanInput.trim();
+    if (!raw) return;
+    setQrResolving(true);
     setErrorMsg(null);
-    try {
-      const slip = await apiRequest<QrStickySlipResponse>(
-        `/api/v1/lifecycle/identities/${selectedIdentity.id}/qr-slip`,
-        { token }
-      );
-      setQrSlip(slip);
-    } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "Unable to load QR slip");
-    }
-  }
-
-  async function handleResolveAndQueueQr() {
-    if (!qrScanInput.trim()) {
-      return;
-    }
-    setErrorMsg(null);
+    setWarningMsg(null);
     try {
       const resolved = await apiRequest<IdentityDetailResponse>(
         "/api/v1/lifecycle/qr-slip/resolve",
         {
           method: "POST",
           token,
-          body: { qr_token: qrScanInput.trim() },
+          body: { qr_token: raw },
         }
       );
-      setBatchTokens((prev) =>
-        prev.includes(qrScanInput.trim()) ? prev : [...prev, qrScanInput.trim()]
-      );
-      setStatusMsg(
-        `Queued ${resolved.display_pass_code} (${resolved.full_name}) for QR Batch Renewal`
-      );
+      setScannedQueue((prev) => {
+        if (prev.some((q) => q.identity.id === resolved.id)) {
+          setWarningMsg(
+            `${resolved.display_pass_code} (${resolved.full_name}) is already in the renewal queue.`
+          );
+          return prev;
+        }
+        if (prev.length >= 100) {
+          setWarningMsg("Batch queue reached 100-pass maximum per seal.");
+          return prev;
+        }
+        return [...prev, { qr_token: raw, identity: resolved }];
+      });
       setQrScanInput("");
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "Invalid QR slip token");
+      setErrorMsg(formatOperatorError(err, "Unable to decode signed QR slip token"));
+    } finally {
+      setQrResolving(false);
     }
   }
 
-  function renderCustomFieldInput(def: CustomFieldDefinition) {
-    const val = customValues[def.field_key];
-    if (def.field_type === "BOOLEAN") {
-      return (
-        <label className="row-actions" style={{ marginTop: "0.4rem" }}>
-          <input
-            type="checkbox"
-            checked={Boolean(val)}
-            onChange={(e) =>
-              setCustomValues((prev) => ({
-                ...prev,
-                [def.field_key]: e.target.checked,
-              }))
-            }
-          />
-          {def.label}
-        </label>
-      );
-    }
-    if (def.field_type === "SELECT_ENUM") {
-      return (
-        <select
-          className="select"
-          value={typeof val === "string" ? val : ""}
-          onChange={(e) =>
-            setCustomValues((prev) => ({
-              ...prev,
-              [def.field_key]: e.target.value,
-            }))
-          }
-          required={def.required}
-        >
-          <option value="">Select {def.label}</option>
-          {def.allowed_options.map((opt) => (
-            <option key={opt} value={opt}>
-              {opt}
-            </option>
-          ))}
-        </select>
-      );
-    }
-    return (
-      <input
-        className="input"
-        type={
-          def.field_type === "INTEGER"
-            ? "number"
-            : def.field_type === "DATE_ISO"
-              ? "date"
-              : "text"
-        }
-        value={typeof val === "string" || typeof val === "number" ? String(val) : ""}
-        onChange={(e) =>
-          setCustomValues((prev) => ({
-            ...prev,
-            [def.field_key]: e.target.value,
-          }))
-        }
-        required={def.required}
-      />
-    );
-  }
+  const permittedGateCount = Object.values(gatePerms).filter((g) => g.is_allowed).length;
+  const windowOptions = useMemo(
+    () => [
+      { label: "24×7 Unbounded Shift", value: "" },
+      ...windows.map((w) => ({
+        label: `${w.display_name} (${w.start_time_ist}–${w.end_time_ist})`,
+        value: w.window_code,
+      })),
+    ],
+    [windows]
+  );
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-      {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
-
-      {/* 5-Module Enrollment Wizard */}
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">
-              Pass Gate 360° Enrollment Wizard (Biometric Approver Locked)
-            </h2>
-            <p className="topbar-subtitle">
-              Pass Gate approval atomically logs initial ACCEPTED_IN and arms 60s cooldown
-            </p>
-          </div>
-          <div className="row-actions">
-            {permittedModules.map((mod) => (
-              <button
-                key={mod}
-                type="button"
-                className={`btn btn-sm ${
-                  moduleFilter === mod ? "btn-primary" : "btn-secondary"
-                }`}
-                onClick={() => setModuleFilter(mod)}
-              >
-                {mod}
-              </button>
-            ))}
-          </div>
-        </div>
-
-        <form
-          onSubmit={(e) => {
-            e.preventDefault();
-            setPendingAction({ kind: "ENROLL" });
-          }}
-          style={{ display: "flex", flexDirection: "column", gap: "0.85rem" }}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>Pass Gate Enrollment &amp; Month-End QR Renewal</Heading>
+          <Text type="supporting" color="secondary">
+            Zero-training guided enrollment with dual-ID biometric approval lineage and USB QR batch scanner
+          </Text>
+        </VStack>
+        <SegmentedControl
+          label="Enrollment workspace view"
+          value={workspaceMode}
+          onChange={(v) => setWorkspaceMode(v as WorkspaceMode)}
+          size="md"
         >
-          <div className="form-grid">
-            <div className="field-group">
-              <label htmlFor="enroll-category">Station Category</label>
-              <select
-                id="enroll-category"
-                className="select"
-                value={category}
-                onChange={(e) => setCategory(e.target.value as StationCategory)}
-              >
-                {MODULE_CATEGORY_OPTIONS[moduleFilter].map((c) => (
-                  <option key={c} value={c}>
-                    {c}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-fullname">Full Name</label>
-              <input
-                id="enroll-fullname"
-                className="input"
-                value={fullName}
-                onChange={(e) => setFullName(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-rank">Rank / Title</label>
-              <input
-                id="enroll-rank"
-                className="input"
-                value={rankOrTitle}
-                onChange={(e) => setRankOrTitle(e.target.value)}
-                placeholder="e.g. Sqn Ldr"
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-service-no">Service / Emp No</label>
-              <input
-                id="enroll-service-no"
-                className="input mono"
-                value={serviceOrEmpNo}
-                onChange={(e) => setServiceOrEmpNo(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-unit">Unit / Org</label>
-              <input
-                id="enroll-unit"
-                className="input"
-                value={unitOrOrg}
-                onChange={(e) => setUnitOrOrg(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-residency">Residency</label>
-              <select
-                id="enroll-residency"
-                className="select"
-                value={residencyType}
-                onChange={(e) => setResidencyType(e.target.value as ResidencyType)}
-              >
-                <option value="INSIDE_QUARTER">INSIDE_QUARTER</option>
-                <option value="OUTSIDE_CIVIL">OUTSIDE_CIVIL</option>
-                <option value="INSTITUTIONAL_ENCLAVE">INSTITUTIONAL_ENCLAVE</option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-quarter">Quarter / Address</label>
-              <input
-                id="enroll-quarter"
-                className="input"
-                value={quarterOrAddress}
-                onChange={(e) => setQuarterOrAddress(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-phone">Phone</label>
-              <input
-                id="enroll-phone"
-                className="input"
-                value={phone}
-                onChange={(e) => setPhone(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-valid-from">Valid From</label>
-              <input
-                id="enroll-valid-from"
-                className="input"
-                type="date"
-                value={validFrom}
-                onChange={(e) => setValidFrom(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="enroll-valid-until">Valid Until</label>
-              <input
-                id="enroll-valid-until"
-                className="input"
-                type="date"
-                value={validUntil}
-                onChange={(e) => setValidUntil(e.target.value)}
-                required
-              />
-            </div>
+          <SegmentedControlItem
+            value="WIZARD"
+            label="Guided Wizard"
+            icon={<IdBadgeIcon width={14} height={14} />}
+          />
+          <SegmentedControlItem
+            value="QR_RENEWAL"
+            label={`QR Scanner Mode (${scannedQueue.length})`}
+            icon={<QrCodeIcon width={14} height={14} />}
+          />
+          <SegmentedControlItem
+            value="DIRECTORY"
+            label="Pass Directory"
+          />
+        </SegmentedControl>
+      </HStack>
 
-            {(moduleFilter === "DEPENDENT_FAMILY" ||
-              moduleFilter === "DOMESTIC_AND_GUEST") && (
-              <>
-                <div className="field-group">
-                  <label htmlFor="enroll-sponsor-id">Sponsor Identity UUID</label>
-                  <input
-                    id="enroll-sponsor-id"
-                    className="input mono"
-                    value={sponsorId}
-                    onChange={(e) => setSponsorId(e.target.value)}
-                    required
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="enroll-sponsor-type">Sponsor Type</label>
-                  <select
-                    id="enroll-sponsor-type"
-                    className="select"
-                    value={sponsorType}
-                    onChange={(e) =>
-                      setSponsorType(e.target.value as SponsorType)
-                    }
-                  >
-                    <option value="AF_PERSONNEL">AF_PERSONNEL</option>
-                    <option value="ALLIED_DRDO">ALLIED_DRDO</option>
-                    <option value="DSC_MES">DSC_MES</option>
-                    <option value="SHOPKEEPER">SHOPKEEPER</option>
-                    <option value="LABOUR_SUPERVISOR">LABOUR_SUPERVISOR</option>
-                  </select>
-                </div>
-                <div className="field-group">
-                  <label htmlFor="enroll-rel">Relationship Label</label>
-                  <input
-                    id="enroll-rel"
-                    className="input"
-                    value={relationshipLabel}
-                    onChange={(e) => setRelationshipLabel(e.target.value)}
-                  />
-                </div>
-              </>
-            )}
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        warningMsg={warningMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissWarning={() => setWarningMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
 
-            {moduleFilter === "CONTRACTOR_INSTITUTIONAL" && (
-              <div className="field-group">
-                <label htmlFor="enroll-org-prefix">Org Prefix</label>
-                <input
-                  id="enroll-org-prefix"
-                  className="input mono"
-                  value={orgPrefix}
-                  onChange={(e) => setOrgPrefix(e.target.value)}
-                />
-              </div>
-            )}
+      {workspaceMode === "WIZARD" && (
+        <VStack gap={3}>
+          <Card padding={4}>
+            <Stepper
+              activeStep={wizardStep}
+              onStepClick={(stepIdx) => {
+                if (stepIdx < wizardStep) {
+                  setWizardStep(stepIdx);
+                } else if (stepIdx === 1) {
+                  handleAdvanceToStep1();
+                } else if (stepIdx === 2) {
+                  const err = handleValidateStep0();
+                  if (err) {
+                    setErrorMsg(err);
+                    return;
+                  }
+                  handleAdvanceToStep2();
+                }
+              }}
+              label="Pass Enrollment Steps"
+            >
+              <Step
+                step={0}
+                label="Category & Identity"
+                description="Select module & pass holder"
+              />
+              <Step
+                step={1}
+                label="Sponsor & Gate Matrix"
+                description="Quarter link & shift hours"
+              />
+              <Step
+                step={2}
+                label="FRT Camera & Seal"
+                description="Authorizer biometric stamp"
+              />
+            </Stepper>
+          </Card>
 
-            {(moduleFilter === "DOMESTIC_AND_GUEST" ||
-              moduleFilter === "CONTRACTOR_INSTITUTIONAL") && (
-              <>
-                <div className="field-group">
-                  <label htmlFor="enroll-pv-status">Police Verification</label>
-                  <select
-                    id="enroll-pv-status"
-                    className="select"
-                    value={pvStatus}
-                    onChange={(e) =>
-                      setPvStatus(e.target.value as PoliceVerificationStatus)
-                    }
-                  >
-                    <option value="NOT_REQUIRED">NOT_REQUIRED</option>
-                    <option value="VERIFIED">VERIFIED</option>
-                    <option value="PROVISIONAL_ONLINE">PROVISIONAL_ONLINE</option>
-                  </select>
-                </div>
-                <div className="field-group">
-                  <label htmlFor="enroll-pv-until">PV Valid Until</label>
-                  <input
-                    id="enroll-pv-until"
-                    className="input"
-                    type="date"
-                    value={pvValidUntil}
-                    onChange={(e) => setPvValidUntil(e.target.value)}
-                  />
-                </div>
-              </>
-            )}
+          {wizardStep === 0 && (
+            <VStack gap={3}>
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <Text weight="semibold">1. Choose Pass Category Group</Text>
+                  <Grid columns={{ minWidth: 230, max: 3 }} gap={2}>
+                    {ALL_MODULES.map((mod) => {
+                      const meta = ENROLLMENT_MODULE_META[mod];
+                      return (
+                        <SelectableCard
+                          key={mod}
+                          label={meta.label}
+                          isSelected={module === mod}
+                          onChange={() => handleSelectModule(mod)}
+                          variant={module === mod ? "blue" : "default"}
+                          padding={3}
+                        >
+                          <VStack gap={1}>
+                            <HStack hAlign="between" vAlign="center">
+                              <Text weight="semibold">{meta.label}</Text>
+                              <Badge
+                                label={`${meta.defaultValidityDays}d`}
+                                variant={module === mod ? "info" : "neutral"}
+                              />
+                            </HStack>
+                            <Text type="supporting" color="secondary">
+                              {meta.description}
+                            </Text>
+                          </VStack>
+                        </SelectableCard>
+                      );
+                    })}
+                  </Grid>
+                </VStack>
+              </Card>
 
-            {moduleFilter === "SCHOOL_AND_VETERAN" && (
-              <>
-                <div className="field-group">
-                  <label htmlFor="enroll-echs">ECHS / PPO No (Veteran)</label>
-                  <input
-                    id="enroll-echs"
-                    className="input mono"
-                    value={echsPpoNo}
-                    onChange={(e) => setEchsPpoNo(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="enroll-school-code">School Code</label>
-                  <input
-                    id="enroll-school-code"
-                    className="input mono"
-                    value={schoolCode}
-                    onChange={(e) => setSchoolCode(e.target.value)}
-                  />
-                </div>
-                <div className="field-group">
-                  <label htmlFor="enroll-student-roll">Student Roll</label>
-                  <input
-                    id="enroll-student-roll"
-                    className="input mono"
-                    value={studentRoll}
-                    onChange={(e) => setStudentRoll(e.target.value)}
-                  />
-                </div>
-              </>
-            )}
-          </div>
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <Text weight="semibold">2. Identity Details &amp; Validity</Text>
+                    <Badge
+                      label={`Station Policy Max: ${policyMaxDays} days`}
+                      variant="cyan"
+                    />
+                  </HStack>
 
-          {activeCustomFields.length > 0 && (
-            <div className="card" style={{ background: "var(--bg-elevated)" }}>
-              <div className="stat-label" style={{ marginBottom: "0.5rem" }}>
-                Policy Custom Enrollment Fields ({moduleFilter})
-              </div>
-              <div className="form-grid">
-                {activeCustomFields.map((def) => (
-                  <div key={def.field_key} className="field-group">
-                    <label>
-                      {def.label}
-                      {def.required ? " *" : ""}
-                    </label>
-                    {renderCustomFieldInput(def)}
-                  </div>
-                ))}
-              </div>
-            </div>
+                  <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                    <Selector
+                      label="Station Category"
+                      value={category}
+                      onChange={(v) => handleSelectCategory(v as StationCategory)}
+                      options={MODULE_CATEGORIES[module].map((cat) => ({
+                        label: humanCategoryLabel(cat),
+                        value: cat,
+                      }))}
+                    />
+                    <TextInput
+                      label="Full Legal Name"
+                      value={fullName}
+                      onChange={setFullName}
+                      isRequired
+                      placeholder="As verified on offline ID / service record"
+                    />
+                    <TextInput
+                      label={
+                        module === "CONTRACTOR_INSTITUTIONAL"
+                          ? "Contractor / Permit No"
+                          : "Service / Employee No"
+                      }
+                      value={serviceNo}
+                      onChange={setServiceNo}
+                      isRequired={
+                        module === "MASTER_PERSONNEL" ||
+                        module === "CONTRACTOR_INSTITUTIONAL"
+                      }
+                      isOptional={
+                        module !== "MASTER_PERSONNEL" &&
+                        module !== "CONTRACTOR_INSTITUTIONAL"
+                      }
+                      placeholder="e.g., IAF-31892 or MES-4421"
+                    />
+                    <TextInput
+                      label="Rank or Role Title"
+                      value={rankOrTitle}
+                      onChange={setRankOrTitle}
+                      isOptional
+                      placeholder="e.g., Sqn Ldr, Helper, Mason"
+                    />
+                    <TextInput
+                      label="Unit / Squadron / Organization"
+                      value={unitOrOrg}
+                      onChange={setUnitOrOrg}
+                      isOptional
+                      placeholder="e.g., 43 WING OPS, MES SULUR"
+                    />
+                    <TextInput
+                      label="Trade / Branch / Skill"
+                      value={tradeOrBranch}
+                      onChange={setTradeOrBranch}
+                      isOptional
+                      placeholder="e.g., F(P), Electrician, Cook"
+                    />
+                    <Selector
+                      label="Residency Classification"
+                      value={residencyType}
+                      onChange={(v) => setResidencyType(v as ResidencyType)}
+                      options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
+                        (rt) => ({
+                          label: RESIDENCY_LABELS[rt],
+                          value: rt,
+                        })
+                      )}
+                    />
+                    <TextInput
+                      label="Quarter No or Local Locality"
+                      value={quarterOrAddress}
+                      onChange={setQuarterOrAddress}
+                      isOptional
+                      placeholder="e.g., Qtr 14-B or Sulur Town"
+                    />
+                    <TextInput
+                      label="Contact Phone"
+                      value={phone}
+                      onChange={setPhone}
+                      isOptional
+                      placeholder="10-digit station/mobile number"
+                    />
+                    <DateInput
+                      label="Valid From"
+                      value={toIsoDateString(validFrom)}
+                      onChange={(v) => v && setValidFrom(v)}
+                      format="system_date"
+                      presentation="native"
+                      isRequired
+                    />
+                    <DateInput
+                      label="Valid Until (Auto-calculated from Policy)"
+                      value={toIsoDateString(validUntil)}
+                      onChange={(v) => v && setValidUntil(v)}
+                      format="system_date"
+                      presentation="native"
+                      isRequired
+                    />
+                    <TextInput
+                      label="Assigned RFID Token (if any)"
+                      value={rfidCardNo}
+                      onChange={setRfidCardNo}
+                      isOptional
+                      placeholder="Optional card serial"
+                    />
+                  </Grid>
+
+                  <Divider />
+
+                  <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                    <Switch
+                      label="Offline Govt / Service ID Visually Checked"
+                      description="DPDP-23 Notice: Never enter Aadhaar, PAN, or Passport digits anywhere."
+                      value={govIdVerifiedOffline}
+                      onChange={setGovIdVerifiedOffline}
+                    />
+                    <TextInput
+                      label="Checked Document Label (No Number)"
+                      value={govIdType}
+                      onChange={setGovIdType}
+                      isOptional
+                      placeholder="e.g., Voter Card / Station ID"
+                    />
+                    {module === "DEPENDENT_FAMILY" && (
+                      <Switch
+                        label="Government-Employed Spouse"
+                        value={isGovtEmployee}
+                        onChange={setIsGovtEmployee}
+                      />
+                    )}
+                    {(module === "DOMESTIC_AND_GUEST" ||
+                      module === "CONTRACTOR_INSTITUTIONAL") && (
+                      <>
+                        <Selector
+                          label="Police Verification (PV) Status"
+                          value={pvStatus}
+                          onChange={(v) => setPvStatus(v as PoliceVerificationStatus)}
+                          options={(
+                            Object.keys(PV_STATUS_LABELS) as PoliceVerificationStatus[]
+                          ).map((k) => ({
+                            label: PV_STATUS_LABELS[k],
+                            value: k,
+                          }))}
+                        />
+                        <TextInput
+                          label="PV File Reference"
+                          value={pvReferenceNo}
+                          onChange={setPvReferenceNo}
+                          isOptional
+                          placeholder="e.g., CBE-PV-2026-102"
+                        />
+                        <DateInput
+                          label="PV Valid Until"
+                          value={toIsoDateString(pvValidUntil)}
+                          onChange={(v) => v && setPvValidUntil(v)}
+                          format="system_date"
+                          presentation="native"
+                          isDisabled={pvStatus === "NOT_REQUIRED"}
+                        />
+                      </>
+                    )}
+                    {module === "CONTRACTOR_INSTITUTIONAL" && (
+                      <TextInput
+                        label="Contractor Firm / Prefix Code"
+                        value={orgPrefix}
+                        onChange={setOrgPrefix}
+                        isOptional
+                        placeholder="e.g., APEX, MES-B"
+                      />
+                    )}
+                    {module === "SCHOOL_AND_VETERAN" && category === "EX_SERVICEMAN" && (
+                      <TextInput
+                        label="ECHS / PPO Card Number"
+                        value={echsOrPpoNo}
+                        onChange={setEchsOrPpoNo}
+                        isRequired
+                        placeholder="e.g., ECHS-CB-8812"
+                      />
+                    )}
+                    {module === "SCHOOL_AND_VETERAN" &&
+                      category === "SCHOOL_GUARDIAN_STUDENT" && (
+                        <>
+                          <TextInput
+                            label="School Code"
+                            value={schoolCode}
+                            onChange={setSchoolCode}
+                            isRequired
+                          />
+                          <TextInput
+                            label="Student Roll Number"
+                            value={studentRoll}
+                            onChange={setStudentRoll}
+                            isRequired
+                          />
+                          <TextInput
+                            label="Relation & Class Section"
+                            value={studentClassSection}
+                            onChange={(v) => {
+                              setStudentClassSection(v);
+                              setRelationToStudent("GUARDIAN");
+                            }}
+                            isOptional
+                            placeholder="e.g., Class 9-B"
+                          />
+                          <Switch
+                            label="Dormant Student Profile (Guardian Pass Only)"
+                            value={dormantStudent}
+                            onChange={setDormantStudent}
+                          />
+                        </>
+                      )}
+                  </Grid>
+
+                  {activeCustomFields.length > 0 && (
+                    <>
+                      <Divider />
+                      <Text weight="semibold">Station Policy Custom Fields</Text>
+                      <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                        {activeCustomFields.map((cf) => {
+                          const raw = customValues[cf.field_key];
+                          if (cf.field_type === "BOOLEAN") {
+                            return (
+                              <Switch
+                                key={cf.field_key}
+                                label={cf.label}
+                                value={Boolean(raw)}
+                                onChange={(chk) =>
+                                  setCustomValues((prev) => ({
+                                    ...prev,
+                                    [cf.field_key]: chk,
+                                  }))
+                                }
+                              />
+                            );
+                          }
+                          if (cf.field_type === "INTEGER") {
+                            return (
+                              <NumberInput
+                                key={cf.field_key}
+                                label={cf.label}
+                                value={typeof raw === "number" ? raw : null}
+                                onChange={(num) =>
+                                  setCustomValues((prev) => ({
+                                    ...prev,
+                                    [cf.field_key]: num,
+                                  }))
+                                }
+                                isIntegerOnly
+                                isRequired={cf.required}
+                              />
+                            );
+                          }
+                          if (cf.field_type === "DATE_ISO") {
+                            return (
+                              <DateInput
+                                key={cf.field_key}
+                                label={cf.label}
+                                value={toIsoDateString(
+                                  typeof raw === "string" ? raw : todayIso()
+                                )}
+                                onChange={(d) =>
+                                  setCustomValues((prev) => ({
+                                    ...prev,
+                                    [cf.field_key]: d ?? "",
+                                  }))
+                                }
+                                format="system_date"
+                                presentation="native"
+                                isRequired={cf.required}
+                              />
+                            );
+                          }
+                          if (cf.field_type === "SELECT_ENUM" && cf.allowed_options.length > 0) {
+                            return (
+                              <Selector
+                                key={cf.field_key}
+                                label={cf.label}
+                                value={typeof raw === "string" ? raw : ""}
+                                onChange={(v) =>
+                                  setCustomValues((prev) => ({
+                                    ...prev,
+                                    [cf.field_key]: v,
+                                  }))
+                                }
+                                options={cf.allowed_options.map((opt) => ({
+                                  label: opt,
+                                  value: opt,
+                                }))}
+                              />
+                            );
+                          }
+                          return (
+                            <TextInput
+                              key={cf.field_key}
+                              label={cf.label}
+                              value={typeof raw === "string" ? raw : ""}
+                              onChange={(txt) =>
+                                setCustomValues((prev) => ({
+                                  ...prev,
+                                  [cf.field_key]: txt,
+                                }))
+                              }
+                              isRequired={cf.required}
+                            />
+                          );
+                        })}
+                      </Grid>
+                    </>
+                  )}
+
+                  <HStack hAlign="end">
+                    <Button
+                      variant="primary"
+                      label="Next: Sponsor & Gate Matrix"
+                      onClick={handleAdvanceToStep1}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+            </VStack>
           )}
 
-          {/* Gate x Time-Window Selector */}
-          <div className="card" style={{ background: "var(--bg-elevated)" }}>
-            <div className="stat-label" style={{ marginBottom: "0.5rem" }}>
-              Gate × Time-Window Permissions
-            </div>
-            <div className="form-grid">
-              {STATION_GATES.map((gate) => {
-                const entry = enrollGates[gate];
-                const allowed = Boolean(entry?.is_allowed);
-                return (
-                  <div
-                    key={gate}
-                    style={{
-                      display: "flex",
-                      flexDirection: "column",
-                      gap: "0.35rem",
-                      padding: "0.5rem",
-                      border: "1px solid var(--border-subtle)",
-                      borderRadius: "0.4rem",
-                    }}
-                  >
-                    <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-                      <input
-                        type="checkbox"
-                        checked={allowed}
-                        onChange={(e) =>
-                          setEnrollGates((prev) => ({
-                            ...prev,
-                            [gate]: {
-                              gate_id: gate,
-                              window_code: entry?.window_code ?? null,
-                              is_allowed: e.target.checked,
-                            },
-                          }))
+          {wizardStep === 1 && (
+            <VStack gap={3}>
+              {(module === "DEPENDENT_FAMILY" ||
+                module === "DOMESTIC_AND_GUEST" ||
+                module === "CONTRACTOR_INSTITUTIONAL") && (
+                <Card padding={4}>
+                  <VStack gap={3}>
+                    <Text weight="semibold">Sponsor Linkage</Text>
+                    {(module === "DEPENDENT_FAMILY" ||
+                      module === "DOMESTIC_AND_GUEST") && (
+                      <IdentityPickerField
+                        label="Primary Quarter / Personnel Sponsor"
+                        value={sponsorId}
+                        onChange={(v, picked) => {
+                          setSponsorId(v);
+                          if (picked?.quarter_or_address && !quarterNo) {
+                            setQuarterNo(picked.quarter_or_address);
+                          }
+                        }}
+                        token={token}
+                        isRequired
+                      />
+                    )}
+                    <Grid columns={{ minWidth: 230, max: 3 }} gap={3}>
+                      <Selector
+                        label="Sponsor Type"
+                        value={sponsorType}
+                        onChange={(v) => setSponsorType(v as SponsorType)}
+                        options={(Object.keys(SPONSOR_TYPE_LABELS) as SponsorType[]).map(
+                          (st) => ({
+                            label: SPONSOR_TYPE_LABELS[st],
+                            value: st,
+                          })
+                        )}
+                      />
+                      <TextInput
+                        label="Relationship / Engagement Label"
+                        value={relationshipLabel}
+                        onChange={setRelationshipLabel}
+                        isRequired
+                      />
+                      {(module === "DEPENDENT_FAMILY" ||
+                        module === "DOMESTIC_AND_GUEST") && (
+                        <TextInput
+                          label="Quarter Number"
+                          value={quarterNo}
+                          onChange={setQuarterNo}
+                          isOptional
+                          placeholder="e.g., 14-B"
+                        />
+                      )}
+                    </Grid>
+                  </VStack>
+                </Card>
+              )}
+
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">
+                        Gate &amp; Shift-Window Permission Matrix
+                      </Text>
+                      <Text type="supporting" color="secondary">
+                        Choose permitted gates and shift windows synced automatically to eSSL 38-FRT readers
+                      </Text>
+                    </VStack>
+                    <HStack gap={2}>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label="Allow All Gates"
+                        onClick={() =>
+                          setGatePerms((prev) => {
+                            const next: Record<string, GatePermissionInput> = {};
+                            for (const g of STATION_GATES) {
+                              next[g] = {
+                                gate_id: g,
+                                window_code: prev[g]?.window_code ?? null,
+                                is_allowed: true,
+                              };
+                            }
+                            return next;
+                          })
                         }
                       />
-                      <span className="mono">{gate}</span>
-                    </label>
-                    {allowed && (
-                      <select
-                        className="select"
-                        value={entry?.window_code ?? ""}
-                        onChange={(e) =>
-                          setEnrollGates((prev) => ({
-                            ...prev,
-                            [gate]: {
-                              gate_id: gate,
-                              window_code: e.target.value || null,
-                              is_allowed: true,
-                            },
-                          }))
-                        }
-                      >
-                        <option value="">24x7 Unrestricted</option>
-                        {windows.map((w) => (
-                          <option key={w.window_code} value={w.window_code}>
-                            {w.window_code}
-                          </option>
-                        ))}
-                      </select>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label="Reset Defaults"
+                        onClick={() => setGatePerms(defaultGatesForModule(module))}
+                      />
+                    </HStack>
+                  </HStack>
 
-          <div className="row-actions">
-            <button
-              type="submit"
-              className="btn btn-primary"
-              disabled={permittedModules.length === 0}
-            >
-              Approve Biometrically &amp; Enroll Identity
-            </button>
-          </div>
-        </form>
-      </div>
+                  <Table hasHover density="compact">
+                    <TableHeader>
+                      <TableRow>
+                        <TableHeaderCell>Station Gate Corridor</TableHeaderCell>
+                        <TableHeaderCell>Allowed</TableHeaderCell>
+                        <TableHeaderCell>Shift Time Window</TableHeaderCell>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {STATION_GATES.map((gateId) => {
+                        const perm = gatePerms[gateId] ?? {
+                          gate_id: gateId,
+                          window_code: null,
+                          is_allowed: false,
+                        };
+                        return (
+                          <TableRow key={gateId}>
+                            <TableCell>
+                              <VStack gap={0.5}>
+                                <Text weight="semibold">{humanGateLabel(gateId)}</Text>
+                                <Text type="supporting" color="secondary">
+                                  {humanGateDescription(gateId)}
+                                </Text>
+                              </VStack>
+                            </TableCell>
+                            <TableCell>
+                              <CheckboxInput
+                                label={`Permit ${gateId}`}
+                                isLabelHidden
+                                value={perm.is_allowed}
+                                onChange={(chk) =>
+                                  setGatePerms((prev) => ({
+                                    ...prev,
+                                    [gateId]: { ...perm, is_allowed: chk },
+                                  }))
+                                }
+                              />
+                            </TableCell>
+                            <TableCell>
+                              <Selector
+                                label={`Shift window for ${gateId}`}
+                                isLabelHidden
+                                value={perm.window_code ?? ""}
+                                onChange={(val) =>
+                                  setGatePerms((prev) => ({
+                                    ...prev,
+                                    [gateId]: {
+                                      ...perm,
+                                      window_code: val || null,
+                                    },
+                                  }))
+                                }
+                                options={windowOptions}
+                                isDisabled={!perm.is_allowed}
+                              />
+                            </TableCell>
+                          </TableRow>
+                        );
+                      })}
+                    </TableBody>
+                  </Table>
 
-      {/* Identity Search & Detail Drawer */}
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Identity Registry ({identities.length})</h3>
-            <div className="row-actions">
-              <input
-                className="input"
-                style={{ width: "180px" }}
-                placeholder="Search full name"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-              />
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={() => void loadWorkspace()}
-              >
-                Search
-              </button>
-            </div>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Pass Code</th>
-                  <th>Name / Category</th>
-                  <th>Status</th>
-                  <th>Presence</th>
-                  <th>Inspect</th>
-                </tr>
-              </thead>
-              <tbody>
-                {identities.map((id) => (
-                  <tr key={id.id}>
-                    <td className="mono">{id.display_pass_code}</td>
-                    <td>
-                      <div>
-                        <strong>
-                          {id.rank_or_title ? `${id.rank_or_title} ` : ""}
-                          {id.full_name}
-                        </strong>
-                      </div>
-                      <div style={{ fontSize: "0.76rem", color: "var(--text-muted)" }}>
-                        {id.category} · PIN {id.device_pin ?? "DORMANT"}
-                      </div>
-                    </td>
-                    <td>
-                      <span
-                        className={
-                          id.status === "ACTIVE"
-                            ? "badge badge-green"
-                            : "badge badge-red"
-                        }
-                      >
-                        {id.status}
-                      </span>
-                    </td>
-                    <td>
-                      <span className="badge badge-sky">{id.presence_state}</span>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => selectIdentityForDrawer(id)}
-                      >
-                        Open Profile
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+                  <HStack hAlign="between">
+                    <Button
+                      variant="secondary"
+                      label="Back: Category & Identity"
+                      onClick={() => setWizardStep(0)}
+                    />
+                    <Button
+                      variant="primary"
+                      label="Next: Review & Biometric Seal"
+                      onClick={handleAdvanceToStep2}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+            </VStack>
+          )}
 
-        {/* Selected Identity Detail Drawer */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">
-              {selectedIdentity
-                ? `${selectedIdentity.display_pass_code} — ${selectedIdentity.full_name}`
-                : "Select an Identity Profile"}
-            </h3>
-            {selectedIdentity && (
-              <span className="badge badge-neutral mono">
-                PIN: {selectedIdentity.device_pin ?? "NONE"}
-              </span>
-            )}
-          </div>
+          {wizardStep === 2 && (
+            <VStack gap={3}>
+              <Card padding={4}>
+                <VStack gap={3}>
+                  <Heading level={3}>Review &amp; Authorizer Biometric Seal</Heading>
+                  <MetadataList columns={2}>
+                    <MetadataListItem label="Full Name">
+                      {rankOrTitle.trim()
+                        ? `${rankOrTitle.trim()} ${fullName.trim()}`
+                        : fullName.trim()}
+                    </MetadataListItem>
+                    <MetadataListItem label="Station Category">
+                      {humanCategoryLabel(category)}
+                    </MetadataListItem>
+                    <MetadataListItem label="Service / Ref No">
+                      {serviceNo.trim() || echsOrPpoNo.trim() || "Assigned on save"}
+                    </MetadataListItem>
+                    <MetadataListItem label="Residency">
+                      {RESIDENCY_LABELS[residencyType]}
+                    </MetadataListItem>
+                    <MetadataListItem label="Validity Period">
+                      {`${validFrom} → ${validUntil}`}
+                    </MetadataListItem>
+                    <MetadataListItem label="Permitted Gates">
+                      {`${permittedGateCount} of ${STATION_GATES.length} station corridors`}
+                    </MetadataListItem>
+                  </MetadataList>
 
-          {selectedIdentity ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
-              <ApprovalLineageCard lineage={selectedIdentity.approval_lineage} />
+                  <Divider />
 
-              {/* Remote Camera / Sensor Trigger */}
-              <div className="card" style={{ background: "var(--bg-elevated)" }}>
-                <div className="card-header" style={{ marginBottom: "0.4rem" }}>
-                  <h4 className="card-title">Remote FRT Capture (ENROLL_BIO)</h4>
-                </div>
-                <div className="row-actions">
-                  <select
-                    className="select"
-                    style={{ width: "auto" }}
-                    value={cameraDeviceSerial}
-                    onChange={(e) => setCameraDeviceSerial(e.target.value)}
-                  >
-                    {devices.length > 0 ? (
-                      devices
-                        .filter(
-                          (d) =>
-                            d.operational_mode === "PASS_GATE_ENROLL_IN" ||
-                            d.operational_mode === "ENROLLMENT_DESK"
-                        )
-                        .map((d) => (
-                          <option key={d.serial_number} value={d.serial_number}>
-                            {d.display_name} ({d.serial_number})
-                          </option>
-                        ))
-                    ) : (
-                      <option value="ESSL-SULUR-001">ESSL-SULUR-001</option>
-                    )}
-                  </select>
-                  <select
-                    className="select"
-                    style={{ width: "auto" }}
-                    value={cameraBioType}
-                    onChange={(e) =>
-                      setCameraBioType(Number(e.target.value) as 1 | 9)
-                    }
-                  >
-                    <option value={9}>Visible Face (Type 9)</option>
-                    <option value={1}>Fingerprint (Type 1)</option>
-                  </select>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => void handleTriggerEnrollCamera()}
-                  >
-                    Trigger Camera (ENROLL_BIO)
-                  </button>
-                </div>
-              </div>
+                  <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
+                    <Selector
+                      label="Pass Gate FRT Terminal (for immediate capture)"
+                      value={selectedDeskSerial}
+                      onChange={setSelectedDeskSerial}
+                      options={deskOptions}
+                    />
+                    <VStack gap={1} hAlign="start" vAlign="end">
+                      <Text type="supporting" color="secondary">
+                        Pass Operator: {me.rank ?? ""} {me.full_name} ({me.service_no})
+                      </Text>
+                      <Button
+                        variant="primary"
+                        size="lg"
+                        label="Open Biometric Stamp & Create Pass"
+                        onClick={() => setBioAction({ kind: "CREATE_IDENTITY" })}
+                      />
+                    </VStack>
+                  </Grid>
 
-              {/* Gate x Time-Window Matrix */}
-              <div className="card" style={{ background: "var(--bg-elevated)" }}>
-                <div className="card-header" style={{ marginBottom: "0.5rem" }}>
-                  <h4 className="card-title">Gate × Time-Window Matrix</h4>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => setPendingAction({ kind: "GATE_MATRIX" })}
-                  >
-                    Save Gate Matrix
-                  </button>
-                </div>
-                <div className="form-grid">
-                  {STATION_GATES.map((gate) => {
-                    const entry = drawerGates[gate];
-                    const allowed = Boolean(entry?.is_allowed);
-                    return (
-                      <div key={gate} className="row-actions">
-                        <label className="row-actions" style={{ fontSize: "0.8rem" }}>
-                          <input
-                            type="checkbox"
-                            checked={allowed}
-                            onChange={(e) =>
-                              setDrawerGates((prev) => ({
-                                ...prev,
-                                [gate]: {
-                                  gate_id: gate,
-                                  window_code: entry?.window_code ?? null,
-                                  is_allowed: e.target.checked,
-                                },
-                              }))
+                  <HStack hAlign="start">
+                    <Button
+                      variant="secondary"
+                      label="Back: Sponsor & Gates"
+                      onClick={() => setWizardStep(1)}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+
+              {lastCreatedIdentity && (
+                <Card padding={4} variant="blue">
+                  <VStack gap={3}>
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                      <VStack gap={0.5}>
+                        <HStack gap={1.5} vAlign="center">
+                          <Badge
+                            label={lastCreatedIdentity.display_pass_code}
+                            variant="info"
+                          />
+                          <Text weight="bold" size="lg">
+                            {lastCreatedIdentity.full_name}
+                          </Text>
+                          <Badge
+                            label={`PIN ${lastCreatedIdentity.device_pin ?? "Pending"}`}
+                            variant="green"
+                          />
+                        </HStack>
+                        <Text type="supporting" color="secondary">
+                          Enrolled for immediate eSSL ADMS sync &amp; QR sticky slip printing
+                        </Text>
+                      </VStack>
+                      <HStack gap={2} wrap="wrap">
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<CameraIcon width={14} height={14} />}
+                          label="Trigger Face Scan (FRT)"
+                          isLoading={triggerBusy}
+                          onClick={() => handleTriggerRemoteEnroll(9)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          label="Trigger Fingerprint Scan"
+                          isLoading={triggerBusy}
+                          onClick={() => handleTriggerRemoteEnroll(1)}
+                        />
+                        {onInspectEntity && (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            label="Open Profile Inspector & QR Slip"
+                            onClick={() =>
+                              onInspectEntity({
+                                kind: "IDENTITY",
+                                data: lastCreatedIdentity,
+                              })
                             }
                           />
-                          <span className="mono">{gate}</span>
-                        </label>
-                        {allowed && (
-                          <select
-                            className="select"
-                            value={entry?.window_code ?? ""}
-                            onChange={(e) =>
-                              setDrawerGates((prev) => ({
-                                ...prev,
-                                [gate]: {
-                                  gate_id: gate,
-                                  window_code: e.target.value || null,
-                                  is_allowed: true,
-                                },
-                              }))
-                            }
-                          >
-                            <option value="">24x7</option>
-                            {windows.map((w) => (
-                              <option key={w.window_code} value={w.window_code}>
-                                {w.window_code}
-                              </option>
-                            ))}
-                          </select>
                         )}
-                      </div>
+                      </HStack>
+                    </HStack>
+
+                    <ApprovalLineageCard
+                      lineage={lastCreatedIdentity.approval_lineage}
+                      title={`Pass Approval · ${lastCreatedIdentity.display_pass_code}`}
+                    />
+                  </VStack>
+                </Card>
+              )}
+            </VStack>
+          )}
+        </VStack>
+      )}
+
+      {workspaceMode === "QR_RENEWAL" && (
+        <VStack gap={3}>
+          <Banner
+            status="info"
+            title="USB QR / Barcode Scanner Mode"
+            description="Cursor stays focused here so clerks can scan dozens of contractor or domestic QR sticky slips continuously, set one new expiry date, and seal the batch with one Authorizer scan."
+            collapsible={false}
+          />
+
+          <Card padding={4}>
+            <VStack gap={3}>
+              <HStack gap={2} vAlign="end" wrap="wrap">
+                <div style={{ flex: "1 1 360px" }}>
+                  <TextInput
+                    label="Scan Signed QR Slip Token & Press Enter"
+                    value={qrScanInput}
+                    onChange={setQrScanInput}
+                    hasAutoFocus
+                    hasClear
+                    onEnter={() => void handleResolveQrToken()}
+                    placeholder="AFSSULUR:V1:... (Press Enter after scan)"
+                  />
+                </div>
+                <Button
+                  variant="primary"
+                  label="Resolve & Queue Pass"
+                  isLoading={qrResolving}
+                  onClick={() => void handleResolveQrToken()}
+                />
+                {scannedQueue.length > 0 && (
+                  <Button
+                    variant="ghost"
+                    label="Clear Queue"
+                    onClick={() => setScannedQueue([])}
+                  />
+                )}
+              </HStack>
+
+              {scannedQueue.length === 0 ? (
+                <EmptyState
+                  title="QR Renewal Queue Empty"
+                  description="Scan contractor, MES, shop staff, or domestic helper QR slips to queue up to 100 month-end renewals in one seal."
+                  isCompact
+                />
+              ) : (
+                <Table hasHover density="compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Pass Code</TableHeaderCell>
+                      <TableHeaderCell>Name</TableHeaderCell>
+                      <TableHeaderCell>Category</TableHeaderCell>
+                      <TableHeaderCell>Unit / Firm</TableHeaderCell>
+                      <TableHeaderCell>Current Expiry</TableHeaderCell>
+                      <TableHeaderCell>Remove</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {scannedQueue.map((item) => (
+                      <TableRow key={item.identity.id}>
+                        <TableCell>
+                          <Badge label={item.identity.display_pass_code} variant="info" />
+                        </TableCell>
+                        <TableCell>
+                          <Text weight="semibold">{item.identity.full_name}</Text>
+                        </TableCell>
+                        <TableCell>
+                          {humanCategoryLabel(item.identity.category)}
+                        </TableCell>
+                        <TableCell>{item.identity.unit_or_org ?? "—"}</TableCell>
+                        <TableCell>{item.identity.valid_until}</TableCell>
+                        <TableCell>
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            label="Remove"
+                            onClick={() =>
+                              setScannedQueue((prev) =>
+                                prev.filter((q) => q.identity.id !== item.identity.id)
+                              )
+                            }
+                          />
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+
+              <Divider />
+
+              <HStack hAlign="between" vAlign="end" wrap="wrap" gap={3}>
+                <HStack gap={2} vAlign="end" wrap="wrap">
+                  <DateInput
+                    label="New Extended Expiry Date"
+                    value={toIsoDateString(batchNewValidUntil)}
+                    onChange={(v) => v && setBatchNewValidUntil(v)}
+                    format="system_date"
+                    presentation="native"
+                    isRequired
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="Month End"
+                    onClick={() => setBatchNewValidUntil(endOfMonthIso())}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="+30d"
+                    onClick={() => setBatchNewValidUntil(addDaysIso(30))}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="+180d"
+                    onClick={() => setBatchNewValidUntil(addDaysIso(180))}
+                  />
+                </HStack>
+
+                <Button
+                  variant="primary"
+                  size="lg"
+                  label={`Biometric Batch Renew (${scannedQueue.length} Passes)`}
+                  isDisabled={scannedQueue.length === 0}
+                  onClick={() => setBioAction({ kind: "BATCH_QR_RENEW" })}
+                />
+              </HStack>
+            </VStack>
+          </Card>
+        </VStack>
+      )}
+
+      {workspaceMode === "DIRECTORY" && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
+              <Grid columns={{ minWidth: 210, max: 3 }} gap={2}>
+                <TextInput
+                  label="Search Full Name"
+                  value={dirNameQuery}
+                  onChange={setDirNameQuery}
+                  placeholder="Name filter..."
+                  hasClear
+                />
+                <TextInput
+                  label="Search Pass Code"
+                  value={dirPassQuery}
+                  onChange={setDirPassQuery}
+                  placeholder="e.g., IAF-31892.S1"
+                  hasClear
+                />
+                <Selector
+                  label="Category Filter"
+                  value={dirCatFilter}
+                  onChange={setDirCatFilter}
+                  options={[
+                    { label: "All Categories", value: "" },
+                    ...Object.values(MODULE_CATEGORIES)
+                      .flat()
+                      .map((cat) => ({
+                        label: humanCategoryLabel(cat),
+                        value: cat,
+                      })),
+                  ]}
+                />
+              </Grid>
+              <Button
+                variant="secondary"
+                icon={<RefreshIcon width={14} height={14} />}
+                label="Reload Directory"
+                isLoading={dirLoading}
+                onClick={() => void loadDirectory()}
+              />
+            </HStack>
+
+            {directoryRows.length === 0 ? (
+              <EmptyState
+                title="No matching pass holders"
+                description="Adjust your filters or switch to Guided Wizard to enroll a new person."
+                isCompact
+              />
+            ) : (
+              <Table hasHover density="compact">
+                <TableHeader>
+                  <TableRow>
+                    <TableHeaderCell>Pass Code &amp; PIN</TableHeaderCell>
+                    <TableHeaderCell>Holder</TableHeaderCell>
+                    <TableHeaderCell>Category</TableHeaderCell>
+                    <TableHeaderCell>Live Presence</TableHeaderCell>
+                    <TableHeaderCell>Validity</TableHeaderCell>
+                    <TableHeaderCell>Status</TableHeaderCell>
+                    <TableHeaderCell>Actions</TableHeaderCell>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {directoryRows.map((row) => {
+                    const daysInfo = formatDaysUntil(row.valid_until);
+                    return (
+                      <TableRow
+                        key={row.id}
+                        onClick={() =>
+                          onInspectEntity?.({ kind: "IDENTITY", data: row })
+                        }
+                        style={{ cursor: onInspectEntity ? "pointer" : "default" }}
+                      >
+                        <TableCell>
+                          <HStack gap={1} vAlign="center">
+                            <Badge label={row.display_pass_code} variant="info" />
+                            <Text type="code" color="secondary">
+                              PIN {row.device_pin ?? "—"}
+                            </Text>
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0}>
+                            <Text weight="semibold">
+                              {row.rank_or_title ? `${row.rank_or_title} ` : ""}
+                              {row.full_name}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {row.unit_or_org ?? row.quarter_or_address ?? "—"}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>{humanCategoryLabel(row.category)}</TableCell>
+                        <TableCell>
+                          <HStack gap={1} vAlign="center">
+                            <StatusDot
+                              variant={
+                                row.presence_state === "INSIDE"
+                                  ? "success"
+                                  : "neutral"
+                              }
+                              label={
+                                row.presence_state === "INSIDE"
+                                  ? "Inside base"
+                                  : "Outside base"
+                              }
+                            />
+                            <Text type="supporting">
+                              {row.presence_state === "INSIDE"
+                                ? `Inside (${row.last_gate_id ? humanGateLabel(row.last_gate_id) : "Gate"})`
+                                : "Outside"}
+                            </Text>
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            label={`${row.valid_until} (${daysInfo.text})`}
+                            variant={
+                              daysInfo.tier === "RED"
+                                ? "red"
+                                : daysInfo.tier === "YELLOW"
+                                ? "yellow"
+                                : "green"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            label={IDENTITY_STATUS_LABELS[row.status]}
+                            variant={row.status === "ACTIVE" ? "green" : "red"}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            label="Inspect"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onInspectEntity?.({ kind: "IDENTITY", data: row });
+                            }}
+                          />
+                        </TableCell>
+                      </TableRow>
                     );
                   })}
-                </div>
-                {syncPlan && (
-                  <div className="alert-banner alert-info" style={{ marginTop: "0.5rem" }}>
-                    ADMS Plan: Upsert [{syncPlan.gates_to_upsert_userinfo.join(", ")}] ·
-                    Delete [{syncPlan.gates_to_delete_userinfo.join(", ")}]
-                  </div>
-                )}
-              </div>
-
-              {/* Renewal, QR Slip, & Lifecycle Controls */}
-              <div className="row-actions">
-                <input
-                  type="date"
-                  className="input"
-                  style={{ width: "auto" }}
-                  value={renewValidUntil}
-                  onChange={(e) => setRenewValidUntil(e.target.value)}
-                />
-                <button
-                  type="button"
-                  className="btn btn-success btn-sm"
-                  onClick={() => setPendingAction({ kind: "RENEW" })}
-                >
-                  Renew Pass Validity
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => void handleLoadQrSlip()}
-                >
-                  Show QR Sticky-Slip
-                </button>
-                <button
-                  type="button"
-                  className="btn btn-danger btn-sm"
-                  onClick={() =>
-                    setPendingAction({
-                      kind: "STATUS_CHANGE",
-                      newStatus:
-                        selectedIdentity.status === "ACTIVE"
-                          ? "SUSPENDED"
-                          : "ACTIVE",
-                      reason: "Operator lifecycle status update from Console",
-                    })
-                  }
-                >
-                  {selectedIdentity.status === "ACTIVE"
-                    ? "Suspend Pass"
-                    : "Reinstate Pass"}
-                </button>
-              </div>
-
-              {qrSlip && (
-                <div className="alert-banner alert-info mono" style={{ wordBreak: "break-all" }}>
-                  QR v{qrSlip.qr_slip_version} (Valid {qrSlip.valid_until}):{" "}
-                  {qrSlip.qr_token}
-                </div>
-              )}
-            </div>
-          ) : (
-            <p style={{ color: "var(--text-muted)" }}>
-              Click &quot;Open Profile&quot; on any enrolled identity to view permanent
-              ApprovalLineage, update Gate × Time-Window rules, or trigger camera capture.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {/* QR Sticky-Slip Batch Renewal Box */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">QR Sticky-Slip Batch Renewal</h3>
-          <span className="badge badge-sky mono">
-            {batchTokens.length} / 100 Queued
-          </span>
-        </div>
-        <div className="form-grid">
-          <div className="field-group">
-            <label htmlFor="batch-qr-input">Scan / Paste Offline QR Sticky-Slip Token</label>
-            <input
-              id="batch-qr-input"
-              className="input mono"
-              value={qrScanInput}
-              onChange={(e) => setQrScanInput(e.target.value)}
-              placeholder="afsq1...."
-            />
-          </div>
-          <div className="field-group">
-            <label htmlFor="batch-renew-until">New Valid Until</label>
-            <input
-              id="batch-renew-until"
-              className="input"
-              type="date"
-              value={batchNewValidUntil}
-              onChange={(e) => setBatchNewValidUntil(e.target.value)}
-            />
-          </div>
-        </div>
-        <div className="row-actions" style={{ marginTop: "0.75rem" }}>
-          <button
-            type="button"
-            className="btn btn-secondary"
-            onClick={() => void handleResolveAndQueueQr()}
-          >
-            Resolve &amp; Add QR Token
-          </button>
-          <button
-            type="button"
-            className="btn btn-primary"
-            disabled={batchTokens.length === 0}
-            onClick={() => setPendingAction({ kind: "BATCH_QR_RENEW" })}
-          >
-            Approve &amp; Batch Renew ({batchTokens.length})
-          </button>
-        </div>
-      </div>
+                </TableBody>
+              </Table>
+            )}
+          </VStack>
+        </Card>
+      )}
 
       <BiometricApproverModal
-        isOpen={pendingAction !== null}
+        isOpen={bioAction !== null}
         actionLabel={
-          pendingAction?.kind === "ENROLL"
-            ? `Enroll ${fullName || "Identity"}`
-            : pendingAction?.kind === "RENEW"
-              ? `Renew ${selectedIdentity?.display_pass_code ?? ""}`
-              : pendingAction?.kind === "GATE_MATRIX"
-                ? `Update Gate Matrix for ${selectedIdentity?.display_pass_code ?? ""}`
-                : pendingAction?.kind === "BATCH_QR_RENEW"
-                  ? `Batch Renew ${batchTokens.length} Passes`
-                  : `Status Change (${selectedIdentity?.display_pass_code ?? ""})`
+          bioAction?.kind === "BATCH_QR_RENEW"
+            ? `Batch Renew ${scannedQueue.length} Pass(es) until ${batchNewValidUntil}`
+            : `Create Pass for ${fullName.trim() || "Applicant"} (${humanCategoryLabel(category)})`
         }
-        expectedAction="PASS_APPROVAL"
+        expectedAction={
+          bioAction?.kind === "BATCH_QR_RENEW"
+            ? "BATCH_QR_RENEW"
+            : "PASS_APPROVAL"
+        }
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometricAction}
-        onCancel={() => setPendingAction(null)}
+        onCancel={() => setBioAction(null)}
       />
-    </div>
+    </VStack>
   );
 }

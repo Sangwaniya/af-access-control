@@ -1,673 +1,924 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { ApiError, apiRequest } from "../api/client";
+import { useCallback, useEffect, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
+import { DateInput } from "@astryxdesign/core/DateInput";
+import { Divider } from "@astryxdesign/core/Divider";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest, formatIstTimestamp } from "../api/client";
 import {
   STATION_GATES,
   type AnprGateDecisionResponse,
   type ApproverStampRecord,
   type ComplianceAlertTier,
   type OperatorMeResponse,
+  type PlateFormat,
   type VehicleCategory,
   type VehicleDetailResponse,
   type VehicleDocKind,
 } from "../api/types";
-import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { RefreshIcon, ShieldIcon, VehicleIcon } from "../components/Icons";
+import { IdentityPickerField } from "../components/IdentityPickerField";
+import {
+  humanGateLabel,
+  PLATE_FORMAT_LABELS,
+  PUNCH_DECISION_LABELS,
+  toIsoDateString,
+  VEHICLE_CATEGORY_LABELS,
+  VEHICLE_DOC_LABELS,
+  VEHICLE_STATUS_LABELS,
+} from "../utils/humanLabels";
 
 interface VehicleComplianceTabProps {
   me: OperatorMeResponse;
   token: string;
+  refreshSignal?: number;
+  onInspectEntity?: (entity: InspectedEntity) => void;
 }
 
-type PendingVehicleAction =
+type VehicleWorkspaceView = "REGISTRY" | "ENROLL" | "EDGE_ANPR";
+
+type PendingVehicleBio =
   | { kind: "ENROLL_VEHICLE" }
-  | { kind: "RENEW_DOCS" }
-  | { kind: "TOGGLE_BLACKLIST" };
+  | { kind: "RENEW_DOCS"; vehicleId: string; plate: string }
+  | { kind: "BLACKLIST_VEHICLE"; vehicle: VehicleDetailResponse };
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
 }
 
 function addDaysIso(days: number): string {
-  const dt = new Date();
-  dt.setDate(dt.getDate() + days);
-  return dt.toISOString().slice(0, 10);
+  const d = new Date();
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
 }
 
-export function VehicleComplianceTab({ me, token }: VehicleComplianceTabProps) {
-  const [vehicles, setVehicles] = useState<VehicleDetailResponse[]>([]);
-  const [selectedVehicle, setSelectedVehicle] =
-    useState<VehicleDetailResponse | null>(null);
-  const [searchPlate, setSearchPlate] = useState("");
+function tierBadgeVariant(tier: ComplianceAlertTier): "green" | "yellow" | "red" {
+  if (tier === "RED") return "red";
+  if (tier === "YELLOW") return "yellow";
+  return "green";
+}
+
+export function VehicleComplianceTab({
+  me,
+  token,
+  refreshSignal = 0,
+  onInspectEntity,
+}: VehicleComplianceTabProps) {
+  const [viewMode, setViewMode] = useState<VehicleWorkspaceView>("REGISTRY");
+
+  const [plateSearch, setPlateSearch] = useState("");
   const [tierFilter, setTierFilter] = useState<string>("");
+  const [vehicles, setVehicles] = useState<VehicleDetailResponse[]>([]);
+  const [loadingList, setLoadingList] = useState(false);
 
-  // Enroll Form
-  const [ownerId, setOwnerId] = useState("");
-  const [plateNumber, setPlateNumber] = useState("");
-  const [vehicleCategory, setVehicleCategory] =
-    useState<VehicleCategory>("FOUR_WHEELER");
-  const [makeModel, setMakeModel] = useState("Maruti Swift");
-  const [color, setColor] = useState("White");
-  const [rcExpiry, setRcExpiry] = useState(addDaysIso(365));
-  const [dlExpiry, setDlExpiry] = useState(addDaysIso(365));
-  const [insuranceExpiry, setInsuranceExpiry] = useState(addDaysIso(365));
-  const [pucExpiry, setPucExpiry] = useState(addDaysIso(180));
-  const [permitFrom, setPermitFrom] = useState(todayIso());
-  const [permitUntil, setPermitUntil] = useState(addDaysIso(365));
-  const [exemptMilitaryDocs, setExemptMilitaryDocs] = useState<VehicleDocKind[]>(
-    []
-  );
-
-  // Renew Docs Form
-  const [renewInsuranceExpiry, setRenewInsuranceExpiry] = useState("");
-  const [renewPucExpiry, setRenewPucExpiry] = useState("");
+  const [renewTarget, setRenewTarget] = useState<VehicleDetailResponse | null>(null);
   const [renewRcExpiry, setRenewRcExpiry] = useState("");
   const [renewDlExpiry, setRenewDlExpiry] = useState("");
+  const [renewInsExpiry, setRenewInsExpiry] = useState("");
+  const [renewPucExpiry, setRenewPucExpiry] = useState("");
   const [renewPermitUntil, setRenewPermitUntil] = useState("");
   const [blacklistReason, setBlacklistReason] = useState(
-    "Security compliance hold / Sentry verification"
+    "Security compliance halt"
   );
 
-  // Edge ANPR Scan Simulator
-  const [anprPlate, setAnprPlate] = useState("");
-  const [anprGateId, setAnprGateId] = useState("G2_MAIN");
-  const [anprResult, setAnprResult] =
-    useState<AnprGateDecisionResponse | null>(null);
+  const [ownerIdentityId, setOwnerIdentityId] = useState("");
+  const [plateNumber, setPlateNumber] = useState("");
+  const [plateFormat, setPlateFormat] = useState<PlateFormat>("CIVILIAN_HSRP");
+  const [vehicleCategory, setVehicleCategory] =
+    useState<VehicleCategory>("FOUR_WHEELER");
+  const [makeModel, setMakeModel] = useState("");
+  const [color, setColor] = useState("");
+  const [rfidTagUid, setRfidTagUid] = useState("");
+  const [rcNumber, setRcNumber] = useState("");
+  const [rcExpiry, setRcExpiry] = useState(() => addDaysIso(365));
+  const [dlNumber, setDlNumber] = useState("");
+  const [dlHolderName, setDlHolderName] = useState("");
+  const [dlExpiry, setDlExpiry] = useState(() => addDaysIso(365));
+  const [insPolicyNo, setInsPolicyNo] = useState("");
+  const [insProvider, setInsProvider] = useState("");
+  const [insExpiry, setInsExpiry] = useState(() => addDaysIso(365));
+  const [pucNumber, setPucNumber] = useState("");
+  const [pucExpiry, setPucExpiry] = useState(() => addDaysIso(180));
+  const [exemptPuc, setExemptPuc] = useState(false);
+  const [exemptInsurance, setExemptInsurance] = useState(false);
+  const [permitFrom, setPermitFrom] = useState(() => todayIso());
+  const [permitUntil, setPermitUntil] = useState(() => addDaysIso(365));
 
-  const [pendingAction, setPendingAction] =
-    useState<PendingVehicleAction | null>(null);
+  const [anprPlateText, setAnprPlateText] = useState("");
+  const [anprGateId, setAnprGateId] = useState("G2_MAIN");
+  const [anprDecision, setAnprDecision] =
+    useState<AnprGateDecisionResponse | null>(null);
+  const [anprBusy, setAnprBusy] = useState(false);
+
+  const [bioAction, setBioAction] = useState<PendingVehicleBio | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const canRegisterVehicle =
-    (me.role === "MASTER_ADMIN" ||
-      me.role === "PASS_AUTHORIZER" ||
-      me.role === "DATA_FEEDER") &&
-    me.effective_capabilities.includes("REGISTER_AND_UPDATE_VEHICLE");
-
-  const canBlacklistVehicle =
-    me.role === "MASTER_ADMIN" || me.role === "PASS_AUTHORIZER";
-
-  const canTriggerAnpr =
-    me.role === "MASTER_ADMIN" ||
-    me.role === "PASS_AUTHORIZER" ||
-    me.role === "GATE_SENTRY";
-
   const loadVehicles = useCallback(async () => {
+    setLoadingList(true);
     try {
-      const list = await apiRequest<VehicleDetailResponse[]>(
-        "/api/v1/vehicles",
-        {
-          token,
-          params: {
-            plate_number: searchPlate.trim() || undefined,
-            alert_tier: (tierFilter as ComplianceAlertTier) || undefined,
-            limit: 40,
-          },
-        }
-      );
+      const list = await apiRequest<VehicleDetailResponse[]>("/api/v1/vehicles", {
+        token,
+        params: {
+          plate_number: plateSearch.trim() || undefined,
+          alert_tier: tierFilter || undefined,
+          limit: 100,
+        },
+      });
       setVehicles(list);
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError ? err.detail : "Failed to load vehicles"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to load vehicle registry"));
+    } finally {
+      setLoadingList(false);
     }
-  }, [searchPlate, tierFilter, token]);
+  }, [token, plateSearch, tierFilter]);
 
   useEffect(() => {
     void loadVehicles();
-  }, [loadVehicles]);
+  }, [loadVehicles, refreshSignal]);
+
+  function openRenewEditor(v: VehicleDetailResponse) {
+    setRenewTarget(v);
+    setRenewRcExpiry(v.rc_expiry ?? "");
+    setRenewDlExpiry(v.dl_expiry ?? "");
+    setRenewInsExpiry(v.insurance_expiry ?? "");
+    setRenewPucExpiry(v.puc_expiry ?? "");
+    setRenewPermitUntil(v.permit_valid_until);
+  }
+
+  function handleCategoryChange(cat: VehicleCategory) {
+    setVehicleCategory(cat);
+    if (cat === "MILITARY_SERVICE_VEHICLE") {
+      setPlateFormat("MILITARY_BROAD_ARROW");
+      setExemptPuc(true);
+      setExemptInsurance(true);
+    } else {
+      setExemptPuc(false);
+      setExemptInsurance(false);
+    }
+  }
 
   async function handleConfirmBiometric(
     ticket: string,
     _stamp: ApproverStampRecord | null
   ) {
-    if (!pendingAction) {
-      return;
-    }
+    if (!bioAction) return;
     setErrorMsg(null);
     setStatusMsg(null);
-
-    if (pendingAction.kind === "ENROLL_VEHICLE") {
-      const created = await apiRequest<VehicleDetailResponse>(
-        "/api/v1/vehicles",
-        {
+    try {
+      if (bioAction.kind === "ENROLL_VEHICLE") {
+        const exemptDocs: VehicleDocKind[] = [];
+        if (vehicleCategory === "MILITARY_SERVICE_VEHICLE") {
+          if (exemptPuc) exemptDocs.push("PUC");
+          if (exemptInsurance) exemptDocs.push("INSURANCE");
+        }
+        const created = await apiRequest<VehicleDetailResponse>("/api/v1/vehicles", {
           method: "POST",
           token,
           approverTicket: ticket,
           body: {
-            owner_identity_id: ownerId.trim(),
+            owner_identity_id: ownerIdentityId.trim(),
             plate_number: plateNumber.trim(),
+            plate_format: plateFormat,
             vehicle_category: vehicleCategory,
             make_model: makeModel.trim(),
             color: color.trim(),
+            rfid_tag_uid: rfidTagUid.trim() || null,
+            rc_number: rcNumber.trim() || null,
             rc_expiry: rcExpiry || null,
+            dl_number: dlNumber.trim() || null,
+            dl_holder_name: dlHolderName.trim() || null,
             dl_expiry: dlExpiry || null,
-            insurance_expiry: insuranceExpiry || null,
+            insurance_policy_no: insPolicyNo.trim() || null,
+            insurance_provider: insProvider.trim() || null,
+            insurance_expiry: insExpiry || null,
+            puc_number: pucNumber.trim() || null,
             puc_expiry: pucExpiry || null,
             exempt_documents:
-              vehicleCategory === "MILITARY_SERVICE_VEHICLE"
-                ? exemptMilitaryDocs
-                : null,
+              vehicleCategory === "MILITARY_SERVICE_VEHICLE" ? exemptDocs : [],
             permit_valid_from: permitFrom,
             permit_valid_until: permitUntil,
           },
-        }
-      );
-      setStatusMsg(
-        `Registered vehicle ${created.plate_number_normalized} (${created.vehicle_pass_code})`
-      );
-      setSelectedVehicle(created);
-      setPlateNumber("");
-    } else if (pendingAction.kind === "RENEW_DOCS" && selectedVehicle) {
-      const patchBody: Record<string, unknown> = {};
-      if (renewRcExpiry) patchBody.rc_expiry = renewRcExpiry;
-      if (renewDlExpiry) patchBody.dl_expiry = renewDlExpiry;
-      if (renewInsuranceExpiry) patchBody.insurance_expiry = renewInsuranceExpiry;
-      if (renewPucExpiry) patchBody.puc_expiry = renewPucExpiry;
-      if (renewPermitUntil) patchBody.permit_valid_until = renewPermitUntil;
+        });
+        setStatusMsg(
+          `Vehicle ${created.plate_number_normalized} (${created.vehicle_pass_code}) registered — Compliance Tier: ${created.compliance_report.alert_tier}.`
+        );
+        setBioAction(null);
+        setPlateNumber("");
+        setMakeModel("");
+        setColor("");
+        setViewMode("REGISTRY");
+        void loadVehicles();
+        return;
+      }
 
-      const updated = await apiRequest<VehicleDetailResponse>(
-        `/api/v1/vehicles/${selectedVehicle.id}/documents`,
-        {
-          method: "PATCH",
-          token,
-          approverTicket: ticket,
-          body: patchBody,
-        }
-      );
-      setStatusMsg(
-        `Renewed certificates for ${updated.plate_number_normalized} (Tier: ${updated.compliance_report.alert_tier})`
-      );
-      setSelectedVehicle(updated);
-    } else if (pendingAction.kind === "TOGGLE_BLACKLIST" && selectedVehicle) {
-      const updated = await apiRequest<VehicleDetailResponse>(
-        `/api/v1/vehicles/${selectedVehicle.id}/blacklist`,
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            is_blacklisted: !selectedVehicle.is_blacklisted,
-            reason: blacklistReason.trim(),
-          },
-        }
-      );
-      setStatusMsg(
-        `Updated blacklist state for ${updated.plate_number_normalized}: ${updated.status}`
-      );
-      setSelectedVehicle(updated);
+      if (bioAction.kind === "RENEW_DOCS") {
+        const body: Record<string, string | null> = {};
+        if (renewRcExpiry) body.rc_expiry = renewRcExpiry;
+        if (renewDlExpiry) body.dl_expiry = renewDlExpiry;
+        if (renewInsExpiry) body.insurance_expiry = renewInsExpiry;
+        if (renewPucExpiry) body.puc_expiry = renewPucExpiry;
+        if (renewPermitUntil) body.permit_valid_until = renewPermitUntil;
+        const updated = await apiRequest<VehicleDetailResponse>(
+          `/api/v1/vehicles/${bioAction.vehicleId}/documents`,
+          {
+            method: "PATCH",
+            token,
+            approverTicket: ticket,
+            body,
+          }
+        );
+        setStatusMsg(
+          `Updated certificates for ${updated.plate_number_normalized} — Current Tier: ${updated.compliance_report.alert_tier}.`
+        );
+        setBioAction(null);
+        setRenewTarget(null);
+        void loadVehicles();
+        return;
+      }
+
+      if (bioAction.kind === "BLACKLIST_VEHICLE") {
+        const veh = bioAction.vehicle;
+        const updated = await apiRequest<VehicleDetailResponse>(
+          `/api/v1/vehicles/${veh.id}/blacklist`,
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              is_blacklisted: !veh.is_blacklisted,
+              reason: blacklistReason.trim() || "Station security directive",
+            },
+          }
+        );
+        setStatusMsg(
+          `Vehicle ${updated.plate_number_normalized} status changed to ${VEHICLE_STATUS_LABELS[updated.status]}.`
+        );
+        setBioAction(null);
+        void loadVehicles();
+      }
+    } catch (err) {
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Vehicle biometric operation failed"));
     }
-
-    setPendingAction(null);
-    await loadVehicles();
   }
 
-  async function handleEdgeAnprScan(e: FormEvent) {
-    e.preventDefault();
+  async function handleEdgeAnprScan() {
+    if (!anprPlateText.trim()) {
+      setErrorMsg("Enter a plate number to evaluate gate ANPR compliance.");
+      return;
+    }
+    setAnprBusy(true);
     setErrorMsg(null);
+    setWarningMsg(null);
+    setStatusMsg(null);
     try {
-      const decision = await apiRequest<AnprGateDecisionResponse>(
+      const resp = await apiRequest<AnprGateDecisionResponse>(
         "/api/v1/vehicles/edge/anpr-event",
         {
           method: "POST",
           token,
           body: {
-            raw_plate_text: anprPlate.trim(),
+            raw_plate_text: anprPlateText.trim(),
             gate_id: anprGateId,
             source_mode: "SENTRY_MANUAL",
           },
         }
       );
-      setAnprResult(decision);
-      setStatusMsg(decision.led_banner.headline_banner);
-      await loadVehicles();
+      setAnprDecision(resp);
+      if (resp.sentry_halt_required) {
+        setWarningMsg(
+          `SENTRY HALT REQUIRED (${resp.alert_tier}): ${resp.primary_reason}`
+        );
+      } else {
+        setStatusMsg(
+          `${resp.plate_number_normalized} evaluated (${resp.alert_tier}): ${PUNCH_DECISION_LABELS[resp.movement_decision]}`
+        );
+      }
+      void loadVehicles();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.detail : "ANPR evaluation failed");
+      setErrorMsg(formatOperatorError(err, "ANPR evaluation failed"));
+    } finally {
+      setAnprBusy(false);
     }
   }
 
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-      {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>
+            Vehicles, 5-Certificate Compliance &amp; Edge ANPR
+          </Heading>
+          <Text type="supporting" color="secondary">
+            Track RC, DL, Insurance, PUC &amp; Station Permit compliance with Military Broad Arrow (↑) exemptions
+          </Text>
+        </VStack>
 
-      {canRegisterVehicle && (
-        <div className="card">
-          <div className="card-header">
-            <div>
-              <h2 className="card-title">
-                Vehicle Registry (HSRP / BH / Military Broad Arrow ↑)
-              </h2>
-              <p className="topbar-subtitle">
-                Preserves ↑ broad-arrow notation and tracks RC, DL, Insurance, PUC &amp; Station Permit
-              </p>
-            </div>
-          </div>
-          <form
-            onSubmit={(e) => {
-              e.preventDefault();
-              setPendingAction({ kind: "ENROLL_VEHICLE" });
-            }}
-            className="form-grid"
+        <HStack gap={2} wrap="wrap">
+          <SegmentedControl
+            label="Vehicle workspace view"
+            value={viewMode}
+            onChange={(v) => setViewMode(v as VehicleWorkspaceView)}
           >
-            <div className="field-group">
-              <label htmlFor="veh-owner">Owner Identity UUID</label>
-              <input
-                id="veh-owner"
-                className="input mono"
-                value={ownerId}
-                onChange={(e) => setOwnerId(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-plate">Plate (e.g. TN38BZ4512 / ↑22D123456A)</label>
-              <input
-                id="veh-plate"
-                className="input mono"
-                value={plateNumber}
-                onChange={(e) => setPlateNumber(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-cat">Vehicle Category</label>
-              <select
-                id="veh-cat"
-                className="select"
-                value={vehicleCategory}
-                onChange={(e) => {
-                  const cat = e.target.value as VehicleCategory;
-                  setVehicleCategory(cat);
-                  if (cat === "MILITARY_SERVICE_VEHICLE") {
-                    setExemptMilitaryDocs(["PUC", "INSURANCE"]);
-                  } else {
-                    setExemptMilitaryDocs([]);
-                  }
-                }}
-              >
-                <option value="FOUR_WHEELER">FOUR_WHEELER</option>
-                <option value="TWO_WHEELER">TWO_WHEELER</option>
-                <option value="HEAVY_COMMERCIAL">HEAVY_COMMERCIAL</option>
-                <option value="SCHOOL_BUS">SCHOOL_BUS</option>
-                <option value="MILITARY_SERVICE_VEHICLE">
-                  MILITARY_SERVICE_VEHICLE
-                </option>
-                <option value="EMERGENCY_CONVOY">EMERGENCY_CONVOY</option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-make">Make &amp; Model</label>
-              <input
-                id="veh-make"
-                className="input"
-                value={makeModel}
-                onChange={(e) => setMakeModel(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-color">Color</label>
-              <input
-                id="veh-color"
-                className="input"
-                value={color}
-                onChange={(e) => setColor(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-rc">RC Expiry</label>
-              <input
-                id="veh-rc"
-                className="input"
-                type="date"
-                value={rcExpiry}
-                onChange={(e) => setRcExpiry(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-dl">DL Expiry</label>
-              <input
-                id="veh-dl"
-                className="input"
-                type="date"
-                value={dlExpiry}
-                onChange={(e) => setDlExpiry(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-ins">Insurance Expiry</label>
-              <input
-                id="veh-ins"
-                className="input"
-                type="date"
-                value={insuranceExpiry}
-                onChange={(e) => setInsuranceExpiry(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-puc">PUC Expiry</label>
-              <input
-                id="veh-puc"
-                className="input"
-                type="date"
-                value={pucExpiry}
-                onChange={(e) => setPucExpiry(e.target.value)}
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-pfrom">Permit Valid From</label>
-              <input
-                id="veh-pfrom"
-                className="input"
-                type="date"
-                value={permitFrom}
-                onChange={(e) => setPermitFrom(e.target.value)}
-                required
-              />
-            </div>
-            <div className="field-group">
-              <label htmlFor="veh-puntil">Permit Valid Until</label>
-              <input
-                id="veh-puntil"
-                className="input"
-                type="date"
-                value={permitUntil}
-                onChange={(e) => setPermitUntil(e.target.value)}
-                required
-              />
-            </div>
-            <div style={{ display: "flex", alignItems: "flex-end" }}>
-              <button type="submit" className="btn btn-primary">
-                Approve &amp; Enroll Vehicle
-              </button>
-            </div>
-          </form>
-        </div>
+            <SegmentedControlItem
+              value="REGISTRY"
+              label={`Vehicle Registry (${vehicles.length})`}
+              icon={<VehicleIcon width={14} height={14} />}
+            />
+            <SegmentedControlItem value="ENROLL" label="Enroll Vehicle" />
+            <SegmentedControlItem
+              value="EDGE_ANPR"
+              label="Edge ANPR Check"
+              icon={<ShieldIcon width={14} height={14} />}
+            />
+          </SegmentedControl>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            label="Refresh"
+            isLoading={loadingList}
+            onClick={() => void loadVehicles()}
+          />
+        </HStack>
+      </HStack>
+
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        warningMsg={warningMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissWarning={() => setWarningMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
+
+      {viewMode === "REGISTRY" && (
+        <VStack gap={3}>
+          <Card padding={4}>
+            <VStack gap={3}>
+              <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
+                <HStack gap={2} vAlign="end" wrap="wrap">
+                  <TextInput
+                    label="Search Registration Plate"
+                    value={plateSearch}
+                    onChange={setPlateSearch}
+                    placeholder="e.g., TN37AF1234 or ↑22D123456A"
+                    hasClear
+                  />
+                  <SegmentedControl
+                    label="Compliance Alert Tier Filter"
+                    value={tierFilter}
+                    onChange={setTierFilter}
+                    size="sm"
+                  >
+                    <SegmentedControlItem value="" label="All Tiers" />
+                    <SegmentedControlItem value="GREEN" label="GREEN Clear" />
+                    <SegmentedControlItem value="YELLOW" label="YELLOW Warn" />
+                    <SegmentedControlItem value="RED" label="RED Halt" />
+                  </SegmentedControl>
+                </HStack>
+                <TextInput
+                  label="Blacklist / Suspension Reason Note"
+                  value={blacklistReason}
+                  onChange={setBlacklistReason}
+                  size="sm"
+                />
+              </HStack>
+
+              {vehicles.length === 0 ? (
+                <EmptyState
+                  title="No vehicles match current filters"
+                  description="Switch compliance tier filter or register a new station vehicle."
+                  isCompact
+                />
+              ) : (
+                <Table hasHover density="compact">
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Plate Number</TableHeaderCell>
+                      <TableHeaderCell>Owner / Sponsor</TableHeaderCell>
+                      <TableHeaderCell>Category &amp; Model</TableHeaderCell>
+                      <TableHeaderCell>Compliance Tier</TableHeaderCell>
+                      <TableHeaderCell>5 Certificate Checks</TableHeaderCell>
+                      <TableHeaderCell>Status</TableHeaderCell>
+                      <TableHeaderCell>Actions</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {vehicles.map((veh) => (
+                      <TableRow key={veh.id}>
+                        <TableCell>
+                          <VStack gap={0.5}>
+                            <Badge
+                              label={veh.plate_number_normalized}
+                              variant={tierBadgeVariant(veh.compliance_report.alert_tier)}
+                            />
+                            <Text type="code" color="secondary">
+                              {veh.vehicle_pass_code} ·{" "}
+                              {PLATE_FORMAT_LABELS[veh.plate_format]}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0}>
+                            <Text weight="semibold">
+                              {veh.owner_rank_or_title
+                                ? `${veh.owner_rank_or_title} `
+                                : ""}
+                              {veh.owner_full_name}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {veh.owner_display_pass_code}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0}>
+                            <Text type="supporting">
+                              {VEHICLE_CATEGORY_LABELS[veh.vehicle_category]}
+                            </Text>
+                            <Text type="supporting" color="secondary">
+                              {veh.make_model} ({veh.color})
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0.5}>
+                            <Badge
+                              label={veh.compliance_report.alert_tier}
+                              variant={tierBadgeVariant(veh.compliance_report.alert_tier)}
+                            />
+                            <Text type="supporting" color="secondary">
+                              {veh.compliance_report.primary_reason}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1} wrap="wrap">
+                            {veh.compliance_report.certificate_statuses.map((cert) => (
+                              <Badge
+                                key={cert.doc_kind}
+                                label={
+                                  cert.is_exempt
+                                    ? `${cert.doc_kind}:EXEMPT`
+                                    : `${cert.doc_kind}:${cert.days_remaining ?? "?"}d`
+                                }
+                                variant={
+                                  cert.is_exempt
+                                    ? "blue"
+                                    : tierBadgeVariant(cert.tier)
+                                }
+                              />
+                            ))}
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            label={VEHICLE_STATUS_LABELS[veh.status]}
+                            variant={veh.status === "ACTIVE" ? "green" : "red"}
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1}>
+                            {onInspectEntity && (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                label="Inspect"
+                                onClick={() =>
+                                  onInspectEntity({ kind: "VEHICLE", data: veh })
+                                }
+                              />
+                            )}
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              label="Renew"
+                              onClick={() => openRenewEditor(veh)}
+                            />
+                            <Button
+                              size="sm"
+                              variant={veh.is_blacklisted ? "secondary" : "destructive"}
+                              label={veh.is_blacklisted ? "Restore" : "Blacklist"}
+                              onClick={() =>
+                                setBioAction({
+                                  kind: "BLACKLIST_VEHICLE",
+                                  vehicle: veh,
+                                })
+                              }
+                            />
+                          </HStack>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </VStack>
+          </Card>
+
+          {renewTarget && (
+            <Card padding={4} variant="blue">
+              <VStack gap={3}>
+                <HStack hAlign="between" vAlign="center">
+                  <Heading level={3}>
+                    Renew Certificates — {renewTarget.plate_number_normalized}
+                  </Heading>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Close Editor"
+                    onClick={() => setRenewTarget(null)}
+                  />
+                </HStack>
+                <Grid columns={{ minWidth: 165, max: 5 }} gap={2}>
+                  <DateInput
+                    label="RC Expiry"
+                    value={toIsoDateString(renewRcExpiry)}
+                    onChange={(v) => v && setRenewRcExpiry(v)}
+                    format="system_date"
+                    presentation="native"
+                  />
+                  <DateInput
+                    label="DL Expiry"
+                    value={toIsoDateString(renewDlExpiry)}
+                    onChange={(v) => v && setRenewDlExpiry(v)}
+                    format="system_date"
+                    presentation="native"
+                  />
+                  <DateInput
+                    label="Insurance Expiry"
+                    value={toIsoDateString(renewInsExpiry)}
+                    onChange={(v) => v && setRenewInsExpiry(v)}
+                    format="system_date"
+                    presentation="native"
+                  />
+                  <DateInput
+                    label="PUC Expiry"
+                    value={toIsoDateString(renewPucExpiry)}
+                    onChange={(v) => v && setRenewPucExpiry(v)}
+                    format="system_date"
+                    presentation="native"
+                  />
+                  <DateInput
+                    label="Station Permit Until"
+                    value={toIsoDateString(renewPermitUntil)}
+                    onChange={(v) => v && setRenewPermitUntil(v)}
+                    format="system_date"
+                    presentation="native"
+                  />
+                </Grid>
+                <HStack hAlign="end">
+                  <Button
+                    variant="primary"
+                    label="Seal Certificate Renewal"
+                    onClick={() =>
+                      setBioAction({
+                        kind: "RENEW_DOCS",
+                        vehicleId: renewTarget.id,
+                        plate: renewTarget.plate_number_normalized,
+                      })
+                    }
+                  />
+                </HStack>
+              </VStack>
+            </Card>
+          )}
+        </VStack>
       )}
 
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Registered Vehicles ({vehicles.length})</h3>
-            <div className="row-actions">
-              <input
-                className="input mono"
-                style={{ width: "160px" }}
-                placeholder="Search plate"
-                value={searchPlate}
-                onChange={(e) => setSearchPlate(e.target.value)}
-              />
-              <select
-                className="select"
-                style={{ width: "auto" }}
-                value={tierFilter}
-                onChange={(e) => setTierFilter(e.target.value)}
-              >
-                <option value="">ALL TIERS</option>
-                <option value="GREEN">GREEN</option>
-                <option value="YELLOW">YELLOW</option>
-                <option value="RED">RED</option>
-              </select>
-            </div>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Plate / Pass</th>
-                  <th>Owner</th>
-                  <th>Tier / Status</th>
-                  <th>Inspect</th>
-                </tr>
-              </thead>
-              <tbody>
-                {vehicles.map((v) => (
-                  <tr key={v.id}>
-                    <td>
-                      <div className="mono" style={{ fontWeight: 800 }}>
-                        {v.plate_number_normalized}
-                      </div>
-                      <div style={{ fontSize: "0.75rem", color: "var(--text-muted)" }}>
-                        {v.vehicle_pass_code} · {v.plate_format}
-                      </div>
-                    </td>
-                    <td>
-                      {v.owner_rank_or_title ? `${v.owner_rank_or_title} ` : ""}
-                      {v.owner_full_name}
-                    </td>
-                    <td>
-                      <span
-                        className={`badge ${
-                          v.compliance_report.alert_tier === "GREEN"
-                            ? "badge-green"
-                            : v.compliance_report.alert_tier === "YELLOW"
-                              ? "badge-yellow"
-                              : "badge-red"
-                        }`}
-                      >
-                        {v.compliance_report.alert_tier} · {v.status}
-                      </span>
-                    </td>
-                    <td>
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() => setSelectedVehicle(v)}
-                      >
-                        Open
-                      </button>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
+      {viewMode === "ENROLL" && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>Enroll Sponsor-Linked Vehicle (.C1 / .C2)</Heading>
 
-        {/* Detail + 5-Cert Renewal + Blacklist */}
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">
-              {selectedVehicle
-                ? `${selectedVehicle.plate_number_normalized} (${selectedVehicle.vehicle_pass_code})`
-                : "Select a Vehicle"}
-            </h3>
-            {selectedVehicle && (
-              <span
-                className={`badge ${
-                  selectedVehicle.compliance_report.alert_tier === "GREEN"
-                    ? "badge-green"
-                    : selectedVehicle.compliance_report.alert_tier === "YELLOW"
-                      ? "badge-yellow"
-                      : "badge-red"
-                }`}
-              >
-                {selectedVehicle.compliance_report.primary_reason}
-              </span>
-            )}
-          </div>
-
-          {selectedVehicle ? (
-            <div style={{ display: "flex", flexDirection: "column", gap: "0.9rem" }}>
-              <ApprovalLineageCard lineage={selectedVehicle.approval_lineage} />
-
-              <div className="grid-3">
-                {selectedVehicle.compliance_report.certificate_statuses.map(
-                  (cert) => (
-                    <div
-                      key={cert.doc_kind}
-                      className={`tv-cert-card ${
-                        cert.tier === "GREEN"
-                          ? "tier-green"
-                          : cert.tier === "YELLOW"
-                            ? "tier-yellow"
-                            : "tier-red"
-                      }`}
-                    >
-                      <div className="row-actions" style={{ justifyContent: "space-between" }}>
-                        <strong>{cert.doc_kind}</strong>
-                        <span className="badge badge-neutral">{cert.tier}</span>
-                      </div>
-                      <div className="mono" style={{ fontSize: "0.8rem" }}>
-                        {cert.is_exempt ? "EXEMPT" : cert.expiry_date ?? "MISSING"}
-                      </div>
-                    </div>
-                  )
-                )}
-              </div>
-
-              {canRegisterVehicle && (
-                <div className="card" style={{ background: "var(--bg-elevated)" }}>
-                  <div className="card-header" style={{ marginBottom: "0.5rem" }}>
-                    <h4 className="card-title">Renew Vehicle Certificates</h4>
-                  </div>
-                  <div className="form-grid">
-                    <div className="field-group">
-                      <label>RC Expiry</label>
-                      <input
-                        type="date"
-                        className="input"
-                        value={renewRcExpiry}
-                        onChange={(e) => setRenewRcExpiry(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label>DL Expiry</label>
-                      <input
-                        type="date"
-                        className="input"
-                        value={renewDlExpiry}
-                        onChange={(e) => setRenewDlExpiry(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label>Insurance Expiry</label>
-                      <input
-                        type="date"
-                        className="input"
-                        value={renewInsuranceExpiry}
-                        onChange={(e) => setRenewInsuranceExpiry(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label>PUC Expiry</label>
-                      <input
-                        type="date"
-                        className="input"
-                        value={renewPucExpiry}
-                        onChange={(e) => setRenewPucExpiry(e.target.value)}
-                      />
-                    </div>
-                    <div className="field-group">
-                      <label>Permit Valid Until</label>
-                      <input
-                        type="date"
-                        className="input"
-                        value={renewPermitUntil}
-                        onChange={(e) => setRenewPermitUntil(e.target.value)}
-                      />
-                    </div>
-                  </div>
-                  <div className="row-actions" style={{ marginTop: "0.7rem" }}>
-                    <button
-                      type="button"
-                      className="btn btn-primary btn-sm"
-                      onClick={() => setPendingAction({ kind: "RENEW_DOCS" })}
-                    >
-                      Approve &amp; Renew Certificates
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {canBlacklistVehicle && (
-                <div className="row-actions">
-                  <input
-                    className="input"
-                    style={{ flex: 1 }}
-                    value={blacklistReason}
-                    onChange={(e) => setBlacklistReason(e.target.value)}
-                  />
-                  <button
-                    type="button"
-                    className={
-                      selectedVehicle.is_blacklisted
-                        ? "btn btn-success btn-sm"
-                        : "btn btn-danger btn-sm"
-                    }
-                    onClick={() => setPendingAction({ kind: "TOGGLE_BLACKLIST" })}
-                  >
-                    {selectedVehicle.is_blacklisted
-                      ? "Clear Blacklist & Reinstate"
-                      : "Blacklist Vehicle"}
-                  </button>
-                </div>
-              )}
-            </div>
-          ) : (
-            <p style={{ color: "var(--text-muted)" }}>
-              Select a vehicle from the registry to inspect its 5 certificates and ApprovalLineage.
-            </p>
-          )}
-        </div>
-      </div>
-
-      {canTriggerAnpr && (
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Sentry Manual Plate / Edge ANPR Verification</h3>
-          </div>
-          <form onSubmit={(e) => void handleEdgeAnprScan(e)} className="row-actions">
-            <input
-              className="input mono"
-              style={{ maxWidth: "240px" }}
-              placeholder="Plate (e.g. TN38BZ4512)"
-              value={anprPlate}
-              onChange={(e) => setAnprPlate(e.target.value)}
-              required
+            <IdentityPickerField
+              label="Owner / Sponsor Identity UUID"
+              value={ownerIdentityId}
+              onChange={(v, picked) => {
+                setOwnerIdentityId(v);
+                if (picked && !dlHolderName.trim()) {
+                  setDlHolderName(picked.full_name);
+                }
+              }}
+              token={token}
+              isRequired
             />
-            <select
-              className="select mono"
-              style={{ maxWidth: "190px" }}
-              value={anprGateId}
-              onChange={(e) => setAnprGateId(e.target.value)}
-            >
-              {STATION_GATES.map((g) => (
-                <option key={g} value={g}>
-                  {g}
-                </option>
-              ))}
-            </select>
-            <button type="submit" className="btn btn-primary">
-              Evaluate Plate &amp; Broadcast TV Wall
-            </button>
-          </form>
-          {anprResult && (
-            <div className="alert-banner alert-info" style={{ marginTop: "0.75rem" }}>
-              {anprResult.led_banner.headline_banner} · Decision:{" "}
-              <span className="mono">{anprResult.movement_decision}</span>
-            </div>
-          )}
-        </div>
+
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+              <TextInput
+                label="Registration Plate Number"
+                value={plateNumber}
+                onChange={setPlateNumber}
+                isRequired
+                placeholder="e.g., TN37AF1234 or ↑22D123456A"
+              />
+              <Selector
+                label="Plate Format"
+                value={plateFormat}
+                onChange={(v) => setPlateFormat(v as PlateFormat)}
+                options={(Object.keys(PLATE_FORMAT_LABELS) as PlateFormat[]).map(
+                  (pf) => ({
+                    label: PLATE_FORMAT_LABELS[pf],
+                    value: pf,
+                  })
+                )}
+              />
+              <Selector
+                label="Vehicle Category"
+                value={vehicleCategory}
+                onChange={(v) => handleCategoryChange(v as VehicleCategory)}
+                options={(
+                  Object.keys(VEHICLE_CATEGORY_LABELS) as VehicleCategory[]
+                ).map((vc) => ({
+                  label: VEHICLE_CATEGORY_LABELS[vc],
+                  value: vc,
+                }))}
+              />
+              <TextInput
+                label="Make & Model"
+                value={makeModel}
+                onChange={setMakeModel}
+                isRequired
+                placeholder="e.g., Maruti Brezza / Ashok Leyland Stallion"
+              />
+              <TextInput
+                label="Vehicle Color"
+                value={color}
+                onChange={setColor}
+                isRequired
+                placeholder="e.g., Olive Green / Silver"
+              />
+              <TextInput
+                label="Windshield / Underbody RFID UID"
+                value={rfidTagUid}
+                onChange={setRfidTagUid}
+                isOptional
+                placeholder="Optional UHF tag UID"
+              />
+            </Grid>
+
+            {vehicleCategory === "MILITARY_SERVICE_VEHICLE" && (
+              <Banner
+                status="info"
+                title="Military Service Vehicle Exemptions"
+                description="Military Broad Arrow (↑) service vehicles may exempt PUC and/or Insurance under station transport rules."
+                collapsible={false}
+              />
+            )}
+
+            {vehicleCategory === "MILITARY_SERVICE_VEHICLE" && (
+              <HStack gap={3}>
+                <CheckboxInput
+                  label="Exempt PUC (Pollution Under Control)"
+                  value={exemptPuc}
+                  onChange={setExemptPuc}
+                />
+                <CheckboxInput
+                  label="Exempt Commercial Insurance"
+                  value={exemptInsurance}
+                  onChange={setExemptInsurance}
+                />
+              </HStack>
+            )}
+
+            <Divider />
+
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+              <TextInput label="RC Number" value={rcNumber} onChange={setRcNumber} isOptional />
+              <DateInput
+                label="RC Valid Until"
+                value={toIsoDateString(rcExpiry)}
+                onChange={(v) => v && setRcExpiry(v)}
+                format="system_date"
+                presentation="native"
+              />
+              <TextInput label="DL Number" value={dlNumber} onChange={setDlNumber} isOptional />
+              <TextInput
+                label="Driver / DL Holder Name"
+                value={dlHolderName}
+                onChange={setDlHolderName}
+                isOptional
+              />
+              <DateInput
+                label="DL Valid Until"
+                value={toIsoDateString(dlExpiry)}
+                onChange={(v) => v && setDlExpiry(v)}
+                format="system_date"
+                presentation="native"
+              />
+              <TextInput
+                label="Insurance Policy No"
+                value={insPolicyNo}
+                onChange={setInsPolicyNo}
+                isOptional
+              />
+              <TextInput
+                label="Insurance Provider"
+                value={insProvider}
+                onChange={setInsProvider}
+                isOptional
+              />
+              <DateInput
+                label="Insurance Expiry"
+                value={toIsoDateString(insExpiry)}
+                onChange={(v) => v && setInsExpiry(v)}
+                format="system_date"
+                presentation="native"
+                isDisabled={exemptInsurance}
+              />
+              <TextInput label="PUC Number" value={pucNumber} onChange={setPucNumber} isOptional />
+              <DateInput
+                label="PUC Expiry"
+                value={toIsoDateString(pucExpiry)}
+                onChange={(v) => v && setPucExpiry(v)}
+                format="system_date"
+                presentation="native"
+                isDisabled={exemptPuc}
+              />
+              <DateInput
+                label="Station Permit From"
+                value={toIsoDateString(permitFrom)}
+                onChange={(v) => v && setPermitFrom(v)}
+                format="system_date"
+                presentation="native"
+                isRequired
+              />
+              <DateInput
+                label="Station Permit Until"
+                value={toIsoDateString(permitUntil)}
+                onChange={(v) => v && setPermitUntil(v)}
+                format="system_date"
+                presentation="native"
+                isRequired
+              />
+            </Grid>
+
+            <HStack hAlign="end">
+              <Button
+                variant="primary"
+                size="lg"
+                label="Open Biometric Seal & Register Vehicle"
+                isDisabled={
+                  !ownerIdentityId.trim() ||
+                  !plateNumber.trim() ||
+                  !makeModel.trim() ||
+                  !color.trim()
+                }
+                onClick={() => setBioAction({ kind: "ENROLL_VEHICLE" })}
+              />
+            </HStack>
+          </VStack>
+        </Card>
+      )}
+
+      {viewMode === "EDGE_ANPR" && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>Live Sentry / Edge ANPR Verification</Heading>
+            <Text type="supporting" color="secondary">
+              Evaluate any license plate (including Military Broad Arrow ↑) against station compliance tiers and push immediately to the 55" HDMI-2 Gate Smart TV.
+            </Text>
+
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={2}>
+              <TextInput
+                label="Plate Number (Normalized or Raw OCR)"
+                value={anprPlateText}
+                onChange={setAnprPlateText}
+                onEnter={() => void handleEdgeAnprScan()}
+                placeholder="e.g., TN37AF1234 or ↑22D123456A"
+                hasClear
+              />
+              <Selector
+                label="Gate Lane"
+                value={anprGateId}
+                onChange={setAnprGateId}
+                options={STATION_GATES.map((g) => ({
+                  label: humanGateLabel(g),
+                  value: g,
+                }))}
+              />
+              <VStack vAlign="end">
+                <Button
+                  variant="primary"
+                  label="Evaluate Plate & Broadcast to Wall"
+                  isLoading={anprBusy}
+                  onClick={() => void handleEdgeAnprScan()}
+                />
+              </VStack>
+            </Grid>
+
+            {anprDecision && (
+              <Card
+                padding={4}
+                variant={
+                  anprDecision.alert_tier === "GREEN"
+                    ? "green"
+                    : anprDecision.alert_tier === "YELLOW"
+                    ? "yellow"
+                    : "red"
+                }
+              >
+                <VStack gap={2}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <div className="afs-plate-plaque">
+                      {anprDecision.plate_number_normalized}
+                    </div>
+                    <HStack gap={1.5}>
+                      <Badge
+                        label={anprDecision.alert_tier}
+                        variant={tierBadgeVariant(anprDecision.alert_tier)}
+                      />
+                      {anprDecision.sentry_halt_required && (
+                        <Badge label="SENTRY HALT" variant="red" />
+                      )}
+                      {anprDecision.ba_check_prompt_required && (
+                        <Badge label="BA CHECK REQUIRED" variant="red" />
+                      )}
+                    </HStack>
+                  </HStack>
+
+                  <Text weight="semibold">{anprDecision.led_banner.headline_banner}</Text>
+                  <MetadataList columns={2}>
+                    <MetadataListItem label="Movement Decision">
+                      {PUNCH_DECISION_LABELS[anprDecision.movement_decision]}
+                    </MetadataListItem>
+                    <MetadataListItem label="Evaluated At">
+                      {formatIstTimestamp(anprDecision.scanned_at)}
+                    </MetadataListItem>
+                    <MetadataListItem label="Primary Reason">
+                      {anprDecision.primary_reason}
+                    </MetadataListItem>
+                    <MetadataListItem label="Owner">
+                      {anprDecision.led_banner.owner_summary ?? "Unregistered"}
+                    </MetadataListItem>
+                  </MetadataList>
+
+                  <HStack gap={1.5} wrap="wrap">
+                    {anprDecision.compliance_report.certificate_statuses.map((c) => (
+                      <Badge
+                        key={c.doc_kind}
+                        label={`${VEHICLE_DOC_LABELS[c.doc_kind]}: ${
+                          c.is_exempt ? "EXEMPT" : `${c.days_remaining ?? "?"}d`
+                        }`}
+                        variant={c.is_exempt ? "blue" : tierBadgeVariant(c.tier)}
+                      />
+                    ))}
+                  </HStack>
+                </VStack>
+              </Card>
+            )}
+          </VStack>
+        </Card>
       )}
 
       <BiometricApproverModal
-        isOpen={pendingAction !== null}
+        isOpen={bioAction !== null}
         actionLabel={
-          pendingAction?.kind === "ENROLL_VEHICLE"
-            ? `Enroll Vehicle ${plateNumber}`
-            : pendingAction?.kind === "RENEW_DOCS"
-              ? `Renew Certificates (${selectedVehicle?.plate_number_normalized ?? ""})`
-              : `Blacklist Toggle (${selectedVehicle?.plate_number_normalized ?? ""})`
+          bioAction?.kind === "RENEW_DOCS"
+            ? `Renew Certificates for ${bioAction.plate}`
+            : bioAction?.kind === "BLACKLIST_VEHICLE"
+            ? `${bioAction.vehicle.is_blacklisted ? "Restore" : "Blacklist"} ${bioAction.vehicle.plate_number_normalized}`
+            : `Enroll Vehicle ${plateNumber.trim()}`
         }
-        expectedAction="PASS_APPROVAL"
+        expectedAction={
+          bioAction?.kind === "BLACKLIST_VEHICLE"
+            ? "VEHICLE_BLACKLIST"
+            : "VEHICLE_APPROVAL"
+        }
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}
-        onCancel={() => setPendingAction(null)}
+        onCancel={() => setBioAction(null)}
       />
-    </div>
+    </VStack>
   );
 }

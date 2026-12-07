@@ -1,23 +1,49 @@
-import { useCallback, useEffect, useState } from "react";
-import { ApiError, apiRequest, formatIstTimestamp } from "../api/client";
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { Divider } from "@astryxdesign/core/Divider";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { NumberInput } from "@astryxdesign/core/NumberInput";
 import {
-  ALL_ROLE_CAPABILITIES,
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import { Switch } from "@astryxdesign/core/Switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { ToggleButton } from "@astryxdesign/core/ToggleButton";
+import { VStack } from "@astryxdesign/core/VStack";
+import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
   STATION_GATES,
-  type ActiveGovernanceBootstrapResponse,
   type ApproverStampRecord,
   type CustomAccessRuleResponse,
-  type CustomFieldDefinition,
-  type CustomFieldType,
-  type EnrollmentModule,
   type GateCapabilityProfileResponse,
   type GatePostureLevel,
   type LateExitActionMode,
   type OperatorMeResponse,
+  type RoleCapabilitiesResponse,
+  type RoleCapabilityGrantResponse,
   type RoleCapabilityKey,
   type RuleEffectKind,
   type RuleTargetScope,
   type SecurityZone,
   type StationCategory,
+  type StationPolicyPayload,
   type StationPolicyVersionResponse,
   type SystemRole,
   type TarangShaktiToggleResponse,
@@ -25,1323 +51,1401 @@ import {
   type VerificationMethod,
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { RefreshIcon, ShieldIcon, SlidersIcon } from "../components/Icons";
+import {
+  CAPABILITY_META,
+  formatRuleSentence,
+  humanCategoryLabel,
+  humanGateLabel,
+  LATE_EXIT_LABELS,
+  POSTURE_META,
+  ROLE_META,
+  RULE_EFFECT_LABELS,
+  RULE_SCOPE_LABELS,
+  SECURITY_ZONE_META,
+  VEHICLE_CATEGORY_LABELS,
+  VERIFY_METHOD_LABELS,
+} from "../utils/humanLabels";
 
 interface PolicyAndRuleStudioTabProps {
   me: OperatorMeResponse;
   token: string;
-  onGovernanceChanged: () => Promise<void> | void;
+  onGovernanceUpdated?: () => Promise<void> | void;
 }
 
-type PendingGovAction =
-  | { kind: "SAVE_POLICY" }
+type StudioSection = "ALL" | "POLICY" | "POSTURE" | "RULES" | "ROLES";
+
+type PendingPolicyBio =
+  | { kind: "PUBLISH_POLICY" }
   | { kind: "ROLLBACK_POLICY"; versionNo: number }
-  | {
-      kind: "UPDATE_GATE";
-      gateId: string;
-      body: Record<string, unknown>;
-    }
-  | { kind: "TARANG_TOGGLE"; activate: boolean }
+  | { kind: "SAVE_GATE_POSTURE"; gateId: string; payload: Record<string, unknown> }
+  | { kind: "TOGGLE_TARANG"; activate: boolean }
   | { kind: "CREATE_RULE" }
   | { kind: "TOGGLE_RULE"; rule: CustomAccessRuleResponse }
   | { kind: "DELETE_RULE"; rule: CustomAccessRuleResponse }
-  | {
-      kind: "UPDATE_ROLE_CAP";
-      role: SystemRole;
-      capabilityKey: RoleCapabilityKey;
-      isAllowed: boolean;
-      requiresApproverTicket: boolean;
-    };
+  | { kind: "SAVE_ROLE_CAPS"; role: SystemRole };
 
-const NON_ADMIN_ROLES: readonly SystemRole[] = [
+const NON_ADMIN_ROLES: SystemRole[] = [
   "PASS_AUTHORIZER",
   "DATA_FEEDER",
   "GATE_SENTRY",
   "COMMAND_VIEWER",
 ];
 
+const ALL_CAPABILITY_KEYS: RoleCapabilityKey[] = [
+  "ENROLL_MASTER_PERSONNEL",
+  "ENROLL_DEPENDENT_AND_DOMESTIC",
+  "ENROLL_CONTRACTOR_AND_SCHOOL",
+  "ISSUE_VISITOR_PASS",
+  "REGISTER_AND_UPDATE_VEHICLE",
+  "SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET",
+  "RUN_WATCHDOG_AND_ACK_ALERTS",
+  "EXPORT_EVACUATION_AND_DAILY_REPORTS",
+];
+
+const ALL_CATEGORIES: StationCategory[] = [
+  "IAF_SERVING",
+  "DEFENCE_CIVILIAN",
+  "ALLIED_FORCE_DRDO",
+  "DSC_PERSONNEL",
+  "FAMILY_DEPENDENT",
+  "DOMESTIC_SERVANT",
+  "QUARTER_GUEST",
+  "MES_WORKER",
+  "PARTNER_AGENCY",
+  "COMMERCIAL_SHOP_MESS",
+  "SCHOOL_GUARDIAN_STUDENT",
+  "EX_SERVICEMAN",
+];
+
+function formatCountdownRemaining(
+  autoRestoreIso: string | null,
+  nowMs: number
+): string | null {
+  if (!autoRestoreIso) return null;
+  const targetMs = new Date(autoRestoreIso).getTime();
+  if (Number.isNaN(targetMs)) return null;
+  const diffSec = Math.max(0, Math.floor((targetMs - nowMs) / 1000));
+  if (diffSec === 0) return "Auto-restore imminent";
+  const hrs = Math.floor(diffSec / 3600);
+  const mins = Math.floor((diffSec % 3600) / 60);
+  const secs = diffSec % 60;
+  return `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(
+    2,
+    "0"
+  )}s remaining`;
+}
+
 export function PolicyAndRuleStudioTab({
   me,
   token,
-  onGovernanceChanged,
+  onGovernanceUpdated,
 }: PolicyAndRuleStudioTabProps) {
-  const [bootstrap, setBootstrap] =
-    useState<ActiveGovernanceBootstrapResponse | null>(null);
-  const [versions, setVersions] = useState<StationPolicyVersionResponse[]>([]);
+  const [studioSection, setStudioSection] = useState<StudioSection>("ALL");
+  const [loading, setLoading] = useState(false);
+  const [nowMs, setNowMs] = useState(() => Date.now());
 
-  // 4 AOC Toggles & Global Policy Form
-  const [changeSummary, setChangeSummary] = useState(
-    "Updated AOC policy & station thresholds"
-  );
-  const [schoolStudentBio, setSchoolStudentBio] = useState(false);
-  const [escortZones, setEscortZones] = useState<SecurityZone[]>([
-    "TECHNICAL_RED",
-  ]);
-  const [provisionalPvAllowed, setProvisionalPvAllowed] = useState(true);
-  const [provisionalPvGraceDays, setProvisionalPvGraceDays] = useState(30);
-  const [veteranFastTrackEnabled, setVeteranFastTrackEnabled] = useState(true);
-  const [veteranFastTrackGates, setVeteranFastTrackGates] = useState(
-    "G6_WELFARE,G2_MAIN"
-  );
-  const [defaultCooldownSec, setDefaultCooldownSec] = useState(60);
-  const [mesCooldownSec, setMesCooldownSec] = useState("");
-  const [yellowWarningDays, setYellowWarningDays] = useState(30);
-  const [includeMonthEnd, setIncludeMonthEnd] = useState(true);
-  const [lateExitMode, setLateExitMode] =
-    useState<LateExitActionMode>("ALLOW_WITH_ALERT");
-  const [watchdogShiftGrace, setWatchdogShiftGrace] = useState(15);
-  const [watchdogMaxOutsiderHours, setWatchdogMaxOutsiderHours] = useState(14);
-  const [watchdogMaxVehicleHours, setWatchdogMaxVehicleHours] = useState(16);
-  const [customFields, setCustomFields] = useState<CustomFieldDefinition[]>([]);
-
-  // New Custom Field Draft
-  const [newFieldKey, setNewFieldKey] = useState("");
-  const [newFieldLabel, setNewFieldLabel] = useState("");
-  const [newFieldType, setNewFieldType] = useState<CustomFieldType>("TEXT");
-  const [newFieldModule, setNewFieldModule] = useState<EnrollmentModule>(
-    "CONTRACTOR_INSTITUTIONAL"
-  );
-  const [newFieldOptions, setNewFieldOptions] = useState("DAY,NIGHT");
-  const [newFieldRequired, setNewFieldRequired] = useState(false);
-
-  // Per-gate posture editor
-  const [selectedGate, setSelectedGate] = useState("G2_MAIN");
-  const [gatePosture, setGatePosture] =
-    useState<GatePostureLevel>("LEVEL_3_STANDARD");
-  const [gateFace, setGateFace] = useState(true);
-  const [gateFinger, setGateFinger] = useState(true);
-  const [gateRfid, setGateRfid] = useState(true);
-  const [gateAnpr, setGateAnpr] = useState(true);
-  const [gateBlockYellow, setGateBlockYellow] = useState(false);
-  const [gateTvBroadcast, setGateTvBroadcast] = useState(true);
-  const [gateTimeWindow, setGateTimeWindow] = useState(true);
-  const [gateRandomBaPct, setGateRandomBaPct] = useState(0);
-  const [gateDegradedReason, setGateDegradedReason] = useState("");
-  const [gateAutoRestoreHours, setGateAutoRestoreHours] = useState(12);
-
-  // Tarang Shakti
-  const [tarangReason, setTarangReason] = useState(
-    "Tarang Shakti surge gate activation"
+  const [activeVersion, setActiveVersion] =
+    useState<StationPolicyVersionResponse | null>(null);
+  const [versionHistory, setVersionHistory] = useState<
+    StationPolicyVersionResponse[]
+  >([]);
+  const [gateProfiles, setGateProfiles] = useState<
+    GateCapabilityProfileResponse[]
+  >([]);
+  const [rules, setRules] = useState<CustomAccessRuleResponse[]>([]);
+  const [selectedRole, setSelectedRole] =
+    useState<SystemRole>("GATE_SENTRY");
+  const [roleGrants, setRoleGrants] = useState<RoleCapabilityGrantResponse[]>(
+    []
   );
 
-  // No-Code Rule Builder
-  const [ruleCode, setRuleCode] = useState("");
-  const [ruleName, setRuleName] = useState("");
-  const [rulePriority, setRulePriority] = useState(100);
-  const [ruleScope, setRuleScope] =
-    useState<RuleTargetScope>("PERSONNEL_PUNCH");
-  const [ruleGateIds, setRuleGateIds] = useState("");
-  const [ruleCategories, setRuleCategories] = useState("");
-  const [ruleVerifyMethods, setRuleVerifyMethods] = useState("");
-  const [ruleVehicleCategories, setRuleVehicleCategories] = useState("");
-  const [ruleEffectKind, setRuleEffectKind] = useState<RuleEffectKind>(
-    "REQUIRE_BA_CHECK_PROMPT"
+  const [policySummary, setPolicySummary] = useState(
+    "AOC Station Security & Compliance Directive Update"
   );
-  const [ruleEffectInt, setRuleEffectInt] = useState("");
-  const [ruleMessage, setRuleMessage] = useState(
-    "Mandatory sentry verification required"
-  );
-  const [ruleValidDays, setRuleValidDays] = useState("");
-
-  const [pendingAction, setPendingAction] = useState<PendingGovAction | null>(
+  const [policyDraft, setPolicyDraft] = useState<StationPolicyPayload | null>(
     null
   );
+
+  const [tarangReason, setTarangReason] = useState(
+    "Tarang Shakti / Station Emergency Surge"
+  );
+  const [tarangConfirmArmed, setTarangConfirmArmed] = useState(false);
+
+  const [editingGateId, setEditingGateId] = useState<string>("G2_MAIN");
+  const [draftPosture, setDraftPosture] =
+    useState<GatePostureLevel>("LEVEL_3_STANDARD");
+  const [draftFace, setDraftFace] = useState(true);
+  const [draftFinger, setDraftFinger] = useState(true);
+  const [draftRfid, setDraftRfid] = useState(true);
+  const [draftAnpr, setDraftAnpr] = useState(true);
+  const [draftBlockYellow, setDraftBlockYellow] = useState(false);
+  const [draftTimeWindow, setDraftTimeWindow] = useState(true);
+  const [draftRandomBaPct, setDraftRandomBaPct] = useState<number>(10);
+  const [draftDegradedReason, setDraftDegradedReason] = useState(
+    "Scheduled ANPR/Reader maintenance window"
+  );
+  const [draftRestoreMinutes, setDraftRestoreMinutes] = useState<number>(60);
+
+  const [ruleCode, setRuleCode] = useState("NIGHT_TECH_BA_CHECK");
+  const [ruleName, setRuleName] = useState(
+    "Night Mandatory BA Check at Technical Gate"
+  );
+  const [ruleScope, setRuleScope] =
+    useState<RuleTargetScope>("PERSONNEL_PUNCH");
+  const [rulePriority, setRulePriority] = useState<number>(50);
+  const [ruleGateFilter, setRuleGateFilter] = useState<string>("G5_TECH");
+  const [ruleCategoryFilter, setRuleCategoryFilter] = useState<string>("");
+  const [ruleVehicleCatFilter, setRuleVehicleCatFilter] = useState<string>("");
+  const [ruleVerifyMethod, setRuleVerifyMethod] = useState<string>("");
+  const [ruleStartIst, setRuleStartIst] = useState("22:00");
+  const [ruleEndIst, setRuleEndIst] = useState("05:00");
+  const [ruleEffect, setRuleEffect] = useState<RuleEffectKind>(
+    "REQUIRE_BA_CHECK_PROMPT"
+  );
+  const [ruleEffectInt, setRuleEffectInt] = useState<number>(120);
+  const [ruleMessage, setRuleMessage] = useState(
+    "Mandatory night breathalyzer check active at Technical Gate."
+  );
+
+  const [bioAction, setBioAction] = useState<PendingPolicyBio | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  const hydrateFromBootstrap = useCallback(
-    (boot: ActiveGovernanceBootstrapResponse) => {
-      const p = boot.active_policy.policy_payload;
-      setSchoolStudentBio(p.school_student_biometric_required);
-      setEscortZones(p.visitor_escort_zones);
-      setProvisionalPvAllowed(p.provisional_pv_allowed);
-      setProvisionalPvGraceDays(p.provisional_pv_grace_days);
-      setVeteranFastTrackEnabled(p.veteran_fast_track_enabled);
-      setVeteranFastTrackGates(p.veteran_fast_track_gates.join(","));
-      setDefaultCooldownSec(p.default_duplicate_cooldown_sec);
-      setMesCooldownSec(
-        p.category_cooldown_overrides.MES_WORKER !== undefined
-          ? String(p.category_cooldown_overrides.MES_WORKER)
-          : ""
-      );
-      setYellowWarningDays(p.vehicle_yellow_warning_days);
-      setIncludeMonthEnd(p.vehicle_include_month_end_horizon);
-      setLateExitMode(p.late_exit_action_mode);
-      setWatchdogShiftGrace(p.watchdog_shift_grace_minutes);
-      setWatchdogMaxOutsiderHours(p.watchdog_max_outsider_hours);
-      setWatchdogMaxVehicleHours(p.watchdog_max_vehicle_hours);
-      setCustomFields(p.custom_field_definitions);
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const syncGateEditorFromProfile = useCallback(
+    (gp: GateCapabilityProfileResponse) => {
+      setEditingGateId(gp.gate_id);
+      setDraftPosture(gp.posture_level);
+      setDraftFace(gp.biometric_face_enabled);
+      setDraftFinger(gp.biometric_finger_enabled);
+      setDraftRfid(gp.rfid_card_enabled);
+      setDraftAnpr(gp.anpr_enforcement_enabled);
+      setDraftBlockYellow(gp.block_yellow_vehicles);
+      setDraftTimeWindow(gp.time_window_check_enabled);
+      setDraftRandomBaPct(gp.random_ba_check_pct);
+      if (gp.degraded_reason) {
+        setDraftDegradedReason(gp.degraded_reason);
+      }
     },
     []
   );
 
   const loadGovernance = useCallback(async () => {
+    setLoading(true);
     try {
-      const [boot, vers] = await Promise.all([
-        apiRequest<ActiveGovernanceBootstrapResponse>("/api/v1/policies/active", {
+      const [active, versions, gates, loadedRules, roleCaps] = await Promise.all([
+        apiRequest<StationPolicyVersionResponse>("/api/v1/policies/active", {
           token,
         }),
         apiRequest<StationPolicyVersionResponse[]>("/api/v1/policies/versions", {
           token,
-        }),
+        }).catch(() => []),
+        apiRequest<GateCapabilityProfileResponse[]>(
+          "/api/v1/policies/gates/capabilities",
+          { token }
+        ).catch(() => []),
+        apiRequest<CustomAccessRuleResponse[]>("/api/v1/policies/rules", {
+          token,
+        }).catch(() => []),
+        apiRequest<RoleCapabilitiesResponse>(
+          `/api/v1/policies/roles/${selectedRole}/capabilities`,
+          { token }
+        ).catch(() => ({ role: selectedRole, grants: [] })),
       ]);
-      setBootstrap(boot);
-      setVersions(vers);
-      hydrateFromBootstrap(boot);
+
+      if (active?.policy_payload) {
+        setActiveVersion(active);
+        setPolicyDraft(active.policy_payload);
+      }
+      const safeVersions = Array.isArray(versions) ? versions : [];
+      const safeGates = Array.isArray(gates) ? gates : [];
+      const safeRules = Array.isArray(loadedRules) ? loadedRules : [];
+      const safeGrants = Array.isArray(roleCaps?.grants) ? roleCaps.grants : [];
+
+      setVersionHistory(safeVersions);
+      setGateProfiles(safeGates);
+      setRules(safeRules);
+      setRoleGrants(safeGrants);
+
+      const currentGp =
+        safeGates.find((g) => g.gate_id === editingGateId) ?? safeGates[0];
+      if (currentGp) {
+        syncGateEditorFromProfile(currentGp);
+      }
     } catch (err) {
-      setErrorMsg(
-        err instanceof ApiError
-          ? err.detail
-          : "Failed to load policy governance studio"
-      );
+      setErrorMsg(formatOperatorError(err, "Failed to load station governance"));
+    } finally {
+      setLoading(false);
     }
-  }, [hydrateFromBootstrap, token]);
+  }, [token, selectedRole, editingGateId, syncGateEditorFromProfile]);
 
   useEffect(() => {
     void loadGovernance();
   }, [loadGovernance]);
 
-  function loadGateIntoEditor(profile: GateCapabilityProfileResponse) {
-    setSelectedGate(profile.gate_id);
-    setGatePosture(profile.posture_level);
-    setGateFace(profile.biometric_face_enabled);
-    setGateFinger(profile.biometric_finger_enabled);
-    setGateRfid(profile.rfid_card_enabled);
-    setGateAnpr(profile.anpr_enforcement_enabled);
-    setGateBlockYellow(profile.block_yellow_vehicles);
-    setGateTvBroadcast(profile.tv_wall_broadcast_enabled);
-    setGateTimeWindow(profile.time_window_check_enabled);
-    setGateRandomBaPct(profile.random_ba_check_pct);
-    setGateDegradedReason(profile.degraded_reason ?? "");
-  }
+  const tarangProfile = useMemo(
+    () => gateProfiles.find((g) => g.gate_id === "G7_TARANG") ?? null,
+    [gateProfiles]
+  );
+  const tarangActive =
+    tarangProfile?.posture_level === "LEVEL_1_EMERGENCY_SCRAMBLE";
 
-  function handleAddCustomField() {
-    if (!newFieldKey.trim() || !newFieldLabel.trim()) {
+  const draftRuleConditions = useMemo(() => {
+    return {
+      categories: ruleCategoryFilter
+        ? [ruleCategoryFilter as StationCategory]
+        : [],
+      gate_ids: ruleGateFilter ? [ruleGateFilter] : [],
+      verify_methods: ruleVerifyMethod
+        ? [ruleVerifyMethod as VerificationMethod]
+        : [],
+      vehicle_categories: ruleVehicleCatFilter
+        ? [ruleVehicleCatFilter as VehicleCategory]
+        : [],
+      weekdays: [],
+      start_time_ist: ruleStartIst.trim() || null,
+      end_time_ist: ruleEndIst.trim() || null,
+      residency_types: [],
+      pv_statuses: [],
+      custom_metadata_equals: {},
+    };
+  }, [
+    ruleCategoryFilter,
+    ruleGateFilter,
+    ruleVerifyMethod,
+    ruleVehicleCatFilter,
+    ruleStartIst,
+    ruleEndIst,
+  ]);
+
+  const liveRuleSentencePreview = useMemo(
+    () =>
+      formatRuleSentence({
+        targetScope: ruleScope,
+        conditions: draftRuleConditions,
+        effectKind: ruleEffect,
+        effectValueInt:
+          ruleEffect === "OVERRIDE_COOLDOWN_SEC" ? ruleEffectInt : null,
+      }),
+    [ruleScope, draftRuleConditions, ruleEffect, ruleEffectInt]
+  );
+
+  function handleRequestSaveGatePosture() {
+    setErrorMsg(null);
+    const isDegraded = draftPosture === "LEVEL_2_DEGRADED_HARDWARE";
+    if (isDegraded && draftDegradedReason.trim().length < 3) {
+      setErrorMsg(
+        "Level 2 Degraded Hardware Bypass requires a written reason (at least 3 characters)."
+      );
       return;
     }
-    const def: CustomFieldDefinition = {
-      field_key: newFieldKey.trim().toLowerCase(),
-      label: newFieldLabel.trim(),
-      field_type: newFieldType,
-      applies_to_modules: [newFieldModule],
-      allowed_options:
-        newFieldType === "SELECT_ENUM"
-          ? newFieldOptions
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [],
-      required: newFieldRequired,
-      is_active: true,
-    };
-    setCustomFields((prev) => [...prev, def]);
-    setNewFieldKey("");
-    setNewFieldLabel("");
-  }
+    const autoRestoreIso = isDegraded
+      ? new Date(
+          Date.now() + Math.max(5, draftRestoreMinutes) * 60_000
+        ).toISOString()
+      : null;
 
-  function buildGateUpdateBody(): Record<string, unknown> {
-    const body: Record<string, unknown> = {
-      posture_level: gatePosture,
-      biometric_face_enabled: gateFace,
-      biometric_finger_enabled: gateFinger,
-      rfid_card_enabled:
-        gatePosture === "LEVEL_4_HIGH_ALERT" ? false : gateRfid,
-      anpr_enforcement_enabled: gateAnpr,
-      block_yellow_vehicles: gateBlockYellow,
-      tv_wall_broadcast_enabled: gateTvBroadcast,
-      time_window_check_enabled: gateTimeWindow,
-      random_ba_check_pct: Number(gateRandomBaPct),
-    };
-    const needsDegradeTimer =
-      gatePosture === "LEVEL_2_DEGRADED_HARDWARE" ||
-      !gateAnpr ||
-      (gatePosture !== "LEVEL_1_EMERGENCY_SCRAMBLE" && !gateTimeWindow);
-    if (needsDegradeTimer) {
-      const restoreAt = new Date(
-        Date.now() + Math.max(1, Math.min(72, gateAutoRestoreHours)) * 3600 * 1000
-      ).toISOString();
-      body.degraded_reason = gateDegradedReason.trim() || "Maintenance window";
-      body.auto_restore_at = restoreAt;
-    }
-    return body;
+    setBioAction({
+      kind: "SAVE_GATE_POSTURE",
+      gateId: editingGateId,
+      payload: {
+        posture_level: draftPosture,
+        biometric_face_enabled: draftFace,
+        biometric_finger_enabled: draftFinger,
+        rfid_card_enabled: draftRfid,
+        anpr_enforcement_enabled: draftAnpr,
+        block_yellow_vehicles: draftBlockYellow,
+        time_window_check_enabled: draftTimeWindow,
+        random_ba_check_pct: draftRandomBaPct,
+        degraded_reason: isDegraded ? draftDegradedReason.trim() : null,
+        auto_restore_at: autoRestoreIso,
+      },
+    });
   }
 
   async function handleConfirmBiometric(
     ticket: string,
     _stamp: ApproverStampRecord | null
   ) {
-    if (!pendingAction) {
-      return;
-    }
+    if (!bioAction) return;
     setErrorMsg(null);
     setStatusMsg(null);
 
-    if (pendingAction.kind === "SAVE_POLICY") {
-      const overrides: Record<string, number> = {};
-      if (mesCooldownSec.trim()) {
-        overrides.MES_WORKER = Number(mesCooldownSec);
-      }
-      const updated = await apiRequest<StationPolicyVersionResponse>(
-        "/api/v1/policies/active",
-        {
-          method: "PUT",
-          token,
-          approverTicket: ticket,
-          body: {
-            change_summary: changeSummary.trim(),
-            school_student_biometric_required: schoolStudentBio,
-            visitor_escort_zones: escortZones,
-            provisional_pv_allowed: provisionalPvAllowed,
-            provisional_pv_grace_days: Number(provisionalPvGraceDays),
-            veteran_fast_track_enabled: veteranFastTrackEnabled,
-            veteran_fast_track_gates: veteranFastTrackGates
-              .split(",")
-              .map((g) => g.trim().toUpperCase())
-              .filter(Boolean),
-            default_duplicate_cooldown_sec: Number(defaultCooldownSec),
-            category_cooldown_overrides: overrides,
-            vehicle_yellow_warning_days: Number(yellowWarningDays),
-            vehicle_include_month_end_horizon: includeMonthEnd,
-            late_exit_action_mode: lateExitMode,
-            watchdog_shift_grace_minutes: Number(watchdogShiftGrace),
-            watchdog_max_outsider_hours: Number(watchdogMaxOutsiderHours),
-            watchdog_max_vehicle_hours: Number(watchdogMaxVehicleHours),
-            custom_field_definitions: customFields,
-          },
-        }
-      );
-      setStatusMsg(
-        `Published Station Policy v${updated.version_no}: ${updated.change_summary}`
-      );
-    } else if (pendingAction.kind === "ROLLBACK_POLICY") {
-      const rolled = await apiRequest<StationPolicyVersionResponse>(
-        `/api/v1/policies/rollback/${pendingAction.versionNo}`,
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: { change_summary: `Rollback to v${pendingAction.versionNo}` },
-        }
-      );
-      setStatusMsg(
-        `Rolled back cleanly — published append-only v${rolled.version_no}`
-      );
-    } else if (pendingAction.kind === "UPDATE_GATE") {
-      const updated = await apiRequest<GateCapabilityProfileResponse>(
-        `/api/v1/policies/gates/${encodeURIComponent(pendingAction.gateId)}/capabilities`,
-        {
-          method: "PUT",
-          token,
-          approverTicket: ticket,
-          body: pendingAction.body,
-        }
-      );
-      setStatusMsg(
-        `Updated ${updated.gate_id} posture to ${updated.posture_level}`
-      );
-    } else if (pendingAction.kind === "TARANG_TOGGLE") {
-      const res = await apiRequest<TarangShaktiToggleResponse>(
-        "/api/v1/policies/tarang-shakti/toggle",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            activate: pendingAction.activate,
-            reason: tarangReason.trim(),
-          },
-        }
-      );
-      setStatusMsg(
-        `Tarang Shakti ${res.activated ? "ACTIVATED" : "STOOD DOWN"} (${res.posture_level}, ${res.queued_commands} ADMS cmds)`
-      );
-    } else if (pendingAction.kind === "CREATE_RULE") {
-      const splitCsv = (raw: string) =>
-        raw
-          .split(",")
-          .map((s) => s.trim().toUpperCase())
-          .filter(Boolean);
-      const nowIso = new Date().toISOString();
-      const validUntilIso = ruleValidDays.trim()
-        ? new Date(
-            Date.now() + Number(ruleValidDays) * 86400 * 1000
-          ).toISOString()
-        : null;
-
-      const created = await apiRequest<CustomAccessRuleResponse>(
-        "/api/v1/policies/rules",
-        {
-          method: "POST",
-          token,
-          approverTicket: ticket,
-          body: {
-            rule_code: ruleCode.trim().toUpperCase(),
-            display_name: ruleName.trim(),
-            priority: Number(rulePriority),
-            is_enabled: true,
-            target_scope: ruleScope,
-            conditions: {
-              gate_ids: splitCsv(ruleGateIds),
-              categories: splitCsv(ruleCategories) as StationCategory[],
-              verify_methods: splitCsv(
-                ruleVerifyMethods
-              ) as VerificationMethod[],
-              vehicle_categories: splitCsv(
-                ruleVehicleCategories
-              ) as VehicleCategory[],
+    try {
+      if (bioAction.kind === "PUBLISH_POLICY" && policyDraft) {
+        const published = await apiRequest<StationPolicyVersionResponse>(
+          "/api/v1/policies/active",
+          {
+            method: "PUT",
+            token,
+            approverTicket: ticket,
+            body: {
+              change_summary:
+                policySummary.trim() || "Updated station policy",
+              school_student_biometric_required:
+                policyDraft.school_student_biometric_required,
+              visitor_escort_zones: policyDraft.visitor_escort_zones,
+              provisional_pv_allowed: policyDraft.provisional_pv_allowed,
+              provisional_pv_grace_days: policyDraft.provisional_pv_grace_days,
+              veteran_fast_track_enabled: policyDraft.veteran_fast_track_enabled,
+              veteran_fast_track_gates: policyDraft.veteran_fast_track_gates,
+              default_duplicate_cooldown_sec:
+                policyDraft.default_duplicate_cooldown_sec,
+              vehicle_yellow_warning_days: policyDraft.vehicle_yellow_warning_days,
+              vehicle_include_month_end_horizon:
+                policyDraft.vehicle_include_month_end_horizon,
+              late_exit_action_mode: policyDraft.late_exit_action_mode,
+              watchdog_shift_grace_minutes: policyDraft.watchdog_shift_grace_minutes,
+              watchdog_max_outsider_hours: policyDraft.watchdog_max_outsider_hours,
+              watchdog_max_vehicle_hours: policyDraft.watchdog_max_vehicle_hours,
             },
-            effect_kind: ruleEffectKind,
-            effect_value_int: ruleEffectInt.trim()
-              ? Number(ruleEffectInt)
-              : null,
-            rule_message: ruleMessage.trim(),
-            valid_from: validUntilIso ? nowIso : null,
-            valid_until: validUntilIso,
-          },
-        }
-      );
-      setStatusMsg(`Created custom rule ${created.rule_code}`);
-      setRuleCode("");
-      setRuleName("");
-    } else if (pendingAction.kind === "TOGGLE_RULE") {
-      const updated = await apiRequest<CustomAccessRuleResponse>(
-        `/api/v1/policies/rules/${pendingAction.rule.id}`,
-        {
-          method: "PATCH",
-          token,
-          approverTicket: ticket,
-          body: { is_enabled: !pendingAction.rule.is_enabled },
-        }
-      );
-      setStatusMsg(
-        `${updated.rule_code} is now ${updated.is_enabled ? "ENABLED" : "DISABLED"}`
-      );
-    } else if (pendingAction.kind === "DELETE_RULE") {
-      await apiRequest(`/api/v1/policies/rules/${pendingAction.rule.id}`, {
-        method: "DELETE",
-        token,
-        approverTicket: ticket,
-      });
-      setStatusMsg(`Deleted rule ${pendingAction.rule.rule_code}`);
-    } else if (pendingAction.kind === "UPDATE_ROLE_CAP") {
-      await apiRequest(
-        `/api/v1/policies/roles/${encodeURIComponent(pendingAction.role)}/capabilities`,
-        {
-          method: "PUT",
-          token,
-          approverTicket: ticket,
-          body: {
-            capability_key: pendingAction.capabilityKey,
-            is_allowed: pendingAction.isAllowed,
-            requires_approver_ticket: pendingAction.requiresApproverTicket,
-          },
-        }
-      );
-      setStatusMsg(
-        `Updated ${pendingAction.role} capability ${pendingAction.capabilityKey}`
-      );
-    }
+          }
+        );
+        setStatusMsg(
+          `Published Station Policy v${published.version_no}: ${published.change_summary}`
+        );
+      } else if (bioAction.kind === "ROLLBACK_POLICY") {
+        const rolled = await apiRequest<StationPolicyVersionResponse>(
+          `/api/v1/policies/rollback/${bioAction.versionNo}`,
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              change_summary: `Rolled back active configuration to v${bioAction.versionNo}`,
+            },
+          }
+        );
+        setStatusMsg(
+          `Rolled back to active policy v${rolled.version_no}.`
+        );
+      } else if (bioAction.kind === "SAVE_GATE_POSTURE") {
+        const updated = await apiRequest<GateCapabilityProfileResponse>(
+          `/api/v1/policies/gates/${encodeURIComponent(
+            bioAction.gateId
+          )}/capabilities`,
+          {
+            method: "PUT",
+            token,
+            approverTicket: ticket,
+            body: bioAction.payload,
+          }
+        );
+        setStatusMsg(
+          `Updated ${humanGateLabel(updated.gate_id)} posture to ${POSTURE_META[updated.posture_level].label}.`
+        );
+      } else if (bioAction.kind === "TOGGLE_TARANG") {
+        const res = await apiRequest<TarangShaktiToggleResponse>(
+          "/api/v1/policies/tarang-shakti/toggle",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              activate: bioAction.activate,
+              reason: tarangReason.trim() || "Station emergency surge posture",
+            },
+          }
+        );
+        setTarangConfirmArmed(false);
+        setStatusMsg(
+          `Tarang Shakti ${res.activated ? "ACTIVATED" : "STOOD DOWN"} (${res.queued_commands} FRT commands queued).`
+        );
+      } else if (bioAction.kind === "CREATE_RULE") {
+        const created = await apiRequest<CustomAccessRuleResponse>(
+          "/api/v1/policies/rules",
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: {
+              rule_code: ruleCode.trim().toUpperCase(),
+              display_name: ruleName.trim(),
+              priority: rulePriority,
+              is_enabled: true,
+              target_scope: ruleScope,
+              conditions: draftRuleConditions,
+              effect_kind: ruleEffect,
+              effect_value_int:
+                ruleEffect === "OVERRIDE_COOLDOWN_SEC" ? ruleEffectInt : null,
+              rule_message: ruleMessage.trim(),
+            },
+          }
+        );
+        setStatusMsg(
+          `Activated No-Code Rule ${created.rule_code} (${created.display_name}).`
+        );
+      } else if (bioAction.kind === "TOGGLE_RULE") {
+        const r = bioAction.rule;
+        await apiRequest<CustomAccessRuleResponse>(
+          `/api/v1/policies/rules/${r.id}`,
+          {
+            method: "PATCH",
+            token,
+            approverTicket: ticket,
+            body: { is_enabled: !r.is_enabled },
+          }
+        );
+        setStatusMsg(
+          `Rule ${r.rule_code} ${!r.is_enabled ? "enabled" : "paused"}.`
+        );
+      } else if (bioAction.kind === "DELETE_RULE") {
+        await apiRequest(
+          `/api/v1/policies/rules/${bioAction.rule.id}`,
+          {
+            method: "DELETE",
+            token,
+            approverTicket: ticket,
+          }
+        );
+        setStatusMsg(`Deleted rule ${bioAction.rule.rule_code}.`);
+      } else if (bioAction.kind === "SAVE_ROLE_CAPS") {
+        await apiRequest<RoleCapabilitiesResponse>(
+          `/api/v1/policies/roles/${bioAction.role}/capabilities`,
+          {
+            method: "PUT",
+            token,
+            approverTicket: ticket,
+            body: {
+              grants: (Array.isArray(roleGrants) ? roleGrants : []).map((g) => ({
+                capability_key: g.capability_key,
+                is_allowed: g.is_allowed,
+                requires_approver_ticket: g.requires_approver_ticket,
+              })),
+            },
+          }
+        );
+        setStatusMsg(
+          `Saved sub-capability matrix for ${ROLE_META[bioAction.role].label}.`
+        );
+      }
 
-    setPendingAction(null);
-    await loadGovernance();
-    await onGovernanceChanged();
+      setBioAction(null);
+      await loadGovernance();
+      await onGovernanceUpdated?.();
+    } catch (err) {
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Governance update failed"));
+    }
   }
 
-  const tarangProfile = bootstrap?.gate_capabilities.find(
-    (g) => g.gate_id === "G7_TARANG"
-  );
-  const tarangActive =
-    tarangProfile?.posture_level === "LEVEL_1_EMERGENCY_SCRAMBLE";
-
   return (
-    <div style={{ display: "flex", flexDirection: "column", gap: "1.1rem" }}>
-      {statusMsg && <div className="alert-banner alert-success">{statusMsg}</div>}
-      {errorMsg && <div className="alert-banner alert-error">{errorMsg}</div>}
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>Station Policy Governance Studio</Heading>
+          <Text type="supporting" color="secondary">
+            Zero-code policy versioning, per-gate security postures, timed hardware bypasses, IF → THEN access rules &amp; role permissions
+          </Text>
+        </VStack>
 
-      {/* 1. 4 AOC Policies & Versioned Engine */}
-      <div className="card">
-        <div className="card-header">
-          <div>
-            <h2 className="card-title">
-              Station Policy Governance Studio (Active: v
-              {bootstrap?.active_policy.version_no ?? 1})
-            </h2>
-            <p className="topbar-subtitle">
-              All 4 AOC toggles, cooldowns, yellow warning horizon, late-exit mode, and custom fields
-            </p>
-          </div>
-          <button
-            type="button"
-            className="btn btn-primary"
-            onClick={() => setPendingAction({ kind: "SAVE_POLICY" })}
+        <HStack gap={2} wrap="wrap">
+          <SegmentedControl
+            label="Policy studio section view"
+            value={studioSection}
+            onChange={(v) => setStudioSection(v as StudioSection)}
           >
-            Publish Policy Version
-          </button>
-        </div>
-
-        <div className="form-grid">
-          <div className="field-group">
-            <label htmlFor="pol-summary">Change Summary</label>
-            <input
-              id="pol-summary"
-              className="input"
-              value={changeSummary}
-              onChange={(e) => setChangeSummary(e.target.value)}
+            <SegmentedControlItem value="ALL" label="All Studios" />
+            <SegmentedControlItem
+              value="POLICY"
+              label={`AOC Policy v${activeVersion?.version_no ?? 1}`}
             />
-          </div>
-          <div className="field-group">
-            <label>AOC 1: Student Biometrics</label>
-            <label className="row-actions" style={{ marginTop: "0.4rem" }}>
-              <input
-                type="checkbox"
-                checked={schoolStudentBio}
-                onChange={(e) => setSchoolStudentBio(e.target.checked)}
+            <SegmentedControlItem value="POSTURE" label="Gate Postures" />
+            <SegmentedControlItem
+              value="RULES"
+              label={`Rules (${rules.length})`}
+            />
+            <SegmentedControlItem value="ROLES" label="Role Permissions" />
+          </SegmentedControl>
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            label="Reload"
+            isLoading={loading}
+            onClick={() => void loadGovernance()}
+          />
+        </HStack>
+      </HStack>
+
+      <FeedbackBanner
+        statusMsg={statusMsg}
+        errorMsg={errorMsg}
+        onDismissStatus={() => setStatusMsg(null)}
+        onDismissError={() => setErrorMsg(null)}
+      />
+
+      {(studioSection === "ALL" || studioSection === "POLICY") && policyDraft && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <VStack gap={0}>
+                <HStack gap={1.5} vAlign="center">
+                  <Heading level={3}>Active AOC Policy Rules</Heading>
+                  {activeVersion && (
+                    <Badge
+                      label={`Active v${activeVersion.version_no}`}
+                      variant="green"
+                    />
+                  )}
+                </HStack>
+                <Text type="supporting" color="secondary">
+                  {activeVersion?.change_summary ?? "Station default policy"}
+                </Text>
+              </VStack>
+              <Button
+                variant="primary"
+                icon={<SlidersIcon width={14} height={14} />}
+                label={`Publish Policy v${(activeVersion?.version_no ?? 0) + 1} (Biometric Seal)`}
+                onClick={() => setBioAction({ kind: "PUBLISH_POLICY" })}
               />
-              Require Student Biometrics (Not Dormant)
-            </label>
-          </div>
-          <div className="field-group">
-            <label>AOC 2: Visitor Escort Zones</label>
-            <div className="row-actions" style={{ marginTop: "0.3rem" }}>
-              {(
-                ["DOMESTIC_GREEN", "SCHOOL_AMBER", "TECHNICAL_RED"] as const
-              ).map((zone) => (
-                <label key={zone} className="row-actions" style={{ fontSize: "0.78rem" }}>
-                  <input
-                    type="checkbox"
-                    checked={escortZones.includes(zone)}
-                    onChange={(e) =>
-                      setEscortZones((prev) =>
-                        e.target.checked
-                          ? [...prev, zone]
-                          : prev.filter((z) => z !== zone)
-                      )
-                    }
-                  />
-                  {zone}
-                </label>
-              ))}
-            </div>
-          </div>
-          <div className="field-group">
-            <label>AOC 3: Provisional Online PV</label>
-            <div className="row-actions">
-              <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-                <input
-                  type="checkbox"
-                  checked={provisionalPvAllowed}
-                  onChange={(e) => setProvisionalPvAllowed(e.target.checked)}
-                />
-                Allow
-              </label>
-              <input
-                type="number"
-                className="input mono"
-                style={{ width: "90px" }}
-                min={0}
-                max={180}
-                value={provisionalPvGraceDays}
-                onChange={(e) =>
-                  setProvisionalPvGraceDays(Number(e.target.value))
+            </HStack>
+
+            <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+              <Switch
+                label="Require KV School Student Biometrics"
+                value={policyDraft.school_student_biometric_required}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    school_student_biometric_required: v,
+                  })
                 }
               />
-              <span style={{ fontSize: "0.78rem" }}>grace days</span>
-            </div>
-          </div>
-          <div className="field-group">
-            <label>AOC 4: Veteran Fast-Track</label>
-            <div className="row-actions">
-              <input
-                type="checkbox"
-                checked={veteranFastTrackEnabled}
-                onChange={(e) => setVeteranFastTrackEnabled(e.target.checked)}
+              <Switch
+                label="Allow Provisional Online Police Verification"
+                value={policyDraft.provisional_pv_allowed}
+                onChange={(v) =>
+                  setPolicyDraft({ ...policyDraft, provisional_pv_allowed: v })
+                }
               />
-              <input
-                className="input mono"
-                value={veteranFastTrackGates}
-                onChange={(e) => setVeteranFastTrackGates(e.target.value)}
-                placeholder="G6_WELFARE,G2_MAIN"
+              <Switch
+                label="Veteran Fast-Track Corridor Enabled"
+                value={policyDraft.veteran_fast_track_enabled}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    veteran_fast_track_enabled: v,
+                  })
+                }
               />
-            </div>
-          </div>
-          <div className="field-group">
-            <label>Default 60s Cooldown (sec)</label>
-            <input
-              type="number"
-              className="input mono"
-              min={10}
-              max={3600}
-              value={defaultCooldownSec}
-              onChange={(e) => setDefaultCooldownSec(Number(e.target.value))}
-            />
-          </div>
-          <div className="field-group">
-            <label>MES_WORKER Cooldown Override</label>
-            <input
-              type="number"
-              className="input mono"
-              placeholder="Optional (10..3600)"
-              value={mesCooldownSec}
-              onChange={(e) => setMesCooldownSec(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Vehicle Yellow Warning Days</label>
-            <div className="row-actions">
-              <input
-                type="number"
-                className="input mono"
-                style={{ width: "85px" }}
+              <NumberInput
+                label="Provisional PV Grace Window (Days)"
+                value={policyDraft.provisional_pv_grace_days}
+                onChange={(v) =>
+                  setPolicyDraft({ ...policyDraft, provisional_pv_grace_days: v })
+                }
+                min={0}
+                max={180}
+                isIntegerOnly
+              />
+              <NumberInput
+                label="Default Duplicate Scan Cooldown (sec)"
+                value={policyDraft.default_duplicate_cooldown_sec}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    default_duplicate_cooldown_sec: v,
+                  })
+                }
+                min={10}
+                max={3600}
+                isIntegerOnly
+              />
+              <NumberInput
+                label="Vehicle Yellow Warning Lead Time (Days)"
+                value={policyDraft.vehicle_yellow_warning_days}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    vehicle_yellow_warning_days: v,
+                  })
+                }
                 min={1}
                 max={90}
-                value={yellowWarningDays}
-                onChange={(e) => setYellowWarningDays(Number(e.target.value))}
+                isIntegerOnly
               />
-              <label className="row-actions" style={{ fontSize: "0.78rem" }}>
-                <input
-                  type="checkbox"
-                  checked={includeMonthEnd}
-                  onChange={(e) => setIncludeMonthEnd(e.target.checked)}
-                />
-                Month-End
-              </label>
-            </div>
-          </div>
-          <div className="field-group">
-            <label>Late-Exit Policy Mode</label>
-            <select
-              className="select"
-              value={lateExitMode}
-              onChange={(e) =>
-                setLateExitMode(e.target.value as LateExitActionMode)
-              }
-            >
-              <option value="ALLOW_WITH_ALERT">ALLOW_WITH_ALERT</option>
-              <option value="HARD_DENY_EXIT">HARD_DENY_EXIT</option>
-            </select>
-          </div>
-          <div className="field-group">
-            <label>Watchdog Shift Grace (min)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={watchdogShiftGrace}
-              onChange={(e) => setWatchdogShiftGrace(Number(e.target.value))}
-            />
-          </div>
-          <div className="field-group">
-            <label>Watchdog Max Outsider (hrs)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={watchdogMaxOutsiderHours}
-              onChange={(e) =>
-                setWatchdogMaxOutsiderHours(Number(e.target.value))
-              }
-            />
-          </div>
-          <div className="field-group">
-            <label>Watchdog Max Vehicle (hrs)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={watchdogMaxVehicleHours}
-              onChange={(e) =>
-                setWatchdogMaxVehicleHours(Number(e.target.value))
-              }
-            />
-          </div>
-        </div>
-
-        {/* Custom Enrollment Fields */}
-        <div className="card" style={{ background: "var(--bg-elevated)", marginTop: "0.9rem" }}>
-          <div className="card-header" style={{ marginBottom: "0.5rem" }}>
-            <h4 className="card-title">
-              No-Code Custom Enrollment Fields ({customFields.length})
-            </h4>
-          </div>
-          <div className="form-grid">
-            <input
-              className="input mono"
-              placeholder="field_key (snake_case)"
-              value={newFieldKey}
-              onChange={(e) => setNewFieldKey(e.target.value)}
-            />
-            <input
-              className="input"
-              placeholder="Display Label"
-              value={newFieldLabel}
-              onChange={(e) => setNewFieldLabel(e.target.value)}
-            />
-            <select
-              className="select"
-              value={newFieldType}
-              onChange={(e) =>
-                setNewFieldType(e.target.value as CustomFieldType)
-              }
-            >
-              <option value="TEXT">TEXT</option>
-              <option value="INTEGER">INTEGER</option>
-              <option value="BOOLEAN">BOOLEAN</option>
-              <option value="DATE_ISO">DATE_ISO</option>
-              <option value="SELECT_ENUM">SELECT_ENUM</option>
-            </select>
-            <select
-              className="select"
-              value={newFieldModule}
-              onChange={(e) =>
-                setNewFieldModule(e.target.value as EnrollmentModule)
-              }
-            >
-              <option value="CONTRACTOR_INSTITUTIONAL">
-                CONTRACTOR_INSTITUTIONAL
-              </option>
-              <option value="MASTER_PERSONNEL">MASTER_PERSONNEL</option>
-              <option value="DEPENDENT_FAMILY">DEPENDENT_FAMILY</option>
-              <option value="DOMESTIC_AND_GUEST">DOMESTIC_AND_GUEST</option>
-              <option value="SCHOOL_AND_VETERAN">SCHOOL_AND_VETERAN</option>
-            </select>
-            {newFieldType === "SELECT_ENUM" && (
-              <input
-                className="input"
-                placeholder="Options comma-separated"
-                value={newFieldOptions}
-                onChange={(e) => setNewFieldOptions(e.target.value)}
-              />
-            )}
-            <div className="row-actions">
-              <label className="row-actions" style={{ fontSize: "0.8rem" }}>
-                <input
-                  type="checkbox"
-                  checked={newFieldRequired}
-                  onChange={(e) => setNewFieldRequired(e.target.checked)}
-                />
-                Required
-              </label>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleAddCustomField}
-              >
-                + Add Field
-              </button>
-            </div>
-          </div>
-          {customFields.length > 0 && (
-            <div className="row-actions" style={{ marginTop: "0.6rem" }}>
-              {customFields.map((cf) => (
-                <span key={cf.field_key} className="badge badge-sky mono">
-                  {cf.field_key} ({cf.field_type})
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ padding: "0 0.3rem", marginLeft: "0.25rem" }}
-                    onClick={() =>
-                      setCustomFields((prev) =>
-                        prev.filter((item) => item.field_key !== cf.field_key)
-                      )
-                    }
-                  >
-                    x
-                  </button>
-                </span>
-              ))}
-            </div>
-          )}
-        </div>
-      </div>
-
-      {/* 2. Version History & 1-Click Rollback + Tarang Shakti */}
-      <div className="grid-2">
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">Policy Version History &amp; 1-Click Rollback</h3>
-          </div>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Ver</th>
-                  <th>Summary</th>
-                  <th>Author</th>
-                  <th>Rollback</th>
-                </tr>
-              </thead>
-              <tbody>
-                {versions.map((v) => (
-                  <tr key={v.policy_id}>
-                    <td className="mono">
-                      v{v.version_no}{" "}
-                      {v.is_active && (
-                        <span className="badge badge-green">ACTIVE</span>
-                      )}
-                    </td>
-                    <td>{v.change_summary}</td>
-                    <td className="mono">
-                      {v.created_by_service_no}
-                      <div style={{ fontSize: "0.72rem", color: "var(--text-muted)" }}>
-                        {formatIstTimestamp(v.created_at)}
-                      </div>
-                    </td>
-                    <td>
-                      {!v.is_active && (
-                        <button
-                          type="button"
-                          className="btn btn-warning btn-sm"
-                          onClick={() =>
-                            setPendingAction({
-                              kind: "ROLLBACK_POLICY",
-                              versionNo: v.version_no,
-                            })
-                          }
-                        >
-                          Rollback to v{v.version_no}
-                        </button>
-                      )}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
-        </div>
-
-        <div className="card">
-          <div className="card-header">
-            <h3 className="card-title">1-Click Tarang Shakti Emergency Gate (G7_TARANG)</h3>
-            <span
-              className={tarangActive ? "badge badge-red" : "badge badge-neutral"}
-            >
-              {tarangActive ? "ACTIVE SCRAMBLE" : "DORMANT STANDBY"}
-            </span>
-          </div>
-          <div className="field-group">
-            <label htmlFor="tarang-reason">Activation / Stand-Down Reason</label>
-            <input
-              id="tarang-reason"
-              className="input"
-              value={tarangReason}
-              onChange={(e) => setTarangReason(e.target.value)}
-            />
-          </div>
-          <div className="row-actions" style={{ marginTop: "0.8rem" }}>
-            <button
-              type="button"
-              className={tarangActive ? "btn btn-success" : "btn btn-danger"}
-              onClick={() =>
-                setPendingAction({
-                  kind: "TARANG_TOGGLE",
-                  activate: !tarangActive,
-                })
-              }
-            >
-              {tarangActive
-                ? "Stand Down Tarang Shakti Gate"
-                : "Activate Tarang Shakti Emergency Gate"}
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* 3. Per-Gate Capability Posture Cards */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">
-            Per-Gate Self-Upgrade / Self-Degrade Capability Matrix
-          </h3>
-        </div>
-        <div className="grid-4" style={{ marginBottom: "0.9rem" }}>
-          {(bootstrap?.gate_capabilities ?? []).map((gp) => (
-            <div
-              key={gp.gate_id}
-              className="stat-card"
-              style={{
-                borderColor:
-                  gp.gate_id === selectedGate
-                    ? "var(--accent-sky)"
-                    : "var(--border-subtle)",
-              }}
-            >
-              <div className="row-actions" style={{ justifyContent: "space-between" }}>
-                <strong className="mono">{gp.gate_id}</strong>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => loadGateIntoEditor(gp)}
-                >
-                  Configure
-                </button>
-              </div>
-              <div style={{ marginTop: "0.45rem" }}>
-                <span
-                  className={`badge ${
-                    gp.posture_level === "LEVEL_4_HIGH_ALERT" ||
-                    gp.posture_level === "LEVEL_1_EMERGENCY_SCRAMBLE"
-                      ? "badge-red"
-                      : gp.posture_level === "LEVEL_2_DEGRADED_HARDWARE"
-                        ? "badge-yellow"
-                        : "badge-green"
-                  }`}
-                >
-                  {gp.posture_level}
-                </span>
-              </div>
-              <div style={{ fontSize: "0.75rem", color: "var(--text-muted)", marginTop: "0.35rem" }}>
-                RFID: {gp.rfid_card_enabled ? "ON" : "LOCKED"} · ANPR:{" "}
-                {gp.anpr_enforcement_enabled ? "ON" : "BYPASS"} · BA:{" "}
-                {gp.random_ba_check_pct}%
-              </div>
-            </div>
-          ))}
-        </div>
-
-        <div className="card" style={{ background: "var(--bg-elevated)" }}>
-          <div className="card-header" style={{ marginBottom: "0.5rem" }}>
-            <div className="row-actions">
-              <h4 className="card-title">Configure Gate:</h4>
-              <select
-                aria-label="Select Station Gate"
-                className="select mono"
-                style={{ width: "auto" }}
-                value={selectedGate}
-                onChange={(e) => {
-                  const nextGate = e.target.value;
-                  const found = bootstrap?.gate_capabilities.find(
-                    (g) => g.gate_id === nextGate
-                  );
-                  if (found) {
-                    loadGateIntoEditor(found);
-                  } else {
-                    setSelectedGate(nextGate);
-                  }
-                }}
-              >
-                {STATION_GATES.map((gate) => (
-                  <option key={gate} value={gate}>
-                    {gate}
-                  </option>
-                ))}
-              </select>
-            </div>
-            <button
-              type="button"
-              className="btn btn-primary btn-sm"
-              onClick={() =>
-                setPendingAction({
-                  kind: "UPDATE_GATE",
-                  gateId: selectedGate,
-                  body: buildGateUpdateBody(),
-                })
-              }
-            >
-              Apply Posture to {selectedGate}
-            </button>
-          </div>
-          <div className="form-grid">
-            <div className="field-group">
-              <label>Posture Level</label>
-              <select
-                className="select"
-                value={gatePosture}
-                onChange={(e) => {
-                  const p = e.target.value as GatePostureLevel;
-                  setGatePosture(p);
-                  if (p === "LEVEL_4_HIGH_ALERT") {
-                    setGateRfid(false);
-                    setGateBlockYellow(true);
-                  } else if (p === "LEVEL_3_STANDARD") {
-                    setGateRfid(true);
-                    setGateBlockYellow(false);
-                    setGateAnpr(true);
-                    setGateTimeWindow(true);
-                  }
-                }}
-              >
-                <option value="LEVEL_3_STANDARD">LEVEL_3_STANDARD</option>
-                <option value="LEVEL_4_HIGH_ALERT">LEVEL_4_HIGH_ALERT</option>
-                <option value="LEVEL_2_DEGRADED_HARDWARE">
-                  LEVEL_2_DEGRADED_HARDWARE
-                </option>
-              </select>
-            </div>
-            <div className="field-group">
-              <label>Random BA Check % (0–100)</label>
-              <input
-                type="number"
-                className="input mono"
+              <NumberInput
+                label="Watchdog Shift Grace (Minutes)"
+                value={policyDraft.watchdog_shift_grace_minutes}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    watchdog_shift_grace_minutes: v,
+                  })
+                }
                 min={0}
-                max={100}
-                value={gateRandomBaPct}
-                onChange={(e) => setGateRandomBaPct(Number(e.target.value))}
+                max={240}
+                isIntegerOnly
               />
-            </div>
-            <div className="field-group">
-              <label>Degraded Reason (Required for Degrade)</label>
-              <input
-                className="input"
-                value={gateDegradedReason}
-                onChange={(e) => setGateDegradedReason(e.target.value)}
-                placeholder="e.g. ANPR camera maintenance"
-              />
-            </div>
-            <div className="field-group">
-              <label>Auto-Restore Hours (1–72h)</label>
-              <input
-                type="number"
-                className="input mono"
+              <NumberInput
+                label="Max Outsider Inside Hours"
+                value={policyDraft.watchdog_max_outsider_hours}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    watchdog_max_outsider_hours: v,
+                  })
+                }
                 min={1}
                 max={72}
-                value={gateAutoRestoreHours}
-                onChange={(e) => setGateAutoRestoreHours(Number(e.target.value))}
+                isIntegerOnly
               />
-            </div>
-          </div>
-          <div className="row-actions" style={{ marginTop: "0.7rem" }}>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateFace}
-                onChange={(e) => setGateFace(e.target.checked)}
+              <Selector
+                label="Late Exit Enforcement Behaviour"
+                value={policyDraft.late_exit_action_mode}
+                onChange={(v) =>
+                  setPolicyDraft({
+                    ...policyDraft,
+                    late_exit_action_mode: v as LateExitActionMode,
+                  })
+                }
+                options={(
+                  Object.keys(LATE_EXIT_LABELS) as LateExitActionMode[]
+                ).map((m) => ({
+                  label: LATE_EXIT_LABELS[m],
+                  value: m,
+                }))}
               />
-              Face
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateFinger}
-                onChange={(e) => setGateFinger(e.target.checked)}
-              />
-              Fingerprint
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateRfid}
-                disabled={gatePosture === "LEVEL_4_HIGH_ALERT"}
-                onChange={(e) => setGateRfid(e.target.checked)}
-              />
-              RFID Card
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateAnpr}
-                onChange={(e) => setGateAnpr(e.target.checked)}
-              />
-              ANPR Enforcement
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateBlockYellow}
-                onChange={(e) => setGateBlockYellow(e.target.checked)}
-              />
-              Block Yellow Vehicles
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateTvBroadcast}
-                onChange={(e) => setGateTvBroadcast(e.target.checked)}
-              />
-              55&quot; TV Broadcast
-            </label>
-            <label className="row-actions" style={{ fontSize: "0.82rem" }}>
-              <input
-                type="checkbox"
-                checked={gateTimeWindow}
-                onChange={(e) => setGateTimeWindow(e.target.checked)}
-              />
-              Time-Window Check
-            </label>
-          </div>
-        </div>
-      </div>
+            </Grid>
 
-      {/* 4. No-Code Custom Access Rules */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">No-Code Declarative Access &amp; Compliance Rules</h3>
-        </div>
-        <div className="form-grid" style={{ marginBottom: "0.85rem" }}>
-          <div className="field-group">
-            <label>Rule Code</label>
-            <input
-              className="input mono"
-              placeholder="RULE-BA-MAIN"
-              value={ruleCode}
-              onChange={(e) => setRuleCode(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Display Name</label>
-            <input
-              className="input"
-              placeholder="Main Gate Mandatory BA Check"
-              value={ruleName}
-              onChange={(e) => setRuleName(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Priority (1–10000)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={rulePriority}
-              onChange={(e) => setRulePriority(Number(e.target.value))}
-            />
-          </div>
-          <div className="field-group">
-            <label>Target Scope</label>
-            <select
-              className="select"
-              value={ruleScope}
-              onChange={(e) => setRuleScope(e.target.value as RuleTargetScope)}
-            >
-              <option value="PERSONNEL_PUNCH">PERSONNEL_PUNCH</option>
-              <option value="VEHICLE_ANPR">VEHICLE_ANPR</option>
-            </select>
-          </div>
-          <div className="field-group">
-            <label>Gate IDs (CSV)</label>
-            <input
-              className="input mono"
-              placeholder="G2_MAIN,G5_TECH"
-              value={ruleGateIds}
-              onChange={(e) => setRuleGateIds(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Categories (CSV)</label>
-            <input
-              className="input mono"
-              placeholder="MES_WORKER"
-              value={ruleCategories}
-              onChange={(e) => setRuleCategories(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Verify Methods (CSV)</label>
-            <input
-              className="input mono"
-              placeholder="FACE,RFID_CARD"
-              value={ruleVerifyMethods}
-              onChange={(e) => setRuleVerifyMethods(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Vehicle Categories (CSV)</label>
-            <input
-              className="input mono"
-              placeholder="HEAVY_COMMERCIAL"
-              value={ruleVehicleCategories}
-              onChange={(e) => setRuleVehicleCategories(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Effect Kind</label>
-            <select
-              className="select"
-              value={ruleEffectKind}
-              onChange={(e) =>
-                setRuleEffectKind(e.target.value as RuleEffectKind)
-              }
-            >
-              <option value="REQUIRE_BA_CHECK_PROMPT">
-                REQUIRE_BA_CHECK_PROMPT
-              </option>
-              <option value="DENY_ACCESS">DENY_ACCESS</option>
-              <option value="ALLOW_TEMPORARY_WINDOW_BYPASS">
-                ALLOW_TEMPORARY_WINDOW_BYPASS
-              </option>
-              <option value="OVERRIDE_COOLDOWN_SEC">OVERRIDE_COOLDOWN_SEC</option>
-            </select>
-          </div>
-          <div className="field-group">
-            <label>Effect Seconds (Cooldown Override)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={ruleEffectInt}
-              onChange={(e) => setRuleEffectInt(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Temp Bypass Days (1–30)</label>
-            <input
-              type="number"
-              className="input mono"
-              value={ruleValidDays}
-              onChange={(e) => setRuleValidDays(e.target.value)}
-            />
-          </div>
-          <div className="field-group">
-            <label>Rule Message</label>
-            <input
-              className="input"
-              value={ruleMessage}
-              onChange={(e) => setRuleMessage(e.target.value)}
-            />
-          </div>
-        </div>
-        <button
-          type="button"
-          className="btn btn-primary btn-sm"
-          disabled={!ruleCode.trim() || !ruleName.trim()}
-          onClick={() => setPendingAction({ kind: "CREATE_RULE" })}
-        >
-          Create No-Code Rule
-        </button>
+            <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
+              <VStack gap={1}>
+                <Text type="supporting" weight="semibold">
+                  Visitor Zones Requiring Mandatory Escort
+                </Text>
+                <HStack gap={1.5} wrap="wrap">
+                  {(Object.keys(SECURITY_ZONE_META) as SecurityZone[]).map(
+                    (z) => {
+                      const active = (
+                        policyDraft.visitor_escort_zones ?? []
+                      ).includes(z);
+                      return (
+                        <ToggleButton
+                          key={z}
+                          label={SECURITY_ZONE_META[z].label}
+                          isPressed={active}
+                          size="sm"
+                          onPressedChange={(sel) =>
+                            setPolicyDraft({
+                              ...policyDraft,
+                              visitor_escort_zones: sel
+                                ? [
+                                    ...new Set([
+                                      ...policyDraft.visitor_escort_zones,
+                                      z,
+                                    ]),
+                                  ]
+                                : policyDraft.visitor_escort_zones.filter(
+                                    (item) => item !== z
+                                  ),
+                            })
+                          }
+                        />
+                      );
+                    }
+                  )}
+                </HStack>
+              </VStack>
 
-        <div className="table-wrap" style={{ marginTop: "0.85rem" }}>
-          <table>
-            <thead>
-              <tr>
-                <th>Code &amp; Priority</th>
-                <th>Scope &amp; Effect</th>
-                <th>Message</th>
-                <th>Actions</th>
-              </tr>
-            </thead>
-            <tbody>
-              {(bootstrap?.custom_rules ?? []).map((r) => (
-                <tr key={r.id}>
-                  <td className="mono">
-                    <strong>{r.rule_code}</strong> (p{r.priority})
-                  </td>
-                  <td>
-                    <span className="badge badge-sky">{r.target_scope}</span>{" "}
-                    <span className="badge badge-yellow">{r.effect_kind}</span>
-                  </td>
-                  <td>{r.rule_message}</td>
-                  <td>
-                    <div className="row-actions">
-                      <button
-                        type="button"
-                        className="btn btn-secondary btn-sm"
-                        onClick={() =>
-                          setPendingAction({ kind: "TOGGLE_RULE", rule: r })
-                        }
-                      >
-                        {r.is_enabled ? "Disable" : "Enable"}
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-danger btn-sm"
-                        onClick={() =>
-                          setPendingAction({ kind: "DELETE_RULE", rule: r })
-                        }
-                      >
-                        Delete
-                      </button>
-                    </div>
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+              <TextInput
+                label="Policy Version Audit Note"
+                value={policySummary}
+                onChange={setPolicySummary}
+                isRequired
+              />
+            </Grid>
 
-      {/* 5. Role Sub-Capability Matrix */}
-      <div className="card">
-        <div className="card-header">
-          <h3 className="card-title">Role Sub-Capability Permission Matrix</h3>
-          <span className="badge badge-green">MASTER_ADMIN Immutable</span>
-        </div>
-        <div className="table-wrap">
-          <table>
-            <thead>
-              <tr>
-                <th>Capability Key</th>
-                {NON_ADMIN_ROLES.map((r) => (
-                  <th key={r}>{r}</th>
-                ))}
-              </tr>
-            </thead>
-            <tbody>
-              {ALL_ROLE_CAPABILITIES.map((capKey) => (
-                <tr key={capKey}>
-                  <td className="mono" style={{ fontSize: "0.78rem" }}>
-                    {capKey}
-                  </td>
-                  {NON_ADMIN_ROLES.map((role) => {
-                    const grant =
-                      bootstrap?.role_capability_matrix?.[role]?.[capKey];
-                    const allowed = Boolean(grant?.is_allowed);
-                    const reqTicket = Boolean(grant?.requires_approver_ticket);
-                    return (
-                      <td key={`${role}-${capKey}`}>
-                        <div className="row-actions">
-                          <label className="row-actions" style={{ fontSize: "0.76rem" }}>
-                            <input
-                              type="checkbox"
-                              checked={allowed}
-                              aria-label={`${role} ${capKey} allowed`}
-                              onChange={(e) =>
-                                setPendingAction({
-                                  kind: "UPDATE_ROLE_CAP",
-                                  role,
-                                  capabilityKey: capKey,
-                                  isAllowed: e.target.checked,
-                                  requiresApproverTicket: reqTicket,
+            {versionHistory.length > 0 && (
+              <>
+                <Divider />
+                <Text weight="semibold">Version History &amp; 1-Click Rollback</Text>
+                <Table density="compact" hasHover>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Version</TableHeaderCell>
+                      <TableHeaderCell>Change Summary</TableHeaderCell>
+                      <TableHeaderCell>Author</TableHeaderCell>
+                      <TableHeaderCell>Timestamp</TableHeaderCell>
+                      <TableHeaderCell>Rollback</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {versionHistory.map((ver) => (
+                      <TableRow key={ver.policy_id}>
+                        <TableCell>
+                          <Badge
+                            label={ver.is_active ? `v${ver.version_no} ACTIVE` : `v${ver.version_no}`}
+                            variant={ver.is_active ? "green" : "neutral"}
+                          />
+                        </TableCell>
+                        <TableCell>{ver.change_summary}</TableCell>
+                        <TableCell>{ver.created_by_service_no}</TableCell>
+                        <TableCell>{formatIstTimestamp(ver.created_at)}</TableCell>
+                        <TableCell>
+                          {!ver.is_active && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              label={`Rollback to v${ver.version_no}`}
+                              onClick={() =>
+                                setBioAction({
+                                  kind: "ROLLBACK_POLICY",
+                                  versionNo: ver.version_no,
                                 })
                               }
                             />
-                            Allow
-                          </label>
-                          {capKey ===
-                            "SENTRY_MANUAL_CHECKOUT_WITHOUT_TICKET" && (
-                            <label className="row-actions" style={{ fontSize: "0.74rem" }}>
-                              <input
-                                type="checkbox"
-                                checked={reqTicket}
-                                onChange={(e) =>
-                                  setPendingAction({
-                                    kind: "UPDATE_ROLE_CAP",
-                                    role,
-                                    capabilityKey: capKey,
-                                    isAllowed: allowed,
-                                    requiresApproverTicket: e.target.checked,
-                                  })
-                                }
-                              />
-                              Req Ticket
-                            </label>
                           )}
-                        </div>
-                      </td>
-                    );
-                  })}
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      </div>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </>
+            )}
+          </VStack>
+        </Card>
+      )}
+
+      {(studioSection === "ALL" || studioSection === "POSTURE") && (
+        <VStack gap={3}>
+          <Card padding={4} variant={tarangActive ? "red" : "default"}>
+            <VStack gap={3}>
+              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                <VStack gap={0.5}>
+                  <Heading level={3}>
+                    1-Click Tarang Shakti Emergency Gate
+                  </Heading>
+                  <Text type="supporting" color="secondary">
+                    Activates G7 Tarang Surge Gate from Dormant Standby across all associated FRT terminals
+                  </Text>
+                </VStack>
+                <Badge
+                  label={
+                    tarangActive
+                      ? "ACTIVE SURGE SCRAMBLE"
+                      : "STANDBY / DORMANT"
+                  }
+                  variant={tarangActive ? "red" : "neutral"}
+                />
+              </HStack>
+
+              <Grid columns={{ minWidth: 280, max: 2 }} gap={2} align="end">
+                <TextInput
+                  label="Emergency Activation / Stand-Down Reason"
+                  value={tarangReason}
+                  onChange={setTarangReason}
+                />
+                <HStack hAlign="end" gap={2}>
+                  {!tarangConfirmArmed ? (
+                    <Button
+                      variant={tarangActive ? "secondary" : "destructive"}
+                      icon={<ShieldIcon width={14} height={14} />}
+                      label={
+                        tarangActive
+                          ? "Arm G7 Stand-Down (Step 1/2)"
+                          : "Arm Tarang Shakti Scramble (Step 1/2)"
+                      }
+                      onClick={() => setTarangConfirmArmed(true)}
+                    />
+                  ) : (
+                    <Banner
+                      status="warning"
+                      title={
+                        tarangActive
+                          ? "Confirm Return to Dormant Standby (Step 2/2)"
+                          : "Confirm Emergency Surge Activation (Step 2/2)"
+                      }
+                      description={`Proceeding requires Master Admin Biometric Stamp to switch G7_TARANG (${tarangReason}).`}
+                      collapsible={false}
+                      endContent={
+                        <HStack gap={1.5}>
+                          <Button
+                            size="sm"
+                            variant="destructive"
+                            label={
+                              tarangActive
+                                ? "Confirm Stand Down & Seal"
+                                : "Confirm Scramble & Seal"
+                            }
+                            onClick={() =>
+                              setBioAction({
+                                kind: "TOGGLE_TARANG",
+                                activate: !tarangActive,
+                              })
+                            }
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            label="Cancel"
+                            onClick={() => setTarangConfirmArmed(false)}
+                          />
+                        </HStack>
+                      }
+                    />
+                  )}
+                </HStack>
+              </Grid>
+            </VStack>
+          </Card>
+
+          <Card padding={4}>
+            <VStack gap={3}>
+              <Heading level={3}>
+                Per-Gate Security Postures &amp; Degraded Hardware Bypasses
+              </Heading>
+              <Grid columns={{ minWidth: 215, max: 4 }} gap={3}>
+                {STATION_GATES.map((gateId) => {
+                  const gp = gateProfiles.find((p) => p.gate_id === gateId);
+                  const posture = gp?.posture_level ?? "LEVEL_3_STANDARD";
+                  const meta = POSTURE_META[posture];
+                  const countdown = gp
+                    ? formatCountdownRemaining(gp.auto_restore_at, nowMs)
+                    : null;
+                  const isEditing = editingGateId === gateId;
+
+                  return (
+                    <Card
+                      key={gateId}
+                      padding={3}
+                      variant={isEditing ? "blue" : "default"}
+                    >
+                      <VStack gap={2}>
+                        <HStack hAlign="between" vAlign="center">
+                          <Text weight="bold">{humanGateLabel(gateId)}</Text>
+                          <Badge
+                            label={meta.tier}
+                            variant={
+                              meta.tier === "RED"
+                                ? "red"
+                                : meta.tier === "YELLOW"
+                                ? "yellow"
+                                : "green"
+                            }
+                          />
+                        </HStack>
+                        <Text type="supporting" weight="semibold">
+                          {meta.label}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {meta.description}
+                        </Text>
+                        {gp && (
+                          <HStack gap={1} wrap="wrap">
+                            <Badge
+                              label={gp.biometric_face_enabled ? "Face ON" : "Face OFF"}
+                              variant={gp.biometric_face_enabled ? "green" : "red"}
+                            />
+                            <Badge
+                              label={gp.rfid_card_enabled ? "RFID ON" : "RFID OFF"}
+                              variant={gp.rfid_card_enabled ? "green" : "neutral"}
+                            />
+                            <Badge
+                              label={gp.anpr_enforcement_enabled ? "ANPR ON" : "ANPR BYPASS"}
+                              variant={gp.anpr_enforcement_enabled ? "green" : "yellow"}
+                            />
+                            <Badge
+                              label={`BA ${gp.random_ba_check_pct}%`}
+                              variant="info"
+                            />
+                          </HStack>
+                        )}
+                        {countdown && (
+                          <Banner
+                            status="warning"
+                            title="Timed Hardware Bypass"
+                            description={`${gp?.degraded_reason ?? "Degraded mode"} (${countdown})`}
+                            collapsible={false}
+                          />
+                        )}
+                        <Button
+                          size="sm"
+                          variant={isEditing ? "primary" : "secondary"}
+                          label={isEditing ? "Editing Below" : "Configure Posture"}
+                          onClick={() => gp && syncGateEditorFromProfile(gp)}
+                        />
+                      </VStack>
+                    </Card>
+                  );
+                })}
+              </Grid>
+
+              <Divider />
+
+              <VStack gap={3}>
+                <Text weight="semibold">
+                  Editing Posture — {humanGateLabel(editingGateId)}
+                </Text>
+                <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                  <Selector
+                    label="Gate Security Posture Level"
+                    value={draftPosture}
+                    onChange={(v) => setDraftPosture(v as GatePostureLevel)}
+                    options={(
+                      Object.keys(POSTURE_META) as GatePostureLevel[]
+                    ).map((lvl) => ({
+                      label: POSTURE_META[lvl].label,
+                      value: lvl,
+                    }))}
+                  />
+                  <NumberInput
+                    label="Random Breathalyzer Sampling (%)"
+                    value={draftRandomBaPct}
+                    onChange={setDraftRandomBaPct}
+                    min={0}
+                    max={100}
+                    isIntegerOnly
+                  />
+                  {draftPosture === "LEVEL_2_DEGRADED_HARDWARE" && (
+                    <NumberInput
+                      label="Auto-Restore Countdown (Minutes)"
+                      value={draftRestoreMinutes}
+                      onChange={setDraftRestoreMinutes}
+                      min={5}
+                      max={1440}
+                      isIntegerOnly
+                    />
+                  )}
+                </Grid>
+
+                {draftPosture === "LEVEL_2_DEGRADED_HARDWARE" && (
+                  <TextInput
+                    label="Mandatory Hardware Degradation Reason"
+                    value={draftDegradedReason}
+                    onChange={setDraftDegradedReason}
+                    isRequired
+                  />
+                )}
+
+                <Grid columns={{ minWidth: 165, max: 6 }} gap={2}>
+                  <Switch
+                    label="Face FRT"
+                    value={draftFace}
+                    onChange={setDraftFace}
+                  />
+                  <Switch
+                    label="Fingerprint"
+                    value={draftFinger}
+                    onChange={setDraftFinger}
+                  />
+                  <Switch
+                    label="RFID Tap"
+                    value={draftRfid}
+                    onChange={setDraftRfid}
+                  />
+                  <Switch
+                    label="ANPR Camera"
+                    value={draftAnpr}
+                    onChange={setDraftAnpr}
+                  />
+                  <Switch
+                    label="Halt Yellow Vehicles"
+                    value={draftBlockYellow}
+                    onChange={setDraftBlockYellow}
+                  />
+                  <Switch
+                    label="Shift Window Check"
+                    value={draftTimeWindow}
+                    onChange={setDraftTimeWindow}
+                  />
+                </Grid>
+
+                <HStack hAlign="end">
+                  <Button
+                    variant="primary"
+                    label={`Apply Posture on ${humanGateLabel(editingGateId)} (Biometric Seal)`}
+                    onClick={handleRequestSaveGatePosture}
+                  />
+                </HStack>
+              </VStack>
+            </VStack>
+          </Card>
+        </VStack>
+      )}
+
+      {(studioSection === "ALL" || studioSection === "RULES") && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <Heading level={3}>
+              Zero-Code Station Rule Builder (IF → THEN)
+            </Heading>
+
+            <Banner
+              status="info"
+              title="Live Plain-English Rule Preview"
+              description={liveRuleSentencePreview}
+              collapsible={false}
+            />
+
+            <Grid columns={{ minWidth: 235, max: 3 }} gap={3}>
+              <TextInput
+                label="Rule Code (UPPER_SNAKE)"
+                value={ruleCode}
+                onChange={setRuleCode}
+                isRequired
+              />
+              <TextInput
+                label="Human-Readable Rule Name"
+                value={ruleName}
+                onChange={setRuleName}
+                isRequired
+              />
+              <Selector
+                label="Applies To Stream"
+                value={ruleScope}
+                onChange={(v) => setRuleScope(v as RuleTargetScope)}
+                options={(Object.keys(RULE_SCOPE_LABELS) as RuleTargetScope[]).map(
+                  (s) => ({
+                    label: RULE_SCOPE_LABELS[s],
+                    value: s,
+                  })
+                )}
+              />
+              <Selector
+                label="Gate Condition (Optional)"
+                value={ruleGateFilter}
+                onChange={setRuleGateFilter}
+                options={[
+                  { label: "Any Station Gate", value: "" },
+                  ...STATION_GATES.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  })),
+                ]}
+              />
+              {ruleScope === "PERSONNEL_PUNCH" ? (
+                <Selector
+                  label="Personnel Category (Optional)"
+                  value={ruleCategoryFilter}
+                  onChange={setRuleCategoryFilter}
+                  options={[
+                    { label: "Any Category", value: "" },
+                    ...ALL_CATEGORIES.map((c) => ({
+                      label: humanCategoryLabel(c),
+                      value: c,
+                    })),
+                  ]}
+                />
+              ) : (
+                <Selector
+                  label="Vehicle Category (Optional)"
+                  value={ruleVehicleCatFilter}
+                  onChange={setRuleVehicleCatFilter}
+                  options={[
+                    { label: "Any Vehicle Category", value: "" },
+                    ...(
+                      Object.keys(VEHICLE_CATEGORY_LABELS) as VehicleCategory[]
+                    ).map((vc) => ({
+                      label: VEHICLE_CATEGORY_LABELS[vc],
+                      value: vc,
+                    })),
+                  ]}
+                />
+              )}
+              <Selector
+                label="Verification Method (Optional)"
+                value={ruleVerifyMethod}
+                onChange={setRuleVerifyMethod}
+                options={[
+                  { label: "Any Method", value: "" },
+                  ...(
+                    Object.keys(VERIFY_METHOD_LABELS) as VerificationMethod[]
+                  ).map((vm) => ({
+                    label: VERIFY_METHOD_LABELS[vm],
+                    value: vm,
+                  })),
+                ]}
+              />
+              <TextInput
+                label="Active From (HH:MM IST)"
+                value={ruleStartIst}
+                onChange={setRuleStartIst}
+                isOptional
+                placeholder="e.g., 22:00"
+              />
+              <TextInput
+                label="Active Until (HH:MM IST)"
+                value={ruleEndIst}
+                onChange={setRuleEndIst}
+                isOptional
+                placeholder="e.g., 05:00"
+              />
+              <NumberInput
+                label="Evaluation Priority (1 = Highest)"
+                value={rulePriority}
+                onChange={setRulePriority}
+                min={1}
+                max={10000}
+                isIntegerOnly
+              />
+              <Selector
+                label="THEN Enforced Action"
+                value={ruleEffect}
+                onChange={(v) => setRuleEffect(v as RuleEffectKind)}
+                options={(Object.keys(RULE_EFFECT_LABELS) as RuleEffectKind[]).map(
+                  (ek) => ({
+                    label: RULE_EFFECT_LABELS[ek],
+                    value: ek,
+                  })
+                )}
+              />
+              {ruleEffect === "OVERRIDE_COOLDOWN_SEC" && (
+                <NumberInput
+                  label="Cooldown Override (Seconds)"
+                  value={ruleEffectInt}
+                  onChange={setRuleEffectInt}
+                  min={10}
+                  max={3600}
+                  isIntegerOnly
+                />
+              )}
+              <TextInput
+                label="Operator / Sentry Display Message"
+                value={ruleMessage}
+                onChange={setRuleMessage}
+                isRequired
+              />
+            </Grid>
+
+            <HStack hAlign="end">
+              <Button
+                variant="primary"
+                label="Activate Rule (Biometric Seal)"
+                isDisabled={
+                  !ruleCode.trim() ||
+                  !ruleName.trim() ||
+                  ruleMessage.trim().length < 3
+                }
+                onClick={() => setBioAction({ kind: "CREATE_RULE" })}
+              />
+            </HStack>
+
+            <Divider />
+
+            <Table density="compact" hasHover>
+              <TableHeader>
+                <TableRow>
+                  <TableHeaderCell>Rule Code</TableHeaderCell>
+                  <TableHeaderCell>Plain-English Condition → Action</TableHeaderCell>
+                  <TableHeaderCell>Status</TableHeaderCell>
+                  <TableHeaderCell>Actions</TableHeaderCell>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rules.map((r) => (
+                  <TableRow key={r.id}>
+                    <TableCell>
+                      <VStack gap={0}>
+                        <Text type="code" weight="semibold">
+                          {r.rule_code}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          Priority {r.priority} · {r.display_name}
+                        </Text>
+                      </VStack>
+                    </TableCell>
+                    <TableCell>
+                      <Text type="supporting">
+                        {formatRuleSentence({
+                          targetScope: r.target_scope,
+                          conditions: r.conditions,
+                          effectKind: r.effect_kind,
+                          effectValueInt: r.effect_value_int,
+                          validUntilIso: r.valid_until,
+                        })}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Badge
+                        label={r.is_enabled ? "ENABLED" : "PAUSED"}
+                        variant={r.is_enabled ? "green" : "neutral"}
+                      />
+                    </TableCell>
+                    <TableCell>
+                      <HStack gap={1}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          label={r.is_enabled ? "Pause" : "Enable"}
+                          onClick={() =>
+                            setBioAction({ kind: "TOGGLE_RULE", rule: r })
+                          }
+                        />
+                        <Button
+                          size="sm"
+                          variant="destructive"
+                          label="Delete"
+                          onClick={() =>
+                            setBioAction({ kind: "DELETE_RULE", rule: r })
+                          }
+                        />
+                      </HStack>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </VStack>
+        </Card>
+      )}
+
+      {(studioSection === "ALL" || studioSection === "ROLES") && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <VStack gap={0}>
+                <Heading level={3}>
+                  Role Sub-Capability Permission Matrix
+                </Heading>
+                <Text type="supporting" color="secondary">
+                  {ROLE_META[selectedRole].label} — {ROLE_META[selectedRole].description}
+                </Text>
+              </VStack>
+              <SegmentedControl
+                label="Station role selector"
+                value={selectedRole}
+                onChange={(v) => setSelectedRole(v as SystemRole)}
+                size="sm"
+              >
+                {NON_ADMIN_ROLES.map((r) => (
+                  <SegmentedControlItem
+                    key={r}
+                    value={r}
+                    label={ROLE_META[r].label}
+                  />
+                ))}
+              </SegmentedControl>
+            </HStack>
+
+            <Table density="compact" hasHover>
+              <TableHeader>
+                <TableRow>
+                  <TableHeaderCell>Operational Capability</TableHeaderCell>
+                  <TableHeaderCell>Permitted for Role</TableHeaderCell>
+                  <TableHeaderCell>Require Authorizer Stamp</TableHeaderCell>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {ALL_CAPABILITY_KEYS.map((capKey) => {
+                  const existing = (Array.isArray(roleGrants) ? roleGrants : []).find(
+                    (g) => g.capability_key === capKey
+                  ) ?? {
+                    role: selectedRole,
+                    capability_key: capKey,
+                    is_allowed: false,
+                    requires_approver_ticket: false,
+                    updated_by_service_no: me.service_no,
+                    updated_at: new Date().toISOString(),
+                  };
+                  const meta = CAPABILITY_META[capKey];
+                  return (
+                    <TableRow key={capKey}>
+                      <TableCell>
+                        <VStack gap={0}>
+                          <Text weight="semibold">{meta.label}</Text>
+                          <Text type="supporting" color="secondary">
+                            {meta.description}
+                          </Text>
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <Switch
+                          label={`Allow ${meta.label}`}
+                          isLabelHidden
+                          value={existing.is_allowed}
+                          onChange={(chk) =>
+                            setRoleGrants((prev) => {
+                              const filtered = prev.filter(
+                                (item) => item.capability_key !== capKey
+                              );
+                              return [
+                                ...filtered,
+                                { ...existing, is_allowed: chk },
+                              ];
+                            })
+                          }
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Switch
+                          label={`Biometric stamp for ${meta.label}`}
+                          isLabelHidden
+                          value={existing.requires_approver_ticket}
+                          isDisabled={!existing.is_allowed}
+                          onChange={(chk) =>
+                            setRoleGrants((prev) => {
+                              const filtered = prev.filter(
+                                (item) => item.capability_key !== capKey
+                              );
+                              return [
+                                ...filtered,
+                                { ...existing, requires_approver_ticket: chk },
+                              ];
+                            })
+                          }
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+
+            <HStack hAlign="between" vAlign="center">
+              <MetadataList columns={2}>
+                <MetadataListItem label="Editing Role">
+                  {ROLE_META[selectedRole].label}
+                </MetadataListItem>
+                <MetadataListItem label="Permitted Capabilities">
+                  {`${roleGrants.filter((g) => g.is_allowed).length} of ${
+                    ALL_CAPABILITY_KEYS.length
+                  }`}
+                </MetadataListItem>
+              </MetadataList>
+              <Button
+                variant="primary"
+                label={`Save ${ROLE_META[selectedRole].label} Matrix (Biometric Seal)`}
+                onClick={() =>
+                  setBioAction({ kind: "SAVE_ROLE_CAPS", role: selectedRole })
+                }
+              />
+            </HStack>
+          </VStack>
+        </Card>
+      )}
 
       <BiometricApproverModal
-        isOpen={pendingAction !== null}
+        isOpen={bioAction !== null}
         actionLabel={
-          pendingAction?.kind === "SAVE_POLICY"
-            ? "Publish Station Policy Version"
-            : pendingAction?.kind === "ROLLBACK_POLICY"
-              ? `Rollback Policy to v${pendingAction.versionNo}`
-              : pendingAction?.kind === "UPDATE_GATE"
-                ? `Update Gate Posture (${pendingAction.gateId})`
-                : pendingAction?.kind === "TARANG_TOGGLE"
-                  ? "Toggle Tarang Shakti Emergency Gate"
-                  : pendingAction?.kind === "CREATE_RULE"
-                    ? `Create Rule ${ruleCode}`
-                    : pendingAction?.kind === "UPDATE_ROLE_CAP"
-                      ? `Update ${pendingAction.role} ${pendingAction.capabilityKey}`
-                      : "Governance Rule Mutation"
+          bioAction?.kind === "TOGGLE_TARANG"
+            ? `${bioAction.activate ? "ACTIVATE" : "STAND DOWN"} Tarang Shakti Emergency Gate`
+            : bioAction?.kind === "SAVE_GATE_POSTURE"
+            ? `Update Posture for ${humanGateLabel(bioAction.gateId)}`
+            : bioAction?.kind === "PUBLISH_POLICY"
+            ? `Publish Station Policy v${(activeVersion?.version_no ?? 0) + 1}`
+            : bioAction?.kind === "ROLLBACK_POLICY"
+            ? `Rollback Active Policy to v${bioAction.versionNo}`
+            : bioAction?.kind === "SAVE_ROLE_CAPS"
+            ? `Save ${ROLE_META[bioAction.role].label} Permissions`
+            : "Update Station Governance Rule"
         }
-        expectedAction="POLICY_GOVERNANCE_MUTATION"
+        expectedAction={
+          bioAction?.kind === "TOGGLE_TARANG"
+            ? "TARANG_SHAKTI_TOGGLE"
+            : "POLICY_GOVERNANCE_MUTATION"
+        }
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}
-        onCancel={() => setPendingAction(null)}
+        onCancel={() => setBioAction(null)}
       />
-    </div>
+    </VStack>
   );
 }

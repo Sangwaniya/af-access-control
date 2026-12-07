@@ -36,6 +36,7 @@ Thumbs.db
 .idea/
 
 # Frontend web console build and test artifacts
+node_modules/
 apps/web_console/node_modules/
 apps/web_console/coverage/
 *.tsbuildinfo
