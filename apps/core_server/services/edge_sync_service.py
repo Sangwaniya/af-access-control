@@ -1797,7 +1797,7 @@ class EdgeSyncService:
         """Return newest real FRT gate punches enriched with IdentityProfile metadata."""
         now_utc = datetime.now(UTC)
         normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
-        scan_limit = max((offset + limit) * 6, 300)
+        scan_limit = max((offset + limit) * 8, 400)
         stmt = (
             select(GateTransaction)
             .where(GateTransaction.identity_id.is_not(None))

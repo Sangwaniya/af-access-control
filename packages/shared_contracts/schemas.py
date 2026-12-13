@@ -4461,6 +4461,7 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
 
     workstation_code: str
     assigned_gate_id: str
+    ba_gate_id: str | None = None
     operating_mode: EdgeOperatingMode
     qr_reader_enabled: bool
     qr_serial_device_path: str | None = None
@@ -4470,6 +4471,32 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     adb_device_model: str | None = None
     anpr_enabled: bool
     anpr_cameras: list[EdgeAnprCameraHealth] = Field(default_factory=list)
+
+
+class WorkstationBaConfigUpdateRequest(_ImmutableContract):
+    """Update the configured gate assigned to the connected workstation BA analyzer."""
+
+    gate_id: str = Field(min_length=2, max_length=64)
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_ba_gate_id(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if not re.fullmatch(r"^[A-Z0-9_-]{2,64}$", normalized):
+            raise ValueError("gate_id must match ^[A-Z0-9_-]{2,64}$")
+        return _assert_dpdp_safe_str(normalized, "gate_id")
+
+
+class WorkstationBaConfigResponse(_ResponseContract):
+    """Current workstation BA gate configuration and armed session summary."""
+
+    workstation_code: str
+    assigned_gate_id: str
+    ba_gate_id: str
+    armed_active: bool = False
+    armed_employee_name: str | None = None
+    armed_pass_code: str | None = None
+    armed_identity_id: str | None = None
 
 
 class LocalQrDecodeRequest(_ImmutableContract):
@@ -4582,6 +4609,11 @@ class EdgeHardwareLiveEvent(_ImmutableContract):
     adb_ba_status: AdbBreathalyzerStatusResponse | None = None
     ba_check_result: BreathalyzerCheckResponse | None = None
     anpr_decision: AnprGateDecisionResponse | None = None
+    ba_gate_id: str | None = None
+    ba_armed_active: bool | None = None
+    ba_armed_name: str | None = None
+    ba_armed_pass_code: str | None = None
+    ba_event_note: str | None = None
 
 
 class RecentFrtPunchItem(_ResponseContract):

@@ -7,6 +7,7 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import { Selector } from "@astryxdesign/core/Selector";
 import { Switch } from "@astryxdesign/core/Switch";
 import {
   Table,
@@ -21,15 +22,19 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
+  buildEdgeHardwareWsUrl,
   edgeHardwareRequest,
   formatIstTimestamp,
   type EdgeHardwareEndpoint,
 } from "../api/client";
-import type {
-  AdbBreathalyzerStatusResponse,
-  BreathalyzerCheckResponse,
-  RecentFrtPunchesResponse,
-  RecentFrtPunchItem,
+import {
+  ALL_ASSIGNABLE_GATES,
+  type AdbBreathalyzerStatusResponse,
+  type BreathalyzerCheckResponse,
+  type EdgeHardwareLiveEvent,
+  type RecentFrtPunchesResponse,
+  type RecentFrtPunchItem,
+  type WorkstationBaConfigResponse,
 } from "../api/types";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
 import { adbBadgeMeta } from "../utils/entityLookup";
@@ -46,7 +51,9 @@ export interface BaGatePunchPopupDialogProps {
   assignedGateId: string;
   workstationCode?: string | null;
   canRecordTests: boolean;
+  onGateConfigured?: (gateId: string) => void;
   onArmedSubject?: (punch: RecentFrtPunchItem, speechText: string) => void;
+  onClearedArmed?: () => void;
   onCapturedReading?: (res: BreathalyzerCheckResponse) => void;
   onOpenBaMachineTab?: () => void;
 }
@@ -84,10 +91,16 @@ export function BaGatePunchPopupDialog({
   assignedGateId,
   workstationCode,
   canRecordTests,
+  onGateConfigured,
   onArmedSubject,
+  onClearedArmed,
   onCapturedReading,
   onOpenBaMachineTab,
 }: BaGatePunchPopupDialogProps) {
+  const [configuredGate, setConfiguredGate] = useState<string>(
+    (assignedGateId || "G2_MAIN").trim().toUpperCase()
+  );
+  const [savingGate, setSavingGate] = useState(false);
   const [items, setItems] = useState<RecentFrtPunchItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
   const [hasMore, setHasMore] = useState(false);
@@ -105,14 +118,24 @@ export function BaGatePunchPopupDialog({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
 
-  const normalizedGate = (assignedGateId || "G2_MAIN").trim().toUpperCase();
+  useEffect(() => {
+    const next = (assignedGateId || "G2_MAIN").trim().toUpperCase();
+    if (next) {
+      setConfiguredGate(next);
+    }
+  }, [assignedGateId]);
+
+  const normalizedGate = (configuredGate || assignedGateId || "G2_MAIN")
+    .trim()
+    .toUpperCase();
   const isBaConnected = adbStatus?.state === "CONNECTED_READY";
   const adbMeta = adbStatus
     ? adbBadgeMeta(adbStatus.state, adbStatus.device_serial)
     : null;
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean) => {
+    async (offset: number, append: boolean, gateOverride?: string) => {
+      const targetGate = (gateOverride || normalizedGate).trim().toUpperCase();
       if (append) {
         setFetchingMore(true);
       } else {
@@ -127,7 +150,7 @@ export function BaGatePunchPopupDialog({
               {
                 token,
                 params: {
-                  gate_id: normalizedGate,
+                  gate_id: targetGate,
                   limit: PAGE_SIZE,
                   offset,
                   entry_only: entryOnly,
@@ -140,7 +163,7 @@ export function BaGatePunchPopupDialog({
               {
                 token,
                 params: {
-                  gate_id: normalizedGate,
+                  gate_id: targetGate,
                   limit: PAGE_SIZE,
                   offset,
                   entry_only: entryOnly,
@@ -162,7 +185,7 @@ export function BaGatePunchPopupDialog({
         setErrorMsg(
           formatOperatorError(
             err,
-            `Failed to load recent punch-in users for ${normalizedGate}`
+            `Failed to load recent punch-in users for ${targetGate}`
           )
         );
       } finally {
@@ -178,7 +201,69 @@ export function BaGatePunchPopupDialog({
       return;
     }
     void loadPage(0, false);
-  }, [isOpen, loadPage]);
+    if (edgeHw?.capabilities.adb_ba_enabled) {
+      void edgeHardwareRequest<WorkstationBaConfigResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/config",
+        { token }
+      )
+        .then((cfg) => {
+          if (cfg?.ba_gate_id) {
+            setConfiguredGate(cfg.ba_gate_id.toUpperCase());
+          }
+          if (cfg && !cfg.armed_active) {
+            setArmedPunch(null);
+            setArmedSpeech(null);
+          }
+        })
+        .catch(() => {
+          // Optional config endpoint in mock test harnesses
+        });
+    }
+  }, [isOpen, loadPage, edgeHw, token]);
+
+  useEffect(() => {
+    if (!isOpen || !edgeHw || typeof WebSocket === "undefined") {
+      return;
+    }
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(buildEdgeHardwareWsUrl(edgeHw.baseUrl, token));
+      ws.onmessage = (evt) => {
+        try {
+          const parsed = JSON.parse(String(evt.data)) as EdgeHardwareLiveEvent;
+          if (
+            parsed.event_kind === "ADB_BA_CHECK_CAPTURED" &&
+            parsed.ba_check_result
+          ) {
+            setCaptureResult(parsed.ba_check_result);
+            setArmedPunch(null);
+            setArmedSpeech(null);
+            setStatusMsg(
+              parsed.ba_event_note ??
+                `BA test recorded (${parsed.ba_check_result.bac_mg_per_100ml} mg/100mL). Selection auto-cleared — select next user.`
+            );
+            onCapturedReading?.(parsed.ba_check_result);
+          } else if (parsed.event_kind === "ADB_BA_STATUS_CHANGED") {
+            if (parsed.ba_gate_id) {
+              setConfiguredGate(parsed.ba_gate_id.toUpperCase());
+            }
+            if (parsed.ba_armed_active === false) {
+              setArmedPunch(null);
+              setArmedSpeech(null);
+            }
+          }
+        } catch {
+          // Ignore malformed WS payloads
+        }
+      };
+    } catch {
+      return;
+    }
+    return () => {
+      ws?.close();
+    };
+  }, [isOpen, edgeHw, token, onCapturedReading]);
 
   const filteredItems = useMemo(() => {
     const q = filterText.trim().toLowerCase();
@@ -198,6 +283,44 @@ export function BaGatePunchPopupDialog({
       return hay.includes(q);
     });
   }, [items, filterText]);
+
+  async function handleChangeBaGate(nextGate: string) {
+    const cleanGate = nextGate.trim().toUpperCase();
+    if (!cleanGate) return;
+    setConfiguredGate(cleanGate);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (!edgeHw || !canRecordTests) {
+      onGateConfigured?.(cleanGate);
+      await loadPage(0, false, cleanGate);
+      return;
+    }
+    setSavingGate(true);
+    try {
+      const res = await edgeHardwareRequest<WorkstationBaConfigResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/config",
+        {
+          method: "PUT",
+          token,
+          body: { gate_id: cleanGate },
+        }
+      );
+      const activeGate = res.ba_gate_id || cleanGate;
+      setConfiguredGate(activeGate);
+      onGateConfigured?.(activeGate);
+      await loadPage(0, false, activeGate);
+      setStatusMsg(
+        `Configured BA workstation gate to ${humanGateLabel(activeGate)} and synced floating BR pop-up on SC806.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Failed to update workstation BA gate")
+      );
+    } finally {
+      setSavingGate(false);
+    }
+  }
 
   async function handlePushRosterToDevice() {
     if (!edgeHw?.capabilities.adb_ba_enabled) return;
@@ -223,7 +346,7 @@ export function BaGatePunchPopupDialog({
       });
       if (resp.pushed) {
         setStatusMsg(
-          `Pushed ${resp.pushed_count} ${humanGateLabel(resp.gate_id)} punch-in users to SC806 (${resp.device_serial ?? "USB"}) and opened device popup.`
+          `Pushed ${resp.pushed_count} ${humanGateLabel(resp.gate_id)} punch-in users to SC806 (${resp.device_serial ?? "USB"}) and opened floating BR pop-up.`
         );
       } else {
         setStatusMsg(
@@ -256,11 +379,13 @@ export function BaGatePunchPopupDialog({
           body: {
             identity_id: punch.identity_id,
             employee_id: punch.employee_id,
+            display_pass_code: punch.display_pass_code,
             employee_name: label,
             gate_id: normalizedGate,
           },
         });
-        speechText = res.speech_text ?? `SC806 armed for ${label}. Ready for BA check.`;
+        speechText =
+          res.speech_text ?? `SC806 armed for ${label}. Ready for BA check.`;
       }
       setArmedPunch(punch);
       setArmedSpeech(speechText);
@@ -273,12 +398,31 @@ export function BaGatePunchPopupDialog({
     }
   }
 
+  async function handleClearArmed() {
+    setArmedPunch(null);
+    setArmedSpeech(null);
+    setCaptureResult(null);
+    if (edgeHw?.capabilities.adb_ba_enabled) {
+      try {
+        await edgeHardwareRequest(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/clear-armed",
+          { method: "POST", token }
+        );
+      } catch {
+        // Non-fatal
+      }
+    }
+    onClearedArmed?.();
+  }
+
   async function handleCaptureArmedCheck(refused: boolean) {
     if (!armedPunch || !armedPunch.identity_id || !edgeHw?.capabilities.adb_ba_enabled) {
       return;
     }
     setCapturing(true);
     setErrorMsg(null);
+    const testedLabel = formatPunchLabel(armedPunch);
     try {
       const res = await edgeHardwareRequest<BreathalyzerCheckResponse>(
         edgeHw.baseUrl,
@@ -290,14 +434,18 @@ export function BaGatePunchPopupDialog({
             gate_id: normalizedGate,
             subject_identity_id: armedPunch.identity_id,
             analyzer_serial_no: adbStatus?.device_serial || "BA-SC806-USB",
-            notes: refused ? "Subject refused blow test in gate BA popup" : "Captured via gate BA popup",
+            notes: refused
+              ? "Subject refused blow test in gate BA popup"
+              : "Captured via gate BA popup",
             refused_test: refused,
           },
         }
       );
       setCaptureResult(res);
+      setArmedPunch(null);
+      setArmedSpeech(null);
       setStatusMsg(
-        `BA Check recorded: ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL) for ${formatPunchLabel(armedPunch)}.`
+        `BA Check recorded: ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL) for ${testedLabel}. Selection auto-cleared — select next user for another test.`
       );
       onCapturedReading?.(res);
     } catch (err) {
@@ -311,7 +459,7 @@ export function BaGatePunchPopupDialog({
     <Dialog
       isOpen={isOpen}
       onOpenChange={onOpenChange}
-      width={760}
+      width={780}
       aria-label={`Recent Punch-In Users for BA Check at ${humanGateLabel(normalizedGate)}`}
     >
       <Layout
@@ -327,46 +475,69 @@ export function BaGatePunchPopupDialog({
           <LayoutContent>
             <VStack gap={3}>
               <Card padding={3} variant="muted">
-                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Badge variant="info" label={`Gate: ${normalizedGate}`} />
-                    {adbMeta ? (
+                <VStack gap={2}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Badge variant="info" label={`Gate: ${normalizedGate}`} />
+                      {adbMeta ? (
+                        <Badge
+                          variant={adbMeta.variant}
+                          label={`${adbStatus?.device_model ?? "SC806"}: ${adbMeta.label}`}
+                        />
+                      ) : (
+                        <Badge variant="neutral" label="Workstation USB Probe Idle" />
+                      )}
+                      {adbStatus?.device_serial && (
+                        <Badge
+                          variant="neutral"
+                          label={`Serial ${adbStatus.device_serial}`}
+                        />
+                      )}
                       <Badge
-                        variant={adbMeta.variant}
-                        label={`${adbStatus?.device_model ?? "SC806"}: ${adbMeta.label}`}
+                        variant="neutral"
+                        label={`Showing ${items.length}${totalCount > items.length ? ` of ${totalCount}` : ""}`}
                       />
-                    ) : (
-                      <Badge variant="neutral" label="Workstation USB Probe Idle" />
-                    )}
-                    {adbStatus?.device_serial && (
-                      <Badge variant="neutral" label={`Serial ${adbStatus.device_serial}`} />
-                    )}
-                    <Badge
-                      variant="neutral"
-                      label={`Showing ${items.length}${totalCount > items.length ? ` of ${totalCount}` : ""}`}
-                    />
-                  </HStack>
+                    </HStack>
 
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    {edgeHw?.capabilities.adb_ba_enabled && (
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      {edgeHw?.capabilities.adb_ba_enabled && (
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          label="Push & Open on SC806"
+                          isLoading={pushingToDevice}
+                          isDisabled={!isBaConnected || pushingToDevice}
+                          onClick={() => void handlePushRosterToDevice()}
+                        />
+                      )}
                       <Button
                         size="sm"
-                        variant="secondary"
-                        label="Push & Open on SC806"
-                        isLoading={pushingToDevice}
-                        isDisabled={!isBaConnected || pushingToDevice}
-                        onClick={() => void handlePushRosterToDevice()}
+                        variant="ghost"
+                        label="Refresh"
+                        isLoading={loading}
+                        onClick={() => void loadPage(0, false)}
                       />
-                    )}
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Refresh"
-                      isLoading={loading}
-                      onClick={() => void loadPage(0, false)}
-                    />
+                    </HStack>
                   </HStack>
-                </HStack>
+
+                  {canRecordTests && (
+                    <HStack gap={2} vAlign="end" wrap="wrap">
+                      <Selector
+                        placement="below"
+                        label="Configured Gate (Workstation BA)"
+                        value={normalizedGate}
+                        isDisabled={savingGate}
+                        onChange={(v) => {
+                          if (v) void handleChangeBaGate(v);
+                        }}
+                        options={ALL_ASSIGNABLE_GATES.map((g) => ({
+                          label: humanGateLabel(g),
+                          value: g,
+                        }))}
+                      />
+                    </HStack>
+                  )}
+                </VStack>
               </Card>
 
               <FeedbackBanner
@@ -375,6 +546,16 @@ export function BaGatePunchPopupDialog({
                 onDismissError={() => setErrorMsg(null)}
                 onDismissStatus={() => setStatusMsg(null)}
               />
+
+              {captureResult && (
+                <Banner
+                  status={
+                    captureResult.result === "PASS_ZERO_BAC" ? "success" : "error"
+                  }
+                  title={`Recorded: ${BA_RESULT_LABELS[captureResult.result]} (${captureResult.bac_mg_per_100ml} mg/100mL)`}
+                  description={`Checked at ${formatIstTimestamp(captureResult.checked_at)}${captureResult.auto_suspended_access ? " · Subject auto-suspended!" : ""} · Selection auto-cleared. Select next person for another test.`}
+                />
+              )}
 
               {armedPunch && (
                 <Card padding={3} variant="default">
@@ -385,29 +566,17 @@ export function BaGatePunchPopupDialog({
                           Step 2 · Proceed to BA Check: {formatPunchLabel(armedPunch)} ({armedPunch.display_pass_code})
                         </Text>
                         <Text type="supporting" color="secondary">
-                          {armedSpeech ?? "User selected and armed on breathalyzer. Capture reading once blow completes."}
+                          {armedSpeech ??
+                            "User selected and armed on breathalyzer. Capture reading once blow completes (auto-clears after test)."}
                         </Text>
                       </VStack>
                       <Button
                         size="sm"
                         variant="ghost"
                         label="Back to User List"
-                        onClick={() => {
-                          setArmedPunch(null);
-                          setCaptureResult(null);
-                        }}
+                        onClick={() => void handleClearArmed()}
                       />
                     </HStack>
-
-                    {captureResult && (
-                      <Banner
-                        status={
-                          captureResult.result === "PASS_ZERO_BAC" ? "success" : "error"
-                        }
-                        title={`Recorded: ${BA_RESULT_LABELS[captureResult.result]} (${captureResult.bac_mg_per_100ml} mg/100mL)`}
-                        description={`Checked at ${formatIstTimestamp(captureResult.checked_at)}${captureResult.auto_suspended_access ? " · Subject auto-suspended!" : ""}`}
-                      />
-                    )}
 
                     <HStack gap={2} wrap="wrap">
                       {canRecordTests && edgeHw?.capabilities.adb_ba_enabled && (
@@ -488,7 +657,8 @@ export function BaGatePunchPopupDialog({
                             <VStack gap={0.5}>
                               <Text weight="semibold">{label}</Text>
                               <Text type="supporting" color="secondary">
-                                {punch.device_display_name} ({humanGateLabel(punch.gate_id)})
+                                {punch.device_display_name} (
+                                {humanGateLabel(punch.gate_id)})
                               </Text>
                             </VStack>
                           </TableCell>

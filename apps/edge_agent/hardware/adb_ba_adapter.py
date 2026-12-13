@@ -40,6 +40,10 @@ _END_OF_CHAIN = 0xFFFFFFFE
 _MODEL_TOKEN_RE = re.compile(r"\bmodel:([^\s]+)")
 _BATTERY_LEVEL_RE = re.compile(r"level:\s*(\d+)")
 _CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
+_XLS_STAT_RE = re.compile(r"XLS_STAT:([^\r\n]+)")
+_APK_VERSION_RE = re.compile(r"versionCode=(\d+)")
+_SAFE_ADB_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
+_COMPANION_APK_VERSION_CODE = 2
 
 
 class AdbValidationError(ValueError):
@@ -550,8 +554,23 @@ class WorkstationAdbBreathalyzerAdapter:
         self._last_reading_at: datetime | None = None
         self._last_clock_offset_sec: float = 0.0
         self._last_roster_sha256: dict[str, str] = {}
+        self._last_xls_stat_by_serial: dict[str, str] = {}
         self._cleaned_dummy_serials: set[str] = set()
         self._companion_checked_serials: set[str] = set()
+        self._overlay_started_serials: set[str] = set()
+
+    def get_last_xls_stat(self, serial: str) -> str | None:
+        """Return latest observed mtime/size signature for /sdcard/user/test_record.xls."""
+        return self._last_xls_stat_by_serial.get(serial)
+
+    def invalidate_device_session_caches(self, serial: str | None = None) -> None:
+        """Reset per-device roster/overlay caches on disconnect or configuration change."""
+        if serial is None:
+            self._last_roster_sha256.clear()
+            self._overlay_started_serials.clear()
+            return
+        self._last_roster_sha256.pop(serial, None)
+        self._overlay_started_serials.discard(serial)
 
     @property
     def enabled(self) -> bool:
@@ -622,7 +641,8 @@ class WorkstationAdbBreathalyzerAdapter:
         clock_offset_sec: float | None = None
 
         probe_cmd = (
-            "stat -c '%Y %s' /sdcard/user/test_record.xls 2>/dev/null || echo 'NO_STAT'; "
+            "echo 'XLS_STAT:'$(stat -c '%Y_%s' /sdcard/user/test_record.xls 2>/dev/null "
+            "|| echo 'NO_STAT'); "
             "dumpsys battery 2>/dev/null | grep -E 'level:|AC powered:|USB powered:'; "
             "echo 'CLK:'$(date '+%Y-%m-%d %H:%M:%S')"
         )
@@ -633,6 +653,9 @@ class WorkstationAdbBreathalyzerAdapter:
             )
             if rc2 == 0:
                 probe_text = probe_out.decode("utf-8", errors="replace")
+                xls_match = _XLS_STAT_RE.search(probe_text)
+                if xls_match:
+                    self._last_xls_stat_by_serial[serial] = xls_match.group(1).strip()
                 lvl_match = _BATTERY_LEVEL_RE.search(probe_text)
                 if lvl_match:
                     battery_level = int(lvl_match.group(1))
@@ -766,6 +789,7 @@ class WorkstationAdbBreathalyzerAdapter:
         *,
         roster_items: list[dict[str, Any]],
         has_armed_session: bool = False,
+        armed_session: dict[str, Any] | None = None,
         gate_id: str | None = None,
         workstation_code: str | None = None,
         has_more: bool = False,
@@ -776,7 +800,8 @@ class WorkstationAdbBreathalyzerAdapter:
             return
         norm_serial = validate_adb_serial(serial)
         await self.ensure_reverse_tunnel(norm_serial)
-        if not has_armed_session:
+        is_armed = has_armed_session or (armed_session is not None)
+        if not is_armed:
             await self.clear_stale_session_files(norm_serial, force=False)
         body: dict[str, Any] = {
             "items": roster_items,
@@ -784,6 +809,7 @@ class WorkstationAdbBreathalyzerAdapter:
             "workstation_code": workstation_code,
             "has_more": has_more,
             "total_count": total_count if total_count is not None else len(roster_items),
+            "armed_session": armed_session,
         }
         digest = hashlib.sha256(
             json.dumps(body, sort_keys=True, ensure_ascii=True).encode("utf-8")
@@ -798,20 +824,36 @@ class WorkstationAdbBreathalyzerAdapter:
         if ok:
             self._last_roster_sha256[norm_serial] = digest
 
+    async def _grant_companion_overlay_permissions(self, norm_serial: str) -> None:
+        """Grant SYSTEM_ALERT_WINDOW and storage permissions silently over ADB."""
+        perm_cmd = (
+            "appops set com.afs.breathcapsule SYSTEM_ALERT_WINDOW allow 2>/dev/null || true; "
+            "pm grant com.afs.breathcapsule android.permission.READ_EXTERNAL_STORAGE "
+            "2>/dev/null || true; "
+            "pm grant com.afs.breathcapsule android.permission.WRITE_EXTERNAL_STORAGE "
+            "2>/dev/null || true"
+        )
+        with suppress(AdbCommandError):
+            await self._runner.run(
+                ["-s", norm_serial, "shell", "sh", "-c", perm_cmd],
+                timeout_sec=self._timeout_sec,
+            )
+
     async def ensure_companion_apk_installed(
         self,
         serial: str,
         apk_path: Path,
     ) -> bool:
-        """Install companion BA punch-picker APK onto Android SC806 once if absent."""
+        """Install or upgrade companion BA floating overlay APK onto Android SC806."""
         if not self._enabled or not await asyncio.to_thread(apk_path.is_file):
             return False
         norm_serial = validate_adb_serial(serial)
         if norm_serial in self._companion_checked_serials:
             return True
         pm_probe_cmd = (
-            "/system/bin/pm path com.afs.breathcapsule 2>/dev/null "
-            "|| pm path com.afs.breathcapsule 2>/dev/null"
+            "(/system/bin/pm path com.afs.breathcapsule 2>/dev/null "
+            "|| pm path com.afs.breathcapsule 2>/dev/null) && "
+            "(dumpsys package com.afs.breathcapsule 2>/dev/null | grep -m1 versionCode= || true)"
         )
         with suppress(AdbCommandError):
             rc, out_b, _ = await self._runner.run(
@@ -823,16 +865,35 @@ class WorkstationAdbBreathalyzerAdapter:
                 ],
                 timeout_sec=self._timeout_sec,
             )
-            if rc == 0 and b"package:" in out_b:
+            out_txt = out_b.decode("utf-8", errors="replace")
+            ver_match = _APK_VERSION_RE.search(out_txt)
+            installed_ver = int(ver_match.group(1)) if ver_match else 0
+            if rc == 0 and "package:" in out_txt and installed_ver >= _COMPANION_APK_VERSION_CODE:
+                await self._grant_companion_overlay_permissions(norm_serial)
                 self._companion_checked_serials.add(norm_serial)
                 return True
             install_rc, _, err_b = await self._runner.run(
                 ["-s", norm_serial, "install", "-r", "-g", str(apk_path)],
                 timeout_sec=max(self._timeout_sec, 30.0),
             )
+            if install_rc != 0 and "package:" in out_txt:
+                await self._runner.run(
+                    ["-s", norm_serial, "uninstall", "com.afs.breathcapsule"],
+                    timeout_sec=max(self._timeout_sec, 15.0),
+                )
+                install_rc, _, err_b = await self._runner.run(
+                    ["-s", norm_serial, "install", "-g", str(apk_path)],
+                    timeout_sec=max(self._timeout_sec, 30.0),
+                )
             if install_rc == 0:
+                await self._grant_companion_overlay_permissions(norm_serial)
                 self._companion_checked_serials.add(norm_serial)
-                _logger.info("adb_ba_companion_apk_installed", serial=norm_serial)
+                self._overlay_started_serials.discard(norm_serial)
+                _logger.info(
+                    "adb_ba_companion_apk_installed",
+                    serial=norm_serial,
+                    version_code=_COMPANION_APK_VERSION_CODE,
+                )
                 return True
             _logger.warning(
                 "adb_ba_companion_apk_install_failed",
@@ -841,68 +902,106 @@ class WorkstationAdbBreathalyzerAdapter:
             )
         return False
 
+    async def ensure_floating_overlay_running(
+        self,
+        serial: str,
+        *,
+        gate_id: str,
+        workstation_code: str,
+        auto_expand: bool = False,
+    ) -> None:
+        """Start the floating BR overlay service on SC806 without leaving the BR screen."""
+        if not self._enabled:
+            return
+        norm_serial = validate_adb_serial(serial)
+        safe_gate = (
+            gate_id.strip().upper()
+            if _SAFE_ADB_TOKEN_RE.fullmatch(gate_id.strip())
+            else "G2_MAIN"
+        )
+        safe_wks = (
+            workstation_code.strip().upper()
+            if _SAFE_ADB_TOKEN_RE.fullmatch(workstation_code.strip())
+            else "WKS-GATE"
+        )
+        expand_str = "true" if auto_expand else "false"
+        svc_cmd = (
+            "am start-foreground-service -n com.afs.breathcapsule/.FloatingBaOverlayService "
+            f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
+            f"--ez auto_expand {expand_str} 2>/dev/null || "
+            "am startservice -n com.afs.breathcapsule/.FloatingBaOverlayService "
+            f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
+            f"--ez auto_expand {expand_str}"
+        )
+        with suppress(AdbCommandError):
+            rc, _, _ = await self._runner.run(
+                ["-s", norm_serial, "shell", "sh", "-c", svc_cmd],
+                timeout_sec=self._timeout_sec,
+            )
+            if rc == 0:
+                self._overlay_started_serials.add(norm_serial)
+
     async def trigger_device_popup(
         self,
         serial: str,
         *,
         gate_id: str,
         workstation_code: str,
-        auto_open: bool = True,
+        auto_open: bool = False,
         roster_count: int = 0,
+        armed_session: dict[str, Any] | None = None,
+        event_note: str | None = None,
     ) -> None:
-        """Notify and optionally foreground com.afs.breathcapsule punch popup on SC806."""
+        """Sync floating overlay service inside BR and optionally expand popup card."""
         if not self._enabled:
             return
         norm_serial = validate_adb_serial(serial)
-        with suppress(AdbCommandError):
-            await self._runner.run(
-                [
-                    "-s",
-                    norm_serial,
-                    "shell",
-                    "am",
-                    "broadcast",
-                    "-a",
-                    "com.afs.breathcapsule.ACTION_ROSTER_UPDATED",
-                    "-p",
-                    "com.afs.breathcapsule",
-                    "--es",
-                    "gate_id",
-                    gate_id,
-                    "--es",
-                    "workstation_code",
-                    workstation_code,
-                    "--ei",
-                    "roster_count",
-                    str(roster_count),
-                ],
-                timeout_sec=self._timeout_sec,
+        if norm_serial not in self._overlay_started_serials or auto_open:
+            await self.ensure_floating_overlay_running(
+                norm_serial,
+                gate_id=gate_id,
+                workstation_code=workstation_code,
+                auto_expand=auto_open,
             )
-        if auto_open:
-            with suppress(AdbCommandError):
-                await self._runner.run(
-                    [
-                        "-s",
-                        norm_serial,
-                        "shell",
-                        "am",
-                        "start",
-                        "-n",
-                        "com.afs.breathcapsule/.PunchPopupActivity",
-                        "-f",
-                        "0x30000000",
-                        "--es",
-                        "gate_id",
-                        gate_id,
-                        "--es",
-                        "workstation_code",
-                        workstation_code,
-                        "--ez",
-                        "auto_popup",
-                        "true",
-                    ],
-                    timeout_sec=self._timeout_sec,
-                )
+        cmd_args: list[str] = [
+            "-s",
+            norm_serial,
+            "shell",
+            "am",
+            "broadcast",
+            "-a",
+            "com.afs.breathcapsule.ACTION_ROSTER_UPDATED",
+            "-p",
+            "com.afs.breathcapsule",
+            "--es",
+            "gate_id",
+            gate_id,
+            "--es",
+            "workstation_code",
+            workstation_code,
+            "--ei",
+            "roster_count",
+            str(roster_count),
+            "--ez",
+            "auto_expand",
+            "true" if auto_open else "false",
+            "--ez",
+            "armed_active",
+            "true" if armed_session is not None else "false",
+        ]
+        if armed_session is not None:
+            emp_name = str(armed_session.get("employee_name") or "").strip()
+            pass_code = str(
+                armed_session.get("display_pass_code") or armed_session.get("employee_id") or ""
+            ).strip()
+            if emp_name:
+                cmd_args.extend(["--es", "armed_employee_name", emp_name[:80]])
+            if pass_code:
+                cmd_args.extend(["--es", "armed_pass_code", pass_code[:40]])
+        if event_note and event_note.strip():
+            cmd_args.extend(["--es", "event_note", event_note.strip()[:180]])
+        with suppress(AdbCommandError):
+            await self._runner.run(cmd_args, timeout_sec=self._timeout_sec)
 
     async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
         """Pull and parse SC806 /sdcard/user/test_record.xls via exec-out."""

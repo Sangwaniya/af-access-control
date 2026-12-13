@@ -1361,6 +1361,7 @@ export interface EdgeAnprCameraHealth {
 export interface EdgeHardwareCapabilitiesResponse {
   workstation_code: string;
   assigned_gate_id: string;
+  ba_gate_id?: string | null;
   operating_mode: EdgeOperatingMode;
   qr_reader_enabled: boolean;
   qr_serial_device_path: string | null;
@@ -1370,6 +1371,16 @@ export interface EdgeHardwareCapabilitiesResponse {
   adb_device_model: string | null;
   anpr_enabled: boolean;
   anpr_cameras: EdgeAnprCameraHealth[];
+}
+
+export interface WorkstationBaConfigResponse {
+  workstation_code: string;
+  assigned_gate_id: string;
+  ba_gate_id: string;
+  armed_active: boolean;
+  armed_employee_name: string | null;
+  armed_pass_code: string | null;
+  armed_identity_id: string | null;
 }
 
 export interface LocalQrDecodeResponse {
@@ -1421,6 +1432,11 @@ export interface EdgeHardwareLiveEvent {
   adb_ba_status: AdbBreathalyzerStatusResponse | null;
   ba_check_result: BreathalyzerCheckResponse | null;
   anpr_decision: AnprGateDecisionResponse | null;
+  ba_gate_id?: string | null;
+  ba_armed_active?: boolean | null;
+  ba_armed_name?: string | null;
+  ba_armed_pass_code?: string | null;
+  ba_event_note?: string | null;
 }
 
 export type BackupSnapshotStatus =

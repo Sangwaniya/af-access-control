@@ -8,6 +8,7 @@ import hmac
 import json
 import os
 import shutil
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -188,11 +189,16 @@ class EdgeSyncWorker:
         self._adb_ba_adapter = adb_ba_adapter
         self._hw_bus = hardware_event_bus
         self._armed_ba_active = False
+        self._armed_session: dict[str, Any] | None = None
+        self._active_ba_gate_id: str | None = None
         self._core_recent_punches: list[RecentFrtPunchItem] = []
         self._core_recent_punches_total: int = 0
         self._core_recent_punches_has_more: bool = False
+        self._core_recent_punches_gate: str | None = None
         self._last_adb_state_key: tuple[EdgeHardwareDeviceState, str | None] | None = None
         self._last_popup_key: tuple[str, str | None] | None = None
+        self._last_synced_gate_on_device: str | None = None
+        self._xls_activity_handler: Callable[[str, str], Awaitable[None]] | None = None
         self._companion_apk_path = (
             Path(__file__).resolve().parent / "assets" / "afs_breathcapsule.apk"
         )
@@ -205,9 +211,44 @@ class EdgeSyncWorker:
         )
         self._active_software_version = self._load_persisted_software_version()
 
-    def set_armed_ba_session(self, active: bool) -> None:
+    def set_armed_ba_session(
+        self,
+        active: bool,
+        armed_session: dict[str, Any] | None = None,
+    ) -> None:
         """Track whether SC806 currently holds an active user-armed BA session."""
         self._armed_ba_active = active
+        self._armed_session = armed_session if active else None
+
+    def set_xls_activity_handler(
+        self,
+        handler: Callable[[str, str], Awaitable[None]] | None,
+    ) -> None:
+        """Register callback invoked when SC806 test_record.xls stat is observed."""
+        self._xls_activity_handler = handler
+
+    async def get_active_ba_gate_id(self) -> str:
+        """Return persisted workstation BA gate ID, defaulting to ASSIGNED_GATE_ID."""
+        if self._active_ba_gate_id is None:
+            self._active_ba_gate_id = await self._store.get_ba_gate_id(
+                self._settings.ASSIGNED_GATE_ID
+            )
+        return self._active_ba_gate_id
+
+    async def set_active_ba_gate_id(self, gate_id: str) -> str:
+        """Persist a new BA gate for this workstation and invalidate cached gate punches."""
+        normalized = await self._store.set_ba_gate_id(gate_id)
+        changed = self._active_ba_gate_id != normalized
+        self._active_ba_gate_id = normalized
+        if changed or self._core_recent_punches_gate != normalized:
+            self._core_recent_punches = []
+            self._core_recent_punches_total = 0
+            self._core_recent_punches_has_more = False
+            self._core_recent_punches_gate = None
+            self._last_popup_key = None
+            if self._adb_ba_adapter is not None:
+                self._adb_ba_adapter.invalidate_device_session_caches(None)
+        return normalized
 
     @staticmethod
     def _is_entry_punch(item: RecentFrtPunchItem) -> bool:
@@ -257,6 +298,7 @@ class EdgeSyncWorker:
         refresh_from_core: bool = False,
     ) -> RecentFrtPunchesResponse:
         """Return paginated, gate-filtered recent FRT punches across Core + local Island."""
+        active_ba_gate = await self.get_active_ba_gate_id()
         normalized_gate = (
             gate_id.strip().upper()
             if gate_id and gate_id.strip()
@@ -269,26 +311,25 @@ class EdgeSyncWorker:
             entry_only=entry_only,
         )
 
-        core_items = list(self._core_recent_punches)
-        core_total_hint = (
-            self._core_recent_punches_total
-            if (
-                normalized_gate in {None, self._settings.ASSIGNED_GATE_ID}
-                and len(core_items) > 0
-            )
-            else 0
+        effective_cache_gate = normalized_gate or active_ba_gate
+        cache_matches_gate = (
+            self._core_recent_punches_gate == effective_cache_gate
+            and len(self._core_recent_punches) > 0
         )
+        core_items = list(self._core_recent_punches) if cache_matches_gate else []
+        core_total_hint = self._core_recent_punches_total if cache_matches_gate else 0
         core_has_more_hint = False
 
-        needs_core_fetch = refresh_from_core or (
-            normalized_gate is not None
-            and normalized_gate != self._settings.ASSIGNED_GATE_ID
-        ) or ((offset + limit) > len(core_items) and self._core_recent_punches_has_more)
+        needs_core_fetch = (
+            refresh_from_core
+            or not cache_matches_gate
+            or ((offset + limit) > len(core_items) and self._core_recent_punches_has_more)
+        )
 
         if needs_core_fetch:
             fetched = await self._fetch_core_recent_punches(
                 gate_id=normalized_gate,
-                limit=min(max(offset + limit, 10), 100),
+                limit=min(max(offset + limit, 10), 500),
                 offset=0,
                 entry_only=entry_only,
             )
@@ -296,10 +337,11 @@ class EdgeSyncWorker:
                 core_items = list(fetched.items)
                 core_total_hint = fetched.total_count
                 core_has_more_hint = fetched.has_more
-                if normalized_gate in {None, self._settings.ASSIGNED_GATE_ID}:
+                if normalized_gate in {None, active_ba_gate}:
                     self._core_recent_punches = list(fetched.items)
                     self._core_recent_punches_total = fetched.total_count
                     self._core_recent_punches_has_more = fetched.has_more
+                    self._core_recent_punches_gate = effective_cache_gate
 
         filtered_core = [
             item
@@ -357,6 +399,7 @@ class EdgeSyncWorker:
         return None
 
     async def _pull_recent_punches(self, client: httpx.AsyncClient) -> None:
+        active_gate = await self.get_active_ba_gate_id()
         with suppress(Exception):
             resp = await client.get(
                 "/api/v1/edge-sync/recent-punches",
@@ -364,7 +407,7 @@ class EdgeSyncWorker:
                 params={
                     "limit": 50,
                     "offset": 0,
-                    "gate_id": self._settings.ASSIGNED_GATE_ID,
+                    "gate_id": active_gate,
                     "entry_only": True,
                 },
             )
@@ -373,10 +416,12 @@ class EdgeSyncWorker:
                 self._core_recent_punches = list(parsed.items)
                 self._core_recent_punches_total = parsed.total_count
                 self._core_recent_punches_has_more = parsed.has_more
+                self._core_recent_punches_gate = active_gate
 
-    def _publish_adb_status_if_changed(
+    async def _publish_adb_status_if_changed(
         self,
         adb_health: AdbBreathalyzerStatusResponse | None,
+        active_ba_gate: str,
     ) -> bool:
         if adb_health is None:
             return False
@@ -384,15 +429,28 @@ class EdgeSyncWorker:
         changed = self._last_adb_state_key != next_key
         if changed:
             self._last_adb_state_key = next_key
+            if (
+                adb_health.state is not EdgeHardwareDeviceState.CONNECTED_READY
+                and self._adb_ba_adapter is not None
+            ):
+                self._adb_ba_adapter.invalidate_device_session_caches(None)
+                self._last_synced_gate_on_device = None
             if self._hw_bus is not None:
                 self._hw_bus.publish(
                     EdgeHardwareLiveEvent(
                         event_id=uuid4(),
                         event_kind=EdgeHardwareEventKind.ADB_BA_STATUS_CHANGED,
                         workstation_code=self._settings.WORKSTATION_CODE,
-                        gate_id=self._settings.ASSIGNED_GATE_ID,
+                        gate_id=active_ba_gate,
                         emitted_at=datetime.now(UTC),
                         adb_ba_status=adb_health,
+                        ba_gate_id=active_ba_gate,
+                        ba_armed_active=self._armed_ba_active,
+                        ba_armed_name=(
+                            str(self._armed_session.get("employee_name"))
+                            if self._armed_session
+                            else None
+                        ),
                     )
                 )
         return changed and adb_health.state is EdgeHardwareDeviceState.CONNECTED_READY
@@ -401,7 +459,8 @@ class EdgeSyncWorker:
         self,
         adb_health: AdbBreathalyzerStatusResponse | None,
     ) -> None:
-        just_connected = self._publish_adb_status_if_changed(adb_health)
+        active_gate = await self.get_active_ba_gate_id()
+        just_connected = await self._publish_adb_status_if_changed(adb_health, active_gate)
         if (
             self._adb_ba_adapter is None
             or adb_health is None
@@ -414,11 +473,11 @@ class EdgeSyncWorker:
             self._companion_apk_path,
         )
         page = await self.list_recent_punches_page(
-            gate_id=self._settings.ASSIGNED_GATE_ID,
+            gate_id=active_gate,
             limit=10,
             offset=0,
             entry_only=True,
-            refresh_from_core=False,
+            refresh_from_core=just_connected or self._core_recent_punches_gate != active_gate,
         )
         roster_items: list[dict[str, Any]] = []
         for p in page.items:
@@ -441,30 +500,39 @@ class EdgeSyncWorker:
             adb_health.device_serial,
             roster_items=roster_items,
             has_armed_session=self._armed_ba_active,
-            gate_id=self._settings.ASSIGNED_GATE_ID,
+            armed_session=self._armed_session,
+            gate_id=active_gate,
             workstation_code=self._settings.WORKSTATION_CODE,
             has_more=page.has_more,
             total_count=page.total_count,
         )
         top_tx_key = str(page.items[0].tx_id) if page.items else None
         popup_key = (adb_health.device_serial, top_tx_key)
+        gate_changed = self._last_synced_gate_on_device != active_gate
         punch_arrived = (
             self._last_popup_key is not None
             and top_tx_key is not None
             and self._last_popup_key != popup_key
         )
-        if just_connected or punch_arrived:
+        if just_connected or gate_changed or punch_arrived:
             self._last_popup_key = popup_key
-            if not self._armed_ba_active:
-                await self._adb_ba_adapter.trigger_device_popup(
-                    adb_health.device_serial,
-                    gate_id=self._settings.ASSIGNED_GATE_ID,
-                    workstation_code=self._settings.WORKSTATION_CODE,
-                    auto_open=True,
-                    roster_count=len(roster_items),
-                )
+            self._last_synced_gate_on_device = active_gate
+            await self._adb_ba_adapter.trigger_device_popup(
+                adb_health.device_serial,
+                gate_id=active_gate,
+                workstation_code=self._settings.WORKSTATION_CODE,
+                auto_open=False,
+                roster_count=len(roster_items),
+                armed_session=self._armed_session,
+            )
         elif self._last_popup_key is None:
             self._last_popup_key = popup_key
+            self._last_synced_gate_on_device = active_gate
+
+        if self._xls_activity_handler is not None:
+            xls_stat = self._adb_ba_adapter.get_last_xls_stat(adb_health.device_serial)
+            if xls_stat is not None:
+                await self._xls_activity_handler(adb_health.device_serial, xls_stat)
 
     async def poll_adb_ba_status_and_sync(self) -> AdbBreathalyzerStatusResponse | None:
         """Probe ADB BA connectivity rapidly and push gate roster when ready."""
@@ -901,7 +969,7 @@ class EdgeSyncWorker:
             with suppress(Exception):
                 await self.poll_adb_ba_status_and_sync()
             try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=2.5)
+                await asyncio.wait_for(self._stop_event.wait(), timeout=1.5)
             except TimeoutError:
                 continue
 

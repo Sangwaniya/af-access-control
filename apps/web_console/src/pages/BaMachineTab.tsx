@@ -35,6 +35,7 @@ import {
   type EdgeHardwareEndpoint,
 } from "../api/client";
 import {
+  ALL_ASSIGNABLE_GATES,
   STATION_GATES,
   type AdbBreathalyzerStatusResponse,
   type BreathalyzerCheckLogItem,
@@ -46,6 +47,7 @@ import {
   type RecentFrtPunchItem,
   type RecentFrtPunchesResponse,
   type VisitorPassResponse,
+  type WorkstationBaConfigResponse,
 } from "../api/types";
 import { BaGatePunchPopupDialog } from "../components/BaGatePunchPopupDialog";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
@@ -96,6 +98,8 @@ export function BaMachineTab({
   const [adbStatus, setAdbStatus] =
     useState<AdbBreathalyzerStatusResponse | null>(null);
   const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
+  const [configuredBaGate, setConfiguredBaGate] = useState<string>("G2_MAIN");
+  const [savingBaGate, setSavingBaGate] = useState(false);
   const [armedLabel, setArmedLabel] = useState<string | null>(null);
   const [recentPunches, setRecentPunches] = useState<RecentFrtPunchItem[]>([]);
   const [recentHasMore, setRecentHasMore] = useState(false);
@@ -154,14 +158,19 @@ export function BaMachineTab({
     setErrorMsg(null);
     try {
       const hw = await fetchEdgeHardwareCapabilities(token);
-      const effectiveGate = hw?.capabilities.assigned_gate_id || baGateId;
-      if (
-        hw?.capabilities.assigned_gate_id &&
-        STATION_GATES.includes(
-          hw.capabilities.assigned_gate_id as (typeof STATION_GATES)[number]
-        )
-      ) {
-        setBaGateId(hw.capabilities.assigned_gate_id);
+      const effectiveGate =
+        hw?.capabilities.ba_gate_id ||
+        hw?.capabilities.assigned_gate_id ||
+        baGateId;
+      if (effectiveGate) {
+        setConfiguredBaGate(effectiveGate);
+        if (
+          STATION_GATES.includes(
+            effectiveGate as (typeof STATION_GATES)[number]
+          )
+        ) {
+          setBaGateId(effectiveGate);
+        }
       }
       const [reg, punchesResp, visitors] = await Promise.all([
         apiRequest<BreathalyzerRegisterResponse>("/api/v1/visitors/ba-checks", {
@@ -231,6 +240,35 @@ export function BaMachineTab({
       }
 
       if (hw?.capabilities.adb_ba_enabled) {
+        void edgeHardwareRequest<WorkstationBaConfigResponse>(
+          hw.baseUrl,
+          "/api/v1/edge/hardware/ba/config",
+          { token }
+        )
+          .then((cfg) => {
+            if (cfg?.ba_gate_id) {
+              setConfiguredBaGate(cfg.ba_gate_id);
+              if (
+                STATION_GATES.includes(
+                  cfg.ba_gate_id as (typeof STATION_GATES)[number]
+                )
+              ) {
+                setBaGateId(cfg.ba_gate_id);
+              }
+            }
+            if (cfg?.armed_active && cfg.armed_employee_name) {
+              setArmedLabel(
+                cfg.armed_pass_code
+                  ? `${cfg.armed_employee_name} (${cfg.armed_pass_code})`
+                  : cfg.armed_employee_name
+              );
+            } else if (cfg) {
+              setArmedLabel(null);
+            }
+          })
+          .catch(() => {
+            // Optional config endpoint in mock test harnesses
+          });
         try {
           const baStatus =
             await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
@@ -305,25 +343,58 @@ export function BaMachineTab({
           const parsedEvt = JSON.parse(
             String(msgEvent.data)
           ) as EdgeHardwareLiveEvent;
-          if (
-            parsedEvt.event_kind === "ADB_BA_STATUS_CHANGED" &&
-            parsedEvt.adb_ba_status
-          ) {
-            setAdbStatus(parsedEvt.adb_ba_status);
-            if (parsedEvt.adb_ba_status.state === "CONNECTED_READY") {
-              const devKey = parsedEvt.adb_ba_status.device_serial ?? "USB";
-              if (autoPopupKeyRef.current !== devKey) {
-                autoPopupKeyRef.current = devKey;
-                setPunchPopupOpen(true);
+          if (parsedEvt.event_kind === "ADB_BA_STATUS_CHANGED") {
+            if (parsedEvt.adb_ba_status) {
+              setAdbStatus(parsedEvt.adb_ba_status);
+              if (parsedEvt.adb_ba_status.state === "CONNECTED_READY") {
+                const devKey = parsedEvt.adb_ba_status.device_serial ?? "USB";
+                if (autoPopupKeyRef.current !== devKey) {
+                  autoPopupKeyRef.current = devKey;
+                  setPunchPopupOpen(true);
+                }
+              } else {
+                autoPopupKeyRef.current = null;
               }
-            } else {
-              autoPopupKeyRef.current = null;
+            }
+            if (parsedEvt.ba_gate_id) {
+              setConfiguredBaGate(parsedEvt.ba_gate_id);
+              if (
+                STATION_GATES.includes(
+                  parsedEvt.ba_gate_id as (typeof STATION_GATES)[number]
+                )
+              ) {
+                setBaGateId(parsedEvt.ba_gate_id);
+              }
+            }
+            if (parsedEvt.ba_armed_active === true && parsedEvt.ba_armed_name) {
+              setArmedLabel(
+                parsedEvt.ba_armed_pass_code
+                  ? `${parsedEvt.ba_armed_name} (${parsedEvt.ba_armed_pass_code})`
+                  : parsedEvt.ba_armed_name
+              );
+            } else if (parsedEvt.ba_armed_active === false) {
+              setArmedLabel(null);
+              setBaIdentityId("");
+              setBaVisitorPassId("");
+            }
+            if (
+              parsedEvt.ba_event_note &&
+              parsedEvt.ba_event_note.toLowerCase().includes("without")
+            ) {
+              setWarningMsg(parsedEvt.ba_event_note);
             }
           } else if (
             parsedEvt.event_kind === "ADB_BA_CHECK_CAPTURED" &&
             parsedEvt.ba_check_result
           ) {
             setLastBaResult(parsedEvt.ba_check_result);
+            setArmedLabel(null);
+            setBaIdentityId("");
+            setBaVisitorPassId("");
+            setBaNotes("");
+            if (parsedEvt.ba_event_note) {
+              setStatusMsg(parsedEvt.ba_event_note);
+            }
             void loadRegisterOnly();
           }
         } catch {
@@ -362,8 +433,113 @@ export function BaMachineTab({
     }
   }
 
+  async function reloadRecentForGate(targetGate: string) {
+    try {
+      const resp = edgeHw
+        ? await edgeHardwareRequest<RecentFrtPunchesResponse>(
+            edgeHw.baseUrl,
+            "/api/v1/edge/hardware/ba/recent-punches",
+            {
+              token,
+              params: {
+                gate_id: targetGate,
+                limit: 10,
+                offset: 0,
+                entry_only: true,
+                refresh: true,
+              },
+            }
+          )
+        : await apiRequest<RecentFrtPunchesResponse>(
+            "/api/v1/edge-sync/recent-punches",
+            {
+              token,
+              params: {
+                gate_id: targetGate,
+                limit: 10,
+                offset: 0,
+                entry_only: true,
+              },
+            }
+          );
+      const nextItems = resp.items ?? [];
+      setRecentPunches(nextItems);
+      setRecentHasMore(Boolean(resp.has_more));
+      setRecentTotalCount(resp.total_count ?? nextItems.length);
+    } catch {
+      // Keep current list on transient error
+    }
+  }
+
+  async function handleChangeWorkstationBaGate(nextGate: string) {
+    const cleanGate = nextGate.trim().toUpperCase();
+    if (!cleanGate) return;
+    setConfiguredBaGate(cleanGate);
+    if (STATION_GATES.includes(cleanGate as (typeof STATION_GATES)[number])) {
+      setBaGateId(cleanGate);
+    }
+    setErrorMsg(null);
+    setStatusMsg(null);
+    if (!edgeHw) {
+      await reloadRecentForGate(cleanGate);
+      return;
+    }
+    setSavingBaGate(true);
+    try {
+      const cfg = await edgeHardwareRequest<WorkstationBaConfigResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/config",
+        {
+          method: "PUT",
+          token,
+          body: { gate_id: cleanGate },
+        }
+      );
+      const effective = cfg.ba_gate_id || cleanGate;
+      setConfiguredBaGate(effective);
+      if (STATION_GATES.includes(effective as (typeof STATION_GATES)[number])) {
+        setBaGateId(effective);
+      }
+      await reloadRecentForGate(effective);
+      setStatusMsg(
+        `Configured BA workstation gate to ${humanGateLabel(effective)} and pushed to connected SC806.`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Failed to update BA gate on workstation")
+      );
+    } finally {
+      setSavingBaGate(false);
+    }
+  }
+
+  async function handleClearArmed() {
+    setArmedLabel(null);
+    setBaIdentityId("");
+    setBaVisitorPassId("");
+    if (edgeHw?.capabilities.adb_ba_enabled) {
+      try {
+        await edgeHardwareRequest(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/clear-armed",
+          { method: "POST", token }
+        );
+        setStatusMsg(
+          "Armed subject cleared — select a user before taking next test."
+        );
+      } catch {
+        // Non-fatal
+      }
+    }
+  }
+
   async function handleFetchMoreRecent() {
-    const activeGate = edgeHw?.capabilities.assigned_gate_id || baGateId || "G2_MAIN";
+    const activeGate =
+      configuredBaGate ||
+      edgeHw?.capabilities.ba_gate_id ||
+      edgeHw?.capabilities.assigned_gate_id ||
+      baGateId ||
+      "G2_MAIN";
     setFetchingMoreRecent(true);
     setErrorMsg(null);
     try {
@@ -502,13 +678,17 @@ export function BaMachineTab({
       );
       setBaBacValue(res.bac_mg_per_100ml);
       setLastBaResult(res);
+      setArmedLabel(null);
+      setBaIdentityId("");
+      setBaVisitorPassId("");
+      setBaNotes("");
       if (res.auto_suspended_access) {
         setWarningMsg(
-          `USB ADB BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Access auto-SUSPENDED and pushed to gates!`
+          `USB ADB BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Access auto-SUSPENDED and pushed to gates! Selection auto-cleared.`
         );
       } else {
         setStatusMsg(
-          `USB ADB BA Check cleared at ${humanGateLabel(res.gate_id)}: ${res.bac_mg_per_100ml} mg/100mL PASS.`
+          `USB ADB BA Check cleared at ${humanGateLabel(res.gate_id)}: ${res.bac_mg_per_100ml} mg/100mL PASS. Selection auto-cleared.`
         );
       }
       await loadRegisterOnly();
@@ -559,13 +739,16 @@ export function BaMachineTab({
       );
       setLastBaResult(res);
       setBaBacValue(res.bac_mg_per_100ml);
+      setArmedLabel(null);
+      setBaIdentityId("");
+      setBaVisitorPassId("");
       if (res.auto_suspended_access) {
         setWarningMsg(
-          `BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Subject auto-SUSPENDED and gate access revoked.`
+          `BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Subject auto-SUSPENDED and gate access revoked. Selection auto-cleared.`
         );
       } else {
         setStatusMsg(
-          `BA Check cleared at ${humanGateLabel(res.gate_id)}: 0.00 mg/100mL PASS.`
+          `BA Check cleared at ${humanGateLabel(res.gate_id)}: 0.00 mg/100mL PASS. Selection auto-cleared.`
         );
       }
       setBaNotes("");
@@ -732,7 +915,15 @@ export function BaMachineTab({
                 <Heading level={3}>Live BA Machine Console</Heading>
               </HStack>
               {armedLabel && (
-                <Badge variant="blue" label={`Armed: ${armedLabel}`} />
+                <HStack gap={1.5} vAlign="center">
+                  <Badge variant="blue" label={`Armed: ${armedLabel}`} />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Clear"
+                    onClick={() => void handleClearArmed()}
+                  />
+                </HStack>
               )}
             </HStack>
 
@@ -765,6 +956,21 @@ export function BaMachineTab({
                       />
                     )}
                   </HStack>
+                  {canRecordTests && (
+                    <Selector
+                      placement="below"
+                      label="Configured Gate for Connected BA Analyser"
+                      value={configuredBaGate}
+                      isDisabled={savingBaGate}
+                      onChange={(v) => {
+                        if (v) void handleChangeWorkstationBaGate(v);
+                      }}
+                      options={ALL_ASSIGNABLE_GATES.map((g) => ({
+                        label: humanGateLabel(g),
+                        value: g,
+                      }))}
+                    />
+                  )}
                 </VStack>
               </Card>
             )}
@@ -773,7 +979,7 @@ export function BaMachineTab({
               <VStack gap={2}>
                 <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                   <Text weight="semibold">
-                    Recent Punch-In Users ({humanGateLabel(edgeHw?.capabilities.assigned_gate_id || baGateId)}) — Showing {recentPunches.length}{recentTotalCount > recentPunches.length ? ` of ${recentTotalCount}` : ""}
+                    Recent Punch-In Users ({humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)}) — Showing {recentPunches.length}{recentTotalCount > recentPunches.length ? ` of ${recentTotalCount}` : ""}
                   </Text>
                   <HStack gap={1.5} wrap="wrap">
                     <Button
@@ -803,7 +1009,7 @@ export function BaMachineTab({
                 {recentPunches.length === 0 ? (
                   <Text type="supporting" color="secondary">
                     No recent FRT punch-in users queued at{" "}
-                    {humanGateLabel(edgeHw?.capabilities.assigned_gate_id || baGateId)} yet. Pick a subject below or scan at the gate FRT terminal.
+                    {humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)} yet. Pick a subject below or scan at the gate FRT terminal.
                   </Text>
                 ) : (
                   <HStack gap={1.5} wrap="wrap">
@@ -1243,9 +1449,23 @@ export function BaMachineTab({
         token={token}
         edgeHw={edgeHw}
         adbStatus={adbStatus}
-        assignedGateId={edgeHw?.capabilities.assigned_gate_id || baGateId}
+        assignedGateId={
+          configuredBaGate ||
+          edgeHw?.capabilities.ba_gate_id ||
+          edgeHw?.capabilities.assigned_gate_id ||
+          baGateId
+        }
         workstationCode={edgeHw?.capabilities.workstation_code}
         canRecordTests={canRecordTests}
+        onGateConfigured={(nextGate) => {
+          setConfiguredBaGate(nextGate);
+          if (
+            STATION_GATES.includes(nextGate as (typeof STATION_GATES)[number])
+          ) {
+            setBaGateId(nextGate);
+          }
+          void reloadRecentForGate(nextGate);
+        }}
         onArmedSubject={(punch, speechText) => {
           const displayName = punch.rank_or_title
             ? `${punch.rank_or_title} ${punch.full_name}`
@@ -1264,8 +1484,17 @@ export function BaMachineTab({
           setArmedLabel(`${displayName} (${punch.display_pass_code})`);
           setStatusMsg(speechText);
         }}
+        onClearedArmed={() => {
+          setArmedLabel(null);
+          setBaIdentityId("");
+          setBaVisitorPassId("");
+        }}
         onCapturedReading={(res) => {
           setLastBaResult(res);
+          setArmedLabel(null);
+          setBaIdentityId("");
+          setBaVisitorPassId("");
+          setBaNotes("");
           void loadRegisterOnly();
         }}
       />

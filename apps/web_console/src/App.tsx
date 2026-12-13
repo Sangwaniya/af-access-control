@@ -253,6 +253,7 @@ export function App() {
   const [globalEdgeHw, setGlobalEdgeHw] = useState<EdgeHardwareEndpoint | null>(null);
   const [globalAdbStatus, setGlobalAdbStatus] =
     useState<AdbBreathalyzerStatusResponse | null>(null);
+  const [globalBaGateId, setGlobalBaGateId] = useState<string>("G2_MAIN");
   const [globalBaPopupOpen, setGlobalBaPopupOpen] = useState(false);
   const globalAutoPopupKeyRef = useRef<string | null>(null);
 
@@ -341,6 +342,9 @@ export function App() {
         return;
       }
       setGlobalEdgeHw(hw);
+      setGlobalBaGateId(
+        hw.capabilities.ba_gate_id || hw.capabilities.assigned_gate_id
+      );
       try {
         const st = await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
           hw.baseUrl,
@@ -376,6 +380,9 @@ export function App() {
               parsed.adb_ba_status
             ) {
               setGlobalAdbStatus(parsed.adb_ba_status);
+              if (parsed.ba_gate_id) {
+                setGlobalBaGateId(parsed.ba_gate_id);
+              }
               if (parsed.adb_ba_status.state === "CONNECTED_READY") {
                 const devKey = parsed.adb_ba_status.device_serial ?? "USB";
                 if (
@@ -716,9 +723,14 @@ export function App() {
           token={token}
           edgeHw={globalEdgeHw}
           adbStatus={globalAdbStatus}
-          assignedGateId={globalEdgeHw.capabilities.assigned_gate_id}
+          assignedGateId={
+            globalBaGateId ||
+            globalEdgeHw.capabilities.ba_gate_id ||
+            globalEdgeHw.capabilities.assigned_gate_id
+          }
           workstationCode={globalEdgeHw.capabilities.workstation_code}
           canRecordTests={canOperateBaWorkstation}
+          onGateConfigured={(nextGate) => setGlobalBaGateId(nextGate)}
           onCapturedReading={() => {
             setRefreshSignal((prev) => prev + 1);
           }}

@@ -8,9 +8,11 @@ import android.content.IntentFilter;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
 import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
@@ -37,7 +39,6 @@ import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.net.HttpURLConnection;
 import java.net.URL;
-import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.HashSet;
@@ -51,6 +52,7 @@ public final class PunchPopupActivity extends Activity {
     private static final String ROSTER_FILE_PATH = "/sdcard/user/afs_roster.json";
     private static final String ACTIVE_SESSION_PATH = "/sdcard/user/afs_active_session.json";
     private static final int PAGE_SIZE = 10;
+    private static final int REQ_OVERLAY_PERMISSION = 4301;
 
     private static final class PunchUser {
         final String employeeId;
@@ -86,6 +88,7 @@ public final class PunchPopupActivity extends Activity {
     private TextView headerTitle;
     private TextView headerSubtitle;
     private TextView statusBanner;
+    private Button overlayPermBtn;
     private ListView listView;
     private Button fetchMoreBtn;
     private Button refreshBtn;
@@ -118,6 +121,10 @@ public final class PunchPopupActivity extends Activity {
         );
 
         applyIntentMetadata(getIntent());
+        if (tryStartFloatingOverlayAndExit(getIntent())) {
+            return;
+        }
+
         setContentView(buildContentView());
 
         if (!receiverRegistered) {
@@ -135,7 +142,18 @@ public final class PunchPopupActivity extends Activity {
         super.onNewIntent(intent);
         setIntent(intent);
         applyIntentMetadata(intent);
+        if (tryStartFloatingOverlayAndExit(intent)) {
+            return;
+        }
         loadPage(0, false);
+    }
+
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_OVERLAY_PERMISSION && Settings.canDrawOverlays(this)) {
+            tryStartFloatingOverlayAndExit(getIntent());
+        }
     }
 
     @Override
@@ -146,6 +164,23 @@ public final class PunchPopupActivity extends Activity {
         }
         executor.shutdownNow();
         super.onDestroy();
+    }
+
+    private boolean tryStartFloatingOverlayAndExit(Intent intent) {
+        if (!Settings.canDrawOverlays(this)) {
+            return false;
+        }
+        if (intent != null && intent.getBooleanExtra("fallback_activity", false)) {
+            return false;
+        }
+        Intent svc = new Intent(this, FloatingBaOverlayService.class);
+        svc.setAction(FloatingBaOverlayService.ACTION_EXPAND_POPUP);
+        svc.putExtra("gate_id", gateId);
+        svc.putExtra("workstation_code", workstationCode);
+        svc.putExtra("auto_expand", true);
+        RosterBroadcastReceiver.startServiceCompat(this, svc);
+        launchVendorBaAndFinish();
+        return true;
     }
 
     private void applyIntentMetadata(Intent intent) {
@@ -201,6 +236,24 @@ public final class PunchPopupActivity extends Activity {
         header.addView(headerSubtitle);
         root.addView(header);
 
+        overlayPermBtn = makeButton("Enable Floating Pop-up Inside BR", "#D97706", Color.WHITE);
+        overlayPermBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                Intent permIntent = new Intent(
+                        Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                        Uri.parse("package:" + getPackageName())
+                );
+                startActivityForResult(permIntent, REQ_OVERLAY_PERMISSION);
+            }
+        });
+        LinearLayout.LayoutParams permLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        permLp.topMargin = dp(8);
+        overlayPermBtn.setVisibility(Settings.canDrawOverlays(this) ? View.GONE : View.VISIBLE);
+        root.addView(overlayPermBtn, permLp);
+
         statusBanner = new TextView(this);
         statusBanner.setTextColor(Color.parseColor("#1E293B"));
         statusBanner.setBackgroundColor(Color.parseColor("#F1F5F9"));
@@ -228,7 +281,7 @@ public final class PunchPopupActivity extends Activity {
         });
         LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
-                dp(290)
+                dp(270)
         );
         listLp.topMargin = dp(8);
         root.addView(listView, listLp);
@@ -265,14 +318,14 @@ public final class PunchPopupActivity extends Activity {
         refLp.rightMargin = dp(6);
         footer.addView(refreshBtn, refLp);
 
-        closeBtn = makeButton("Open BA", "#0F766E", Color.WHITE);
+        closeBtn = makeButton("Close", "#334155", Color.WHITE);
         closeBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
                 launchVendorBaAndFinish();
             }
         });
-        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f);
+        LinearLayout.LayoutParams closeLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.9f);
         footer.addView(closeBtn, closeLp);
 
         root.addView(footer, footerLp);
@@ -331,8 +384,7 @@ public final class PunchPopupActivity extends Activity {
             String query = EDGE_BASE_URL
                     + "/api/essl/recent_punches?limit=" + PAGE_SIZE
                     + "&offset=" + offset
-                    + "&entry_only=true"
-                    + "&gate_id=" + URLEncoder.encode(gateId, "UTF-8");
+                    + "&entry_only=true&refresh=true";
             conn = (HttpURLConnection) new URL(query).openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(2500);
@@ -512,6 +564,7 @@ public final class PunchPopupActivity extends Activity {
             JSONObject sessionObj = new JSONObject();
             sessionObj.put("session_uid", "BS-" + System.currentTimeMillis() + "-" + user.employeeId);
             sessionObj.put("employee_id", user.employeeId);
+            sessionObj.put("display_pass_code", user.passCode);
             sessionObj.put("employee_name", user.employeeName);
             if (!user.identityId.isEmpty()) {
                 sessionObj.put("identity_id", user.identityId);

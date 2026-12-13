@@ -18,8 +18,8 @@ $UnalignedApk = Join-Path $OutBuild "unaligned.apk"
 $AlignedApk = Join-Path $OutBuild "aligned.apk"
 $FinalApk = Join-Path $RepoRoot "apps\edge_agent\assets\afs_breathcapsule.apk"
 
-Remove-Item -Recurse -Force $OutBuild -ErrorAction SilentlyContinue
-New-Item -ItemType Directory -Force -Path $ClsDir, $DexDir, (Split-Path -Parent $FinalApk) | Out-Null
+Remove-Item -Recurse -Force $ClsDir, $DexDir, $UnalignedApk, $AlignedApk -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $OutBuild, $ClsDir, $DexDir, (Split-Path -Parent $FinalApk) | Out-Null
 
 if (-not (Test-Path $Keystore)) {
     & keytool -genkeypair -v -keystore $Keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=AFS Sulur,O=IAF,C=IN" | Out-Null

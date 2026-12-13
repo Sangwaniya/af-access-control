@@ -211,6 +211,13 @@ _SCHEMA_SQL = (
         "CREATE INDEX IF NOT EXISTS ix_edge_outbox_status_occurred "
         "ON edge_outbox_queue (status, occurred_at, seq_id)"
     ),
+    """
+    CREATE TABLE IF NOT EXISTS workstation_local_config (
+        config_key TEXT PRIMARY KEY,
+        config_value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
 )
 
 
@@ -1149,7 +1156,7 @@ class EdgeStore:
         """Return newest ADMS FRT punches from local outbox for offline BA selection."""
         await self._ensure_initialized()
         normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
-        scan_limit = max((offset + limit) * 6, 80)
+        scan_limit = max((offset + limit) * 8, 200)
         async with self._lock:
             async with self._connect() as conn:
                 if normalized_gate is not None:
@@ -1638,3 +1645,52 @@ class EdgeStore:
                 )
                 rows = await cur.fetchall()
                 return [EdgeOutboxEventKind(str(r["event_kind"])) for r in rows]
+
+    async def get_local_config(self, config_key: str) -> str | None:
+        """Read a workstation-local runtime setting persisted in SQLite."""
+        await self._ensure_initialized()
+        cleaned_key = config_key.strip()
+        if not cleaned_key:
+            return None
+        async with self._lock:
+            async with self._connect() as conn:
+                cur = await conn.execute(
+                    "SELECT config_value FROM workstation_local_config WHERE config_key = ?",
+                    (cleaned_key,),
+                )
+                row = await cur.fetchone()
+                return str(row["config_value"]) if row is not None else None
+
+    async def set_local_config(self, config_key: str, config_value: str) -> None:
+        """Persist a workstation-local runtime setting atomically in SQLite."""
+        await self._ensure_initialized()
+        cleaned_key = config_key.strip()
+        now_iso = datetime.now(UTC).isoformat()
+        async with self._lock:
+            async with self._connect() as conn:
+                await conn.execute(
+                    """
+                    INSERT INTO workstation_local_config (config_key, config_value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(config_key) DO UPDATE SET
+                        config_value = excluded.config_value,
+                        updated_at = excluded.updated_at
+                    """,
+                    (cleaned_key, config_value, now_iso),
+                )
+                await conn.commit()
+
+    async def get_ba_gate_id(self, default_gate_id: str) -> str:
+        """Return configured BA analyzer gate ID or fall back to workstation default."""
+        configured = await self.get_local_config("ba_gate_id")
+        if configured and configured.strip():
+            return configured.strip().upper()
+        return default_gate_id.strip().upper()
+
+    async def set_ba_gate_id(self, gate_id: str) -> str:
+        """Persist configured gate ID for the workstation's connected BA analyzer."""
+        normalized = gate_id.strip().upper()
+        if not normalized:
+            raise ValueError("gate_id must not be blank")
+        await self.set_local_config("ba_gate_id", normalized)
+        return normalized
