@@ -16,6 +16,12 @@ import type { OperatorLoginResponse } from "../api/types";
 import type { ColorMode } from "../components/ConsoleProviders";
 import { formatOperatorError } from "../components/FeedbackBanner";
 import { MoonIcon, ShieldIcon, SunIcon } from "../components/Icons";
+import { HudFrame } from "../components/iaf/HudFrame";
+import { IafFooter } from "../components/iaf/IafFooter";
+import { JetScene } from "../components/iaf/JetScene";
+import { Reveal } from "../components/iaf/Reveal";
+import { TejasHeritageStrip } from "../components/iaf/TejasHeritageStrip";
+import { TricolourWipe } from "../components/iaf/TricolourWipe";
 
 interface LoginScreenProps {
   onLoginSuccess: (loginData: OperatorLoginResponse) => void;
@@ -61,78 +67,139 @@ export function LoginScreen({
   }
 
   return (
-    <Center padding={6} minHeight="100vh" role="main">
-      <VStack gap={4} width="100%" maxWidth={480}>
-        <VStack gap={2} hAlign="center">
-          <HStack gap={2} vAlign="center" wrap="wrap" hAlign="center">
-            <ShieldIcon width={28} height={28} />
-            {onToggleColorMode && (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={
-                  colorMode === "dark" ? (
-                    <SunIcon width={14} height={14} />
-                  ) : (
-                    <MoonIcon width={14} height={14} />
-                  )
-                }
-                label={colorMode === "dark" ? "Lite Mode" : "Dark Mode"}
-                onClick={onToggleColorMode}
-              />
-            )}
-          </HStack>
-          <Heading level={1}>Trident Access Management</Heading>
-          <Text type="supporting" color="secondary">
-            Unified Biometric, ANPR &amp; Visitor Command Console
-          </Text>
-        </VStack>
+    <div style={{ minHeight: "100vh", display: "flex", flexDirection: "column" }}>
+      <TricolourWipe />
+      <div className="iaf-tricolour-hairline" aria-hidden="true" />
 
-        <Card padding={6} width="100%" elevation="med">
-          <VStack gap={4}>
-            <form onSubmit={(e) => void handleSubmit(e)}>
-              <VStack gap={3}>
-                <Heading level={3}>Station Operator Sign-In</Heading>
-                <TextInput
-                  label="Operator Service Number"
-                  value={serviceNo}
-                  onChange={setServiceNo}
-                  placeholder="e.g. CMD-ADMIN"
-                  isRequired
-                  autoComplete="username"
-                  hasAutoFocus
-                />
-                <TextInput
-                  label="Password"
-                  type="password"
-                  value={password}
-                  onChange={setPassword}
-                  placeholder="Enter station password"
-                  isRequired
-                  autoComplete="current-password"
-                />
+      <div className="iaf-hero-shell iaf-film-grain" style={{ flex: "1 0 auto" }}>
+        <img
+          src="/images/tejas/tejas-sq18-flight-1024.webp"
+          srcSet="/images/tejas/tejas-sq18-flight-640.webp 640w, /images/tejas/tejas-sq18-flight-1024.webp 1024w, /images/tejas/tejas-sq18-flight-1600.webp 1600w"
+          sizes="100vw"
+          alt="HAL Tejas LA-5018 of No. 18 Squadron Flying Bullets in flight"
+          loading="eager"
+          className="iaf-hero-photo"
+        />
+        <div className="iaf-hero-scrim" aria-hidden="true" />
+        <JetScene />
 
-                {errorMsg && (
-                  <Banner status="error" title={errorMsg} collapsible={false} />
-                )}
+        <Center
+          padding={6}
+          minHeight="86vh"
+          role="main"
+          style={{ position: "relative", zIndex: 3 }}
+        >
+          <div
+            style={{
+              width: "100%",
+              maxWidth: "1180px",
+              display: "grid",
+              gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))",
+              gap: "2.5rem",
+              alignItems: "center",
+            }}
+          >
+            {/* Left: Editorial IAF Hero Copy */}
+            <Reveal>
+              <VStack gap={3} hAlign="start">
+                <HStack gap={2} vAlign="center" wrap="wrap">
+                  <ShieldIcon width={28} height={28} />
+                  <span className="iaf-hud-label">
+                    43 WING • AFS SULUR • COIMBATORE
+                  </span>
+                  {onToggleColorMode && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={
+                        colorMode === "dark" ? (
+                          <SunIcon width={14} height={14} />
+                        ) : (
+                          <MoonIcon width={14} height={14} />
+                        )
+                      }
+                      label={colorMode === "dark" ? "Lite Mode" : "Dark Mode"}
+                      onClick={onToggleColorMode}
+                    />
+                  )}
+                </HStack>
 
-                <Button
-                  type="submit"
-                  variant="primary"
-                  width="100%"
-                  isLoading={loading}
-                  isDisabled={loading}
-                  label={
-                    loading
-                      ? "Authenticating..."
-                      : "Sign In to Station Console"
-                  }
-                />
+                <div
+                  className="iaf-motto"
+                  style={{ fontSize: "1.2rem", fontWeight: 600 }}
+                >
+                  नभः स्पृशं दीप्तम्
+                </div>
+
+                <Heading level={1}>Trident Access Management</Heading>
+                <Text type="supporting" color="secondary">
+                  Unified Biometric, ANPR &amp; Visitor Command Console
+                </Text>
+
+                <div
+                  className="iaf-hud-label"
+                  style={{ marginTop: "0.5rem", opacity: 0.9 }}
+                >
+                  FIG. 00 — HAL TEJAS • NO. 18 &amp; NO. 45 SQUADRONS • 11°00′49″N 77°09′35″E
+                </div>
               </VStack>
-            </form>
-          </VStack>
-        </Card>
-      </VStack>
-    </Center>
+            </Reveal>
+
+            {/* Right: Existing Operator Sign-In Card (unchanged logic & fields) */}
+            <Reveal delay={0.1}>
+              <HudFrame caption="STATION AUTHENTICATION" coordinates="43 WG LAN">
+                <Card padding={6} width="100%" elevation="med">
+                  <VStack gap={4}>
+                    <form onSubmit={(e) => void handleSubmit(e)}>
+                      <VStack gap={3}>
+                        <Heading level={3}>Station Operator Sign-In</Heading>
+                        <TextInput
+                          label="Operator Service Number"
+                          value={serviceNo}
+                          onChange={setServiceNo}
+                          placeholder="e.g. CMD-ADMIN"
+                          isRequired
+                          autoComplete="username"
+                          hasAutoFocus
+                        />
+                        <TextInput
+                          label="Password"
+                          type="password"
+                          value={password}
+                          onChange={setPassword}
+                          placeholder="Enter station password"
+                          isRequired
+                          autoComplete="current-password"
+                        />
+
+                        {errorMsg && (
+                          <Banner status="error" title={errorMsg} collapsible={false} />
+                        )}
+
+                        <Button
+                          type="submit"
+                          variant="primary"
+                          width="100%"
+                          isLoading={loading}
+                          isDisabled={loading}
+                          label={
+                            loading
+                              ? "Authenticating..."
+                              : "Sign In to Station Console"
+                          }
+                        />
+                      </VStack>
+                    </form>
+                  </VStack>
+                </Card>
+              </HudFrame>
+            </Reveal>
+          </div>
+        </Center>
+      </div>
+
+      <TejasHeritageStrip />
+      <IafFooter />
+    </div>
   );
 }
