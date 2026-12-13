@@ -21,7 +21,7 @@ export function Reveal({
 }: RevealProps) {
   const prefersReduced = useReducedMotion();
 
-  if (prefersReduced) {
+  if (prefersReduced || typeof IntersectionObserver === "undefined") {
     return <div className={className}>{children}</div>;
   }
 

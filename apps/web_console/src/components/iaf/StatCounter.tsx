@@ -8,10 +8,13 @@ interface StatCounterProps {
   prefix?: string;
 }
 
-/**
- * Counts up once when scrolled into view. Honors prefers-reduced-motion.
- */
-export function StatCounter({
+function formatStat(value: number, decimals: number): string {
+  return decimals > 0
+    ? value.toFixed(decimals)
+    : Math.round(value).toLocaleString("en-IN");
+}
+
+function AnimatedStatCounter({
   value,
   decimals = 0,
   suffix = "",
@@ -36,7 +39,6 @@ export function StatCounter({
     function tick(now: number) {
       const elapsed = now - start;
       const t = Math.min(1, elapsed / durationMs);
-      // Ease out cubic
       const eased = 1 - Math.pow(1 - t, 3);
       setDisplay(value * eased);
       if (t < 1) {
@@ -50,14 +52,28 @@ export function StatCounter({
     return () => cancelAnimationFrame(rafId);
   }, [inView, prefersReduced, value]);
 
-  const formatted =
-    decimals > 0 ? display.toFixed(decimals) : Math.round(display).toLocaleString("en-IN");
-
   return (
     <span ref={ref} className="afs-mono">
       {prefix}
-      {formatted}
+      {formatStat(display, decimals)}
       {suffix}
     </span>
   );
+}
+
+/**
+ * Counts up once when scrolled into view. Honors prefers-reduced-motion
+ * and falls back cleanly when IntersectionObserver is unavailable.
+ */
+export function StatCounter(props: StatCounterProps) {
+  if (typeof IntersectionObserver === "undefined") {
+    return (
+      <span className="afs-mono">
+        {props.prefix ?? ""}
+        {formatStat(props.value, props.decimals ?? 0)}
+        {props.suffix ?? ""}
+      </span>
+    );
+  }
+  return <AnimatedStatCounter {...props} />;
 }
