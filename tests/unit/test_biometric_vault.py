@@ -348,11 +348,13 @@ async def test_biometric_vault_encryption_aad_and_adms_batching(
         for cmd in all_cmds
     )
     assert any(
-        f"DATA UPDATE FP\tPIN={device_pin}\tFID=0\t" in cmd and f"TMP={fp0_updated_b64}" in cmd
+        f"DATA UPDATE FINGERTMP\tPIN={device_pin}\tFID=0\tSize={len(fp0_updated_b64)}\tValid=1\t"
+        f"TMP={fp0_updated_b64}" in cmd
         for cmd in all_cmds
     )
     assert any(
-        f"DATA UPDATE FP\tPIN={device_pin}\tFID=1\t" in cmd and f"TMP={fp1_b64}" in cmd
+        f"DATA UPDATE FINGERTMP\tPIN={device_pin}\tFID=1\tSize={len(fp1_b64)}\tValid=1\t"
+        f"TMP={fp1_b64}" in cmd
         for cmd in all_cmds
     )
     assert any(

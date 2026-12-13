@@ -30,6 +30,7 @@ ALLOWED_ADMS_TABLES = frozenset(
         "biophoto",
         "BIODATA",
         "BIOPHOTO",
+        "FINGERTMP",
         "FP",
         "USERPIC",
     }
@@ -402,7 +403,7 @@ class SimulatedEarthFaceTerminal:
         if pin is None or pin <= 0:
             return -1
         bio_type: int | None
-        if table == "FP":
+        if table in {"FP", "FINGERTMP"}:
             bio_type = 1
         elif table == "USERPIC":
             bio_type = 0

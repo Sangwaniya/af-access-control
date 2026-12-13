@@ -873,6 +873,96 @@ async def test_qrt_handheld_gate_scoped_sync_and_rejection(
         assert len(synced) >= 1
 
 
+async def test_fp_command_uses_fingertmp_and_falls_back_to_biodata_on_1004(
+    queue_env: tuple[httpx.AsyncClient, InfraManager, AdmsSyncOrchestrator, CryptoVault],
+) -> None:
+    """Upgrade legacy DATA UPDATE FP to FINGERTMP and fall back to BIODATA Type=1 on -1004."""
+    _, infra, orchestrator, _ = queue_env
+    t0 = datetime.now(UTC)
+
+    async with infra.session_factory() as session:
+        # 1. Already-queued legacy DATA UPDATE FP row is upgraded to FINGERTMP before dispatch
+        legacy_row = await orchestrator.enqueue_command(
+            session,
+            device_serial="ESSL-SULUR-003",
+            identity_id=None,
+            command_verb=AdmsCommandVerb.FP_UPSERT,
+            raw_body="DATA UPDATE FP\tPIN=1007\tFID=6\tSize=9\tValid=1\tTMP=QUJDREVGRw==",
+        )
+        wire_batch = await orchestrator.checkout_next_command_batch(
+            session,
+            "ESSL-SULUR-003",
+            t0,
+        )
+        assert (
+            f"C:{legacy_row.cmd_id}:DATA UPDATE FINGERTMP\tPIN=1007\tFID=6\t"
+            f"Size=12\tValid=1\tTMP=QUJDREVGRw=="
+        ) in wire_batch
+
+        # 2. If firmware rejects FINGERTMP with -1004, orchestrator translates to BIODATA Type=1
+        await orchestrator.process_device_cmd_ack(
+            session,
+            "ESSL-SULUR-003",
+            f"ID={legacy_row.cmd_id}&Return=-1004&CMD=DATA",
+            t0 + timedelta(seconds=2),
+        )
+        await session.refresh(legacy_row)
+        assert legacy_row.status is DeviceCommandStatus.PENDING
+
+        fallback_batch = await orchestrator.checkout_next_command_batch(
+            session,
+            "ESSL-SULUR-003",
+            t0 + timedelta(seconds=3),
+        )
+        assert (
+            f"C:{legacy_row.cmd_id}:DATA UPDATE BIODATA\tPin=1007\tNo=6\tIndex=0\tValid=1\t"
+            f"Duress=0\tType=1\tMajorVer=10\tMinorVer=0\tFormat=0\tTmp=QUJDREVGRw=="
+        ) in fallback_batch
+
+        # 3. Succeeds if terminal ACKs BIODATA with Return=0
+        await orchestrator.process_device_cmd_ack(
+            session,
+            "ESSL-SULUR-003",
+            f"ID={legacy_row.cmd_id}&Return=0&CMD=DATA",
+            t0 + timedelta(seconds=4),
+        )
+        await session.refresh(legacy_row)
+        assert DeviceCommandStatus(legacy_row.status) is DeviceCommandStatus.ACKED_OK
+
+        # 4. If BOTH FINGERTMP and BIODATA return -1004, second rejection marks FAILED_TERMINAL
+        double_fail_row = await orchestrator.enqueue_command(
+            session,
+            device_serial="ESSL-SULUR-015",
+            identity_id=None,
+            command_verb=AdmsCommandVerb.FP_UPSERT,
+            raw_body="DATA UPDATE FINGERTMP\tPIN=1008\tFID=1\tSize=8\tValid=1\tTMP=QUJDRA==",
+        )
+        await orchestrator.checkout_next_command_batch(session, "ESSL-SULUR-015", t0)
+        await orchestrator.process_device_cmd_ack(
+            session,
+            "ESSL-SULUR-015",
+            f"ID={double_fail_row.cmd_id}&Return=-1004&CMD=DATA",
+            t0 + timedelta(seconds=1),
+        )
+        await session.refresh(double_fail_row)
+        assert double_fail_row.status is DeviceCommandStatus.PENDING
+
+        await orchestrator.checkout_next_command_batch(
+            session,
+            "ESSL-SULUR-015",
+            t0 + timedelta(seconds=2),
+        )
+        await orchestrator.process_device_cmd_ack(
+            session,
+            "ESSL-SULUR-015",
+            f"ID={double_fail_row.cmd_id}&Return=-1004&CMD=DATA",
+            t0 + timedelta(seconds=3),
+        )
+        await session.refresh(double_fail_row)
+        assert DeviceCommandStatus(double_fail_row.status) is DeviceCommandStatus.FAILED_TERMINAL
+        assert double_fail_row.last_return_code == -1004
+
+
 def test_alembic_0006_upgrade_and_downgrade_on_sqlite(tmp_path: Path) -> None:
     """Verify Alembic 0001..0006 upgrade and 0006 downgrade cleanly on SQLite."""
     from alembic.migration import MigrationContext

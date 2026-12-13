@@ -135,10 +135,10 @@ def _format_raw_adms_credential_command(
         )
     if credential_kind is BiometricCredentialKind.FINGERPRINT_TMP:
         return (
-            f"C:{cmd_id}:DATA UPDATE FP\t"
+            f"C:{cmd_id}:DATA UPDATE FINGERTMP\t"
             f"PIN={device_pin}\t"
             f"FID={slot_no}\t"
-            f"Size={byte_size}\t"
+            f"Size={len(plaintext_b64)}\t"
             f"Valid=1\t"
             f"TMP={plaintext_b64}"
         )

@@ -1901,8 +1901,23 @@ class AdmsIngestionService:
                     template_b64=content_b64,
                     now_utc=now_utc,
                 )
-            elif upper_line.startswith("FP ") or upper_line.startswith("FP\t") or table_key == "FP":
-                fields = _parse_kv_segments(line, prefix="FP")
+            elif (
+                upper_line.startswith("FINGERTMP ")
+                or upper_line.startswith("FINGERTMP\t")
+                or upper_line.startswith("FP ")
+                or upper_line.startswith("FP\t")
+                or table_key in {"FP", "FINGERTMP"}
+            ):
+                fp_prefix = (
+                    "FINGERTMP"
+                    if (
+                        upper_line.startswith("FINGERTMP ")
+                        or upper_line.startswith("FINGERTMP\t")
+                        or table_key == "FINGERTMP"
+                    )
+                    else "FP"
+                )
+                fields = _parse_kv_segments(line, prefix=fp_prefix)
                 pin = _parse_int_strict(fields.get("PIN") or fields.get("Pin") or "")
                 tmp_b64 = fields.get("TMP") or fields.get("Tmp") or ""
                 if pin is None or not tmp_b64:
@@ -2016,7 +2031,7 @@ class AdmsIngestionService:
                 lines=lines,
                 now_utc=now_utc,
             )
-        elif table_key in {"OPERLOG", "BIOPHOTO", "FP", "USERPIC"}:
+        elif table_key in {"OPERLOG", "BIOPHOTO", "FP", "FINGERTMP", "USERPIC"}:
             if table_key == "OPERLOG" and stamp and stamp.strip():
                 device.operlog_stamp = stamp.strip()[:64]
             captured_ids = await self._process_operlog_lines(

@@ -137,7 +137,7 @@ def _classify_command_verb(raw_body: str) -> AdmsCommandVerb:
         return AdmsCommandVerb.BIODATA_UPSERT
     if raw_body.startswith("DATA UPDATE BIOPHOTO"):
         return AdmsCommandVerb.BIOPHOTO_UPSERT
-    if raw_body.startswith("DATA UPDATE FP"):
+    if raw_body.startswith(("DATA UPDATE FINGERTMP", "DATA UPDATE FP")):
         return AdmsCommandVerb.FP_UPSERT
     if raw_body.startswith("DATA UPDATE USERPIC"):
         return AdmsCommandVerb.USERPIC_UPSERT
@@ -210,8 +210,90 @@ def _format_delete_bio_command(pin: int, kind: BiometricCredentialKind, slot_no:
     if kind is BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO:
         return f"DATA DELETE BIOPHOTO\tPIN={pin}\tType=9"
     if kind is BiometricCredentialKind.FINGERPRINT_TMP:
-        return f"DATA DELETE FP\tPIN={pin}\tFID={slot_no}"
+        return f"DATA DELETE FINGERTMP\tPIN={pin}\tFID={slot_no}"
     return f"DATA DELETE USERPIC\tPIN={pin}"
+
+
+def _parse_tab_kv_after_prefixes(
+    body: str,
+    prefixes: tuple[str, ...],
+) -> dict[str, str] | None:
+    """Parse tab-separated Key=Value pairs following any matching ADMS command prefix."""
+    for prefix in prefixes:
+        if body.startswith(prefix):
+            rest = body[len(prefix) :]
+            fields: dict[str, str] = {}
+            for seg in rest.split("\t"):
+                key, sep, val = seg.partition("=")
+                if sep and key.strip():
+                    fields[key.strip()] = val.strip()
+            return fields
+    return None
+
+
+def _upgrade_legacy_fp_command(body: str) -> str | None:
+    """Normalize queued legacy DATA UPDATE/DELETE FP commands to FINGERTMP."""
+    upd_fields = _parse_tab_kv_after_prefixes(body, ("DATA UPDATE FP\t", "DATA UPDATE FP "))
+    if upd_fields is not None:
+        pin = upd_fields.get("PIN") or upd_fields.get("Pin") or ""
+        tmp = upd_fields.get("TMP") or upd_fields.get("Tmp") or ""
+        if not pin or not tmp:
+            return None
+        fid = upd_fields.get("FID") or upd_fields.get("No") or "0"
+        valid = upd_fields.get("Valid") or "1"
+        return (
+            f"DATA UPDATE FINGERTMP\t"
+            f"PIN={pin}\tFID={fid}\tSize={len(tmp)}\tValid={valid}\tTMP={tmp}"
+        )
+
+    del_fields = _parse_tab_kv_after_prefixes(body, ("DATA DELETE FP\t", "DATA DELETE FP "))
+    if del_fields is not None:
+        pin = del_fields.get("PIN") or del_fields.get("Pin") or ""
+        if not pin:
+            return None
+        del_fid = del_fields.get("FID") or del_fields.get("No")
+        if del_fid is not None and del_fid != "":
+            return f"DATA DELETE FINGERTMP\tPIN={pin}\tFID={del_fid}"
+        return f"DATA DELETE FINGERTMP\tPIN={pin}"
+
+    return None
+
+
+def _fallback_fp_command_on_1004(body: str) -> str | None:
+    """Translate -1004 rejected FINGERTMP/legacy FP commands to the next supported dialect."""
+    upgraded = _upgrade_legacy_fp_command(body)
+    if upgraded is not None:
+        return upgraded
+
+    upd_fields = _parse_tab_kv_after_prefixes(
+        body, ("DATA UPDATE FINGERTMP\t", "DATA UPDATE FINGERTMP ")
+    )
+    if upd_fields is not None:
+        pin = upd_fields.get("PIN") or upd_fields.get("Pin") or ""
+        tmp = upd_fields.get("TMP") or upd_fields.get("Tmp") or ""
+        if not pin or not tmp:
+            return None
+        fid = upd_fields.get("FID") or upd_fields.get("No") or "0"
+        valid = upd_fields.get("Valid") or "1"
+        return (
+            f"DATA UPDATE BIODATA\t"
+            f"Pin={pin}\tNo={fid}\tIndex=0\tValid={valid}\t"
+            f"Duress=0\tType=1\tMajorVer=10\tMinorVer=0\tFormat=0\tTmp={tmp}"
+        )
+
+    del_fields = _parse_tab_kv_after_prefixes(
+        body, ("DATA DELETE FINGERTMP\t", "DATA DELETE FINGERTMP ")
+    )
+    if del_fields is not None:
+        pin = del_fields.get("PIN") or del_fields.get("Pin") or ""
+        if not pin:
+            return None
+        del_fid = del_fields.get("FID") or del_fields.get("No")
+        if del_fid is not None and del_fid != "":
+            return f"DATA DELETE BIODATA\tPin={pin}\tType=1\tNo={del_fid}"
+        return f"DATA DELETE BIODATA\tPin={pin}\tType=1"
+
+    return None
 
 
 class AdmsSyncOrchestrator:
@@ -1345,7 +1427,7 @@ class AdmsSyncOrchestrator:
         cleared_pairs: Sequence[tuple[BiometricCredentialKind, int]],
         desk_only: bool = False,
     ) -> int:
-        """Queue DATA DELETE BIODATA/BIOPHOTO/FP commands so terminals wipe stale templates."""
+        """Queue DATA DELETE commands (BIODATA/BIOPHOTO/FINGERTMP) to wipe stale templates."""
         if device_pin is None or not cleared_pairs:
             return 0
         stmt = select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))
@@ -1733,6 +1815,14 @@ class AdmsSyncOrchestrator:
                 row.payload_encrypted,
                 aad_context=aad_context,
             )
+            upgraded_body = _upgrade_legacy_fp_command(decrypted_body)
+            if upgraded_body is not None:
+                decrypted_body = upgraded_body
+                row.payload_encrypted = self._vault.encrypt_str(
+                    decrypted_body,
+                    aad_context=aad_context,
+                )
+                row.payload_byte_size = len(decrypted_body.encode("utf-8"))
             wire_line = f"C:{row.cmd_id}:{decrypted_body}"
             line_bytes = len(wire_line.encode("utf-8"))
 
@@ -1818,6 +1908,25 @@ class AdmsSyncOrchestrator:
             if ret_code == 0:
                 row.status = DeviceCommandStatus.ACKED_OK
                 row.acked_at = effective_now
+            elif ret_code == -1004 and row.attempt_count < row.max_attempts:
+                aad_context = build_adms_queue_aad_context(row.device_serial, row.command_uid)
+                decrypted_body = self._vault.decrypt_str(
+                    row.payload_encrypted,
+                    aad_context=aad_context,
+                )
+                fallback_body = _fallback_fp_command_on_1004(decrypted_body)
+                if fallback_body is not None:
+                    row.payload_encrypted = self._vault.encrypt_str(
+                        fallback_body,
+                        aad_context=aad_context,
+                    )
+                    row.payload_byte_size = len(fallback_body.encode("utf-8"))
+                    row.status = DeviceCommandStatus.PENDING
+                    row.sent_at = None
+                    row.acked_at = None
+                else:
+                    row.status = DeviceCommandStatus.FAILED_TERMINAL
+                    row.acked_at = effective_now
             elif ret_code in _TERMINAL_FATAL_RETURN_CODES or row.attempt_count >= row.max_attempts:
                 row.status = DeviceCommandStatus.FAILED_TERMINAL
                 row.acked_at = effective_now
