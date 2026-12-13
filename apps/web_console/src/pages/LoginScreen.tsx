@@ -186,7 +186,9 @@ export function LoginScreen({
 
                 <Heading level={1}>Trident Access Management</Heading>
                 <Text type="supporting" color="secondary">
-                  Unified Biometric, ANPR &amp; Visitor Command Console
+                  <span style={{ color: "var(--iaf-offwhite)" }}>
+                    Unified Biometric, ANPR &amp; Visitor Command Console
+                  </span>
                 </Text>
 
                 <div
