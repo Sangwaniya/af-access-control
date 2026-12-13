@@ -149,7 +149,7 @@ export function LoginScreen({
                   className="iaf-hud-label"
                   style={{ marginTop: "0.5rem", opacity: 0.9 }}
                 >
-                  FIG. 00 — HAL TEJAS • NO. 18 &amp; NO. 45 SQUADRONS • 11°00′49″N 77°09′35″E
+                  AFS SULUR • NO. 18 &amp; NO. 45 SQUADRONS • 11°00′49″N 77°09′35″E
                 </div>
               </VStack>
             </Reveal>

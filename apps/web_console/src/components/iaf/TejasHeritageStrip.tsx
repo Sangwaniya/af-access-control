@@ -229,17 +229,17 @@ export function TejasHeritageStrip() {
         }}
       >
         <div className="iaf-marquee-track iaf-hud-label">
-          <span>HAL TEJAS MK1 • NO. 45 SQN FLYING DAGGERS</span>
+          <span>NO. 45 SQN FLYING DAGGERS</span>
           <span>•</span>
-          <span>HAL TEJAS MK1A • NO. 18 SQN FLYING BULLETS</span>
+          <span>NO. 18 SQN FLYING BULLETS</span>
           <span>•</span>
           <span>AFS SULUR • 43 WING • SOUTHERN AIR COMMAND</span>
           <span>•</span>
           <span>COIMBATORE • 11°00′49″N 77°09′35″E</span>
           <span>•</span>
-          <span>HAL TEJAS MK1 • NO. 45 SQN FLYING DAGGERS</span>
+          <span>NO. 45 SQN FLYING DAGGERS</span>
           <span>•</span>
-          <span>HAL TEJAS MK1A • NO. 18 SQN FLYING BULLETS</span>
+          <span>NO. 18 SQN FLYING BULLETS</span>
           <span>•</span>
           <span>AFS SULUR • 43 WING • SOUTHERN AIR COMMAND</span>
         </div>
@@ -288,11 +288,11 @@ export function TejasHeritageStrip() {
                   maxWidth: "56ch",
                 }}
               >
-                Air Force Station Sulur anchors Southern Air Command&apos;s Light Combat
-                Aircraft fleet. Home to No. 45 Squadron (&ldquo;Flying Daggers&rdquo;) and
-                No. 18 Squadron (&ldquo;Flying Bullets&rdquo;), the base pairs high-sortie
-                HAL Tejas operations with strict perimeter, biometric, and flight-line
-                access discipline.
+                Air Force Station Sulur anchors Southern Air Command&apos;s fighter
+                wing. Home to No. 45 Squadron (&ldquo;Flying Daggers&rdquo;) and
+                No. 18 Squadron (&ldquo;Flying Bullets&rdquo;), the base pairs
+                high-tempo squadron operations with strict perimeter, biometric, and
+                flight-line access discipline.
               </p>
             </div>
 
@@ -309,7 +309,7 @@ export function TejasHeritageStrip() {
                     Mach <StatCounter value={1.6} decimals={1} suffix="+" />
                   </div>
                   <div className="iaf-hud-label" style={{ marginTop: "0.2rem" }}>
-                    HAL TEJAS LCA
+                    LCA ENVELOPE
                   </div>
                 </div>
               </HudFrame>
@@ -360,7 +360,7 @@ export function TejasHeritageStrip() {
                 fontSize: "1.75rem",
               }}
             >
-              HAL Tejas &amp; AFS Sulur Archive
+              AFS Sulur &amp; Squadron Archive
             </h2>
           </div>
 

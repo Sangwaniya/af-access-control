@@ -8,7 +8,7 @@ const AFTER_LOGIN_PHOTOS = [
   {
     src: "/images/tejas/tejas-sq18-flight-1024.webp",
     alt: "HAL Tejas LA-5018 of No. 18 Squadron Flying Bullets in flight",
-    label: "FIG. 01 • TEJAS MK1A (NO. 18 SQN)",
+    label: "FIG. 01 • NO. 18 SQUADRON",
   },
   {
     src: "/images/sulur/sulur-flight-line-1024.webp",
@@ -148,7 +148,7 @@ export function StationWelcomeBanner() {
                 <span className="iaf-motto" style={{ fontSize: "0.9rem", marginRight: "0.5rem" }}>
                   नभः स्पृशं दीप्तम्
                 </span>
-                • HAL Tejas Mk1 &amp; Mk1A Operations • Coimbatore
+                • 43 Wing Operations • Sulur, Coimbatore
               </div>
             </div>
           </div>
