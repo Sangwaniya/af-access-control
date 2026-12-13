@@ -59,10 +59,25 @@ _IST_TZ = ZoneInfo("Asia/Kolkata")
 _BYTES_PER_GB = 1024**3
 _MIN_LOCAL_MIRROR_FILES = 2
 _LOGCAT_PASSIVE_VAL_RE = re.compile(
-    r"(?:dataCollect\s+valueMax=|startStatu:\s*valueMax=|final_value=|setStopViewStatu:.*?\bvalue\s*=\s*)(-?\d+(?:\.\d+)?)"
+    r"(?:dataCollect\s+valueMax\s*=|startStatu:\s*valueMax\s*=|final_value\s*=|unit_type\s*=.*?\bvalue\s*=|setStopViewStatu:.*?\bvalue\s*=)\s*(-?\d+(?:\.\d+)?)"
 )
 _LOGCAT_ACTIVE_VAL_RE = re.compile(r"run:\s*value_2\s*=\s*(-?\d+(?:\.\d+)?)")
 _LOGCAT_SAVED_RE = re.compile(r"\bsaveData:\s*(?:id=|photoUrl=)")
+_LOGCAT_D_KV_RE = re.compile(
+    r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*key\s*=\s*([A-Z0-9_]+)\s*,value\s*=\s*(.*?)\s*$"
+)
+_LOGCAT_UPLOAD_RE = re.compile(
+    r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*uploadWebService:"
+)
+
+
+def _scale_sc806_unit_to_bac(raw_val: float, unit: str) -> float:
+    lower_u = (unit or "").strip().lower()
+    if "ug/l" in lower_u:
+        return round(raw_val / 10.0, 3)
+    if "mg/l" in lower_u and "100ml" not in lower_u:
+        return round(raw_val * 200.0, 3)
+    return round(raw_val, 3)
 
 
 @dataclass(frozen=True, slots=True)
@@ -212,6 +227,7 @@ class EdgeSyncWorker:
             Path(__file__).resolve().parent / "assets" / "afs_breathcapsule.apk"
         )
         self._cycle_lock = asyncio.Lock()
+        self._adb_sync_lock = asyncio.Lock()
         self._bg_task: asyncio.Task[None] | None = None
         self._adb_watch_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
@@ -484,91 +500,123 @@ class EdgeSyncWorker:
         self,
         adb_health: AdbBreathalyzerStatusResponse | None,
     ) -> None:
-        active_gate = await self.get_active_ba_gate_id()
-        just_connected = await self._publish_adb_status_if_changed(adb_health, active_gate)
-        if (
-            self._adb_ba_adapter is None
-            or adb_health is None
-            or adb_health.device_serial is None
-            or adb_health.state.value != "CONNECTED_READY"
-        ):
-            return
-        await self._adb_ba_adapter.ensure_companion_apk_installed(
-            adb_health.device_serial,
-            self._companion_apk_path,
-        )
-        page = await self.list_recent_punches_page(
-            gate_id=active_gate,
-            limit=10,
-            offset=0,
-            entry_only=True,
-            refresh_from_core=just_connected or self._core_recent_punches_gate != active_gate,
-        )
-        roster_items: list[dict[str, Any]] = []
-        for p in page.items:
-            label = f"{p.rank_or_title} {p.full_name}".strip() if p.rank_or_title else p.full_name
-            roster_items.append(
-                {
-                    "employee_id": p.employee_id,
-                    "employee_name": label,
-                    "display_pass_code": p.display_pass_code,
-                    "identity_id": str(p.identity_id) if p.identity_id else None,
-                    "gate_id": p.gate_id,
-                    "rank_or_title": p.rank_or_title,
-                    "decision": p.decision.value,
-                    "tx_id": int(p.tx_id.int % 2_000_000_000) or 1,
-                    "time_short": p.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
-                    "event_time": p.event_time.isoformat(),
-                }
-            )
-        await self._adb_ba_adapter.sync_roster_to_device(
-            adb_health.device_serial,
-            roster_items=roster_items,
-            has_armed_session=self._armed_ba_active,
-            armed_session=self._armed_session,
-            gate_id=active_gate,
-            workstation_code=self._settings.WORKSTATION_CODE,
-            has_more=page.has_more,
-            total_count=page.total_count,
-        )
-        await self._adb_ba_adapter.sync_records_to_device(
-            adb_health.device_serial,
-            records=await self._store.get_recent_ba_records(),
-        )
-        self._ensure_logcat_watcher(adb_health.device_serial)
-        top_tx_key = str(page.items[0].tx_id) if page.items else None
-        popup_key = (adb_health.device_serial, top_tx_key)
-        gate_changed = self._last_synced_gate_on_device != active_gate
-        punch_arrived = (
-            self._last_popup_key is not None
-            and top_tx_key is not None
-            and self._last_popup_key != popup_key
-        )
-        if just_connected or gate_changed or punch_arrived:
-            self._last_popup_key = popup_key
-            self._last_synced_gate_on_device = active_gate
-            await self._adb_ba_adapter.trigger_device_popup(
-                adb_health.device_serial,
+        async with self._adb_sync_lock:
+            active_gate = await self.get_active_ba_gate_id()
+            just_connected = await self._publish_adb_status_if_changed(adb_health, active_gate)
+            if (
+                self._adb_ba_adapter is None
+                or adb_health is None
+                or adb_health.device_serial is None
+                or adb_health.state.value != "CONNECTED_READY"
+            ):
+                return
+            serial = adb_health.device_serial
+            provisioned_ver = await self._store.get_ba_companion_provisioned_version(serial)
+            if just_connected or provisioned_ver is None or provisioned_ver < 4:
+                was_cached = serial in self._adb_ba_adapter._companion_checked_serials
+                ok_install = await self._adb_ba_adapter.ensure_companion_apk_installed(
+                    serial,
+                    self._companion_apk_path,
+                    provisioned_version=provisioned_ver,
+                )
+                if (
+                    ok_install
+                    and not was_cached
+                    and (provisioned_ver is None or provisioned_ver < 4)
+                ):
+                    await self._store.mark_ba_companion_provisioned_version(serial, 4)
+
+            page = await self.list_recent_punches_page(
                 gate_id=active_gate,
-                workstation_code=self._settings.WORKSTATION_CODE,
-                auto_open=False,
-                roster_count=len(roster_items),
-                armed_session=self._armed_session,
+                limit=10,
+                offset=0,
+                entry_only=True,
+                refresh_from_core=just_connected or self._core_recent_punches_gate != active_gate,
             )
-        elif self._last_popup_key is None:
-            self._last_popup_key = popup_key
-            self._last_synced_gate_on_device = active_gate
-            await self._adb_ba_adapter.ensure_floating_overlay_running(
-                adb_health.device_serial,
-                gate_id=active_gate,
-                workstation_code=self._settings.WORKSTATION_CODE,
-                auto_expand=False,
+            roster_items: list[dict[str, Any]] = []
+            for p in page.items:
+                label = (
+                    f"{p.rank_or_title} {p.full_name}".strip()
+                    if p.rank_or_title
+                    else p.full_name
+                )
+                roster_items.append(
+                    {
+                        "employee_id": p.employee_id,
+                        "employee_name": label,
+                        "display_pass_code": p.display_pass_code,
+                        "identity_id": str(p.identity_id) if p.identity_id else None,
+                        "gate_id": p.gate_id,
+                        "rank_or_title": p.rank_or_title,
+                        "decision": p.decision.value,
+                        "tx_id": int(p.tx_id.int % 2_000_000_000) or 1,
+                        "time_short": p.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
+                        "event_time": p.event_time.isoformat(),
+                    }
+                )
+
+            top_tx_key = str(page.items[0].tx_id) if page.items else None
+            popup_key = (serial, top_tx_key)
+            gate_changed = self._last_synced_gate_on_device != active_gate
+            punch_arrived = (
+                self._last_popup_key is not None
+                and top_tx_key is not None
+                and self._last_popup_key != popup_key
             )
 
-        if self._xls_activity_handler is not None:
-            xls_stat = self._adb_ba_adapter.get_last_xls_stat(adb_health.device_serial)
-            if xls_stat is not None:
-                await self._xls_activity_handler(adb_health.device_serial, xls_stat)
+            await self._adb_ba_adapter.ensure_reverse_tunnel(serial)
+            if just_connected or gate_changed or punch_arrived or self._last_popup_key is None:
+                self._last_popup_key = popup_key
+                self._last_synced_gate_on_device = active_gate
+                started_ok = await self._adb_ba_adapter.trigger_device_popup(
+                    serial,
+                    gate_id=active_gate,
+                    workstation_code=self._settings.WORKSTATION_CODE,
+                    auto_open=False,
+                    roster_count=len(roster_items),
+                    armed_session=self._armed_session,
+                    refresh_over_http=True,
+                )
+                if not started_ok:
+                    # APK may have been manually removed from handheld; re-provision once cleanly.
+                    self._adb_ba_adapter.invalidate_companion_check(serial)
+                    installed = await self._adb_ba_adapter.ensure_companion_apk_installed(
+                        serial,
+                        self._companion_apk_path,
+                        provisioned_version=None,
+                    )
+                    if installed:
+                        await self._store.mark_ba_companion_provisioned_version(serial, 4)
+                        await self._adb_ba_adapter.trigger_device_popup(
+                            serial,
+                            gate_id=active_gate,
+                            workstation_code=self._settings.WORKSTATION_CODE,
+                            auto_open=False,
+                            roster_count=len(roster_items),
+                            armed_session=self._armed_session,
+                            refresh_over_http=True,
+                        )
+
+            await self._adb_ba_adapter.sync_roster_to_device(
+                serial,
+                roster_items=roster_items,
+                has_armed_session=self._armed_ba_active,
+                armed_session=self._armed_session,
+                gate_id=active_gate,
+                workstation_code=self._settings.WORKSTATION_CODE,
+                has_more=page.has_more,
+                total_count=page.total_count,
+            )
+            await self._adb_ba_adapter.sync_records_to_device(
+                serial,
+                records=await self._store.get_recent_ba_records(),
+            )
+            self._ensure_logcat_watcher(serial)
+
+            if self._xls_activity_handler is not None:
+                xls_stat = self._adb_ba_adapter.get_last_xls_stat(serial)
+                if xls_stat is not None:
+                    await self._xls_activity_handler(serial, xls_stat)
 
     def _stop_logcat_watcher(self) -> None:
         if self._logcat_task is not None:
@@ -598,6 +646,7 @@ class EdgeSyncWorker:
         pending_passive: float | None = None
         pending_active: float | None = None
         active_timer: asyncio.Task[None] | None = None
+        kv_blocks: dict[str, dict[str, str]] = {}
 
         async def _emit_delayed_active(val: float) -> None:
             await asyncio.sleep(1.1)
@@ -616,11 +665,11 @@ class EdgeSyncWorker:
                 "-T",
                 "1",
                 "-s",
-                "InvestigateMainActivity:I",
-                "InvestigateActivity:I",
-                "InvestigateResultActivity:I",
-                "ActiveBlowFragment:I",
-                "ActiveResultFragment:I",
+                "InvestigateMainActivity:D",
+                "InvestigateActivity:D",
+                "InvestigateResultActivity:D",
+                "ActiveBlowFragment:D",
+                "ActiveResultFragment:D",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
             )
@@ -632,6 +681,35 @@ class EdgeSyncWorker:
                     break
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
+                    continue
+                kv_match = _LOGCAT_D_KV_RE.match(line)
+                if kv_match:
+                    tag, key_name, key_val = kv_match.groups()
+                    if key_name == "NUMBER":
+                        kv_blocks[tag] = {"NUMBER": key_val}
+                    else:
+                        kv_blocks.setdefault(tag, {})[key_name] = key_val
+                    continue
+                up_match = _LOGCAT_UPLOAD_RE.match(line)
+                if up_match:
+                    tag = up_match.group(1)
+                    blk = kv_blocks.pop(tag, None)
+                    if blk and "CHECKVALUE" in blk:
+                        with suppress(ValueError):
+                            raw_val = float(blk["CHECKVALUE"].strip() or "0")
+                            unit_str = blk.get("CHECKVALUEUNIT", "mg/100mL")
+                            scaled_val = _scale_sc806_unit_to_bac(raw_val, unit_str)
+                            mode_str = blk.get("CHECKMODE", "").strip() or (
+                                "Passive" if "Investigate" in tag else "Auto"
+                            )
+                            if active_timer is not None:
+                                active_timer.cancel()
+                                active_timer = None
+                            pending_passive = None
+                            pending_active = None
+                            if self._live_logcat_handler is not None:
+                                with suppress(Exception):
+                                    await self._live_logcat_handler(serial, scaled_val, mode_str)
                     continue
                 p_match = _LOGCAT_PASSIVE_VAL_RE.search(line)
                 if p_match:

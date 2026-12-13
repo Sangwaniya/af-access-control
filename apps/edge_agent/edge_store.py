@@ -1726,6 +1726,54 @@ class EdgeStore:
             await self.set_local_config("ba_known_device_serials", json.dumps(known))
         return known
 
+    async def get_ba_companion_provisioned_version(
+        self,
+        device_serial: str | None,
+    ) -> int | None:
+        """Return last companion APK versionCode provisioned onto this BA serial, if any."""
+        cleaned = (device_serial or "").strip()
+        if not cleaned:
+            return None
+        raw = await self.get_local_config("ba_companion_provisioned_versions")
+        if not raw:
+            return None
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return None
+        if not isinstance(parsed, dict):
+            return None
+        val = parsed.get(cleaned)
+        return int(val) if isinstance(val, int) else None
+
+    async def mark_ba_companion_provisioned_version(
+        self,
+        device_serial: str | None,
+        version_code: int,
+    ) -> None:
+        """Persist provisioned companion APK versionCode for fast single-command reconnects."""
+        cleaned = (device_serial or "").strip()
+        if not cleaned:
+            return
+        raw = await self.get_local_config("ba_companion_provisioned_versions")
+        mapping: dict[str, int] = {}
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, dict):
+                    mapping = {
+                        str(k): int(v) for k, v in parsed.items() if isinstance(v, int)
+                    }
+            except (json.JSONDecodeError, ValueError):
+                mapping = {}
+        if mapping.get(cleaned) == version_code:
+            return
+        mapping[cleaned] = version_code
+        await self.set_local_config(
+            "ba_companion_provisioned_versions",
+            json.dumps(mapping, separators=(",", ":"), ensure_ascii=True),
+        )
+
     async def get_recent_ba_records(self, limit: int = 30) -> list[dict[str, Any]]:
         """Return persisted recent BA test records with user details for BA/workstation UI."""
         raw = await self.get_local_config("ba_recent_records")

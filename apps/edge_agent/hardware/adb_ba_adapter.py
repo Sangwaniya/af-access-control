@@ -44,7 +44,7 @@ _CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
 _XLS_STAT_RE = re.compile(r"XLS_STAT:([^\r\n]+)")
 _APK_VERSION_RE = re.compile(r"versionCode=(\d+)")
 _SAFE_ADB_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_COMPANION_APK_VERSION_CODE = 3
+_COMPANION_APK_VERSION_CODE = 4
 _BA_ACCESSIBILITY_COMPONENT = "com.afs.breathcapsule/com.afs.breathcapsule.BaAccessibilityService"
 
 
@@ -577,6 +577,13 @@ class WorkstationAdbBreathalyzerAdapter:
         self._last_records_sha256.pop(serial, None)
         self._overlay_started_serials.discard(serial)
 
+    def invalidate_companion_check(self, serial: str | None = None) -> None:
+        """Force re-verifying companion APK installation if service invocation fails."""
+        if serial is None:
+            self._companion_checked_serials.clear()
+            return
+        self._companion_checked_serials.discard(serial)
+
     @property
     def enabled(self) -> bool:
         return self._enabled
@@ -902,12 +909,20 @@ class WorkstationAdbBreathalyzerAdapter:
         self,
         serial: str,
         apk_path: Path,
+        *,
+        provisioned_version: int | None = None,
     ) -> bool:
-        """Install or upgrade companion BA floating overlay APK onto Android SC806."""
+        """Install or upgrade companion BA APK on first plug; skip redundant probes afterwards."""
         if not self._enabled or not await asyncio.to_thread(apk_path.is_file):
             return False
         norm_serial = validate_adb_serial(serial)
         if norm_serial in self._companion_checked_serials:
+            return True
+        if (
+            provisioned_version is not None
+            and provisioned_version >= _COMPANION_APK_VERSION_CODE
+        ):
+            self._companion_checked_serials.add(norm_serial)
             return True
         pm_probe_cmd = (
             "(/system/bin/pm path com.afs.breathcapsule 2>/dev/null "
@@ -968,37 +983,16 @@ class WorkstationAdbBreathalyzerAdapter:
         gate_id: str,
         workstation_code: str,
         auto_expand: bool = False,
-    ) -> None:
-        """Start the floating BR overlay service on SC806 without leaving the BR screen."""
-        if not self._enabled:
-            return
-        norm_serial = validate_adb_serial(serial)
-        safe_gate = (
-            gate_id.strip().upper()
-            if _SAFE_ADB_TOKEN_RE.fullmatch(gate_id.strip())
-            else "G2_MAIN"
+        refresh_over_http: bool = False,
+    ) -> bool:
+        """Start the floating BR overlay service on SC806 in one ADB command."""
+        return await self.trigger_device_popup(
+            serial,
+            gate_id=gate_id,
+            workstation_code=workstation_code,
+            auto_open=auto_expand,
+            refresh_over_http=refresh_over_http,
         )
-        safe_wks = (
-            workstation_code.strip().upper()
-            if _SAFE_ADB_TOKEN_RE.fullmatch(workstation_code.strip())
-            else "WKS-GATE"
-        )
-        expand_str = "true" if auto_expand else "false"
-        svc_cmd = (
-            "am startservice -n com.afs.breathcapsule/.FloatingBaOverlayService "
-            f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
-            f"--ez auto_expand {expand_str} 2>/dev/null || "
-            "am start-foreground-service -n com.afs.breathcapsule/.FloatingBaOverlayService "
-            f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
-            f"--ez auto_expand {expand_str}"
-        )
-        with suppress(AdbCommandError):
-            rc, _, _ = await self._runner.run(
-                ["-s", norm_serial, "shell", svc_cmd],
-                timeout_sec=self._timeout_sec,
-            )
-            if rc == 0:
-                self._overlay_started_serials.add(norm_serial)
 
     async def trigger_device_popup(
         self,
@@ -1010,31 +1004,33 @@ class WorkstationAdbBreathalyzerAdapter:
         roster_count: int = 0,
         armed_session: dict[str, Any] | None = None,
         event_note: str | None = None,
-    ) -> None:
-        """Sync floating overlay service inside BR and optionally expand popup card."""
+        refresh_over_http: bool = False,
+    ) -> bool:
+        """Invoke or update floating overlay service inside BR via a single ADB startservice."""
         if not self._enabled:
-            return
+            return False
         norm_serial = validate_adb_serial(serial)
-        if norm_serial not in self._overlay_started_serials or auto_open:
-            await self.ensure_floating_overlay_running(
-                norm_serial,
-                gate_id=gate_id,
-                workstation_code=workstation_code,
-                auto_expand=auto_open,
-            )
-        broadcast_args: list[str] = [
-            "am",
-            "broadcast",
+        safe_gate = (
+            gate_id.strip().upper()
+            if _SAFE_ADB_TOKEN_RE.fullmatch(gate_id.strip())
+            else "G2_MAIN"
+        )
+        safe_wks = (
+            workstation_code.strip().upper()
+            if _SAFE_ADB_TOKEN_RE.fullmatch(workstation_code.strip())
+            else "WKS-GATE"
+        )
+        svc_args: list[str] = [
+            "-n",
+            "com.afs.breathcapsule/.FloatingBaOverlayService",
             "-a",
             "com.afs.breathcapsule.ACTION_ROSTER_UPDATED",
-            "-p",
-            "com.afs.breathcapsule",
             "--es",
             "gate_id",
-            gate_id,
+            safe_gate,
             "--es",
             "workstation_code",
-            workstation_code,
+            safe_wks,
             "--ei",
             "roster_count",
             str(roster_count),
@@ -1044,6 +1040,9 @@ class WorkstationAdbBreathalyzerAdapter:
             "--ez",
             "armed_active",
             "true" if armed_session is not None else "false",
+            "--ez",
+            "refresh_over_http",
+            "true" if refresh_over_http else "false",
         ]
         if armed_session is not None:
             emp_name = str(armed_session.get("employee_name") or "").strip()
@@ -1051,24 +1050,63 @@ class WorkstationAdbBreathalyzerAdapter:
                 armed_session.get("display_pass_code") or armed_session.get("employee_id") or ""
             ).strip()
             if emp_name:
-                broadcast_args.extend(["--es", "armed_employee_name", emp_name[:80]])
+                svc_args.extend(["--es", "armed_employee_name", emp_name[:80]])
             if pass_code:
-                broadcast_args.extend(["--es", "armed_pass_code", pass_code[:40]])
+                svc_args.extend(["--es", "armed_pass_code", pass_code[:40]])
         if event_note and event_note.strip():
-            broadcast_args.extend(["--es", "event_note", event_note.strip()[:180]])
-        shell_cmd = " ".join(shlex.quote(arg) for arg in broadcast_args)
+            svc_args.extend(["--es", "event_note", event_note.strip()[:180]])
+        arg_tail = " ".join(shlex.quote(arg) for arg in svc_args)
+        svc_cmd = (
+            f"am startservice {arg_tail} 2>&1 || am start-foreground-service {arg_tail} 2>&1"
+        )
         with suppress(AdbCommandError):
-            await self._runner.run(
-                ["-s", norm_serial, "shell", shell_cmd],
+            rc, out_b, err_b = await self._runner.run(
+                ["-s", norm_serial, "shell", svc_cmd],
                 timeout_sec=self._timeout_sec,
             )
+            combined = (
+                out_b.decode("utf-8", errors="replace")
+                + "\n"
+                + err_b.decode("utf-8", errors="replace")
+            ).lower()
+            if rc == 0 and "not found" not in combined and "does not exist" not in combined:
+                self._overlay_started_serials.add(norm_serial)
+                return True
+        self._overlay_started_serials.discard(norm_serial)
+        return False
 
     async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
-        """Pull and parse SC806 /sdcard/user/test_record.xls with mid-write stability retries."""
+        """Wait for SC806 test_record.xls flush stability, then pull and parse BIFF8 XLS."""
         norm_serial = validate_adb_serial(serial)
         pull_timeout = max(self._timeout_sec, 12.0)
+
+        # SC806 ExcelUtil rewrites ~5.2 MB XLS over ~8-10s on USB connect or History export.
+        # Wait until file size >= 512 and two consecutive stats match before streaming bytes.
+        prev_stat: str | None = None
+        for _ in range(16):
+            with suppress(AdbCommandError):
+                rc_s, out_s, _ = await self._runner.run(
+                    [
+                        "-s",
+                        norm_serial,
+                        "shell",
+                        "stat -c '%Y_%s' /sdcard/user/test_record.xls 2>/dev/null || echo NONE",
+                    ],
+                    timeout_sec=self._timeout_sec,
+                )
+                if rc_s == 0:
+                    cur_stat = out_s.decode("utf-8", errors="replace").strip()
+                    size_ok = False
+                    if "_" in cur_stat:
+                        with suppress(ValueError):
+                            size_ok = int(cur_stat.rsplit("_", 1)[1]) >= 512
+                    if size_ok and cur_stat == prev_stat:
+                        break
+                    prev_stat = cur_stat if size_ok else None
+            await asyncio.sleep(0.7)
+
         last_err: str = "empty output"
-        for attempt in range(3):
+        for attempt in range(4):
             rc, xls_bytes, stderr_b = await self._runner.run(
                 ["-s", norm_serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
                 timeout_sec=pull_timeout,
@@ -1082,8 +1120,8 @@ class WorkstationAdbBreathalyzerAdapter:
                 last_err = stderr_b.decode("utf-8", errors="replace").strip() or (
                     "empty or mid-write XLS stream" if rc == 0 else f"adb exit {rc}"
                 )
-            if attempt < 2:
-                await asyncio.sleep(0.65)
+            if attempt < 3:
+                await asyncio.sleep(0.9)
         raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {last_err}")
 
     async def capture_ba_reading(

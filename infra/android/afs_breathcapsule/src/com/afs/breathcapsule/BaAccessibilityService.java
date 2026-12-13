@@ -6,6 +6,7 @@ import android.content.Intent;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 
@@ -84,7 +85,8 @@ public final class BaAccessibilityService extends AccessibilityService {
                 || lowerCls.contains("calibrate")
                 || lowerCls.contains("maintain")
                 || lowerCls.contains("login")
-                || lowerCls.endsWith("mainactivity")) {
+                || lowerCls.endsWith(".mainactivity")
+                || "mainactivity".equals(lowerCls)) {
             resetScreenCycle();
             return;
         }
@@ -285,14 +287,19 @@ public final class BaAccessibilityService extends AccessibilityService {
 
     private ParsedResult extractResultFromScreen(Map<String, AccessibilityNodeInfo> byId, String lowerCls) {
         // Case 1: Active Result screen or Investigate Result screen
-        AccessibilityNodeInfo resValNode = firstNode(byId, "result_value", "result_value_2");
+        AccessibilityNodeInfo resValNode = firstNode(
+                byId, "result_value", "result_value_2", "tv_test_value_show", "tv_test_value"
+        );
         if (resValNode != null
                 && (lowerCls.contains("result")
+                || lowerCls.contains("active")
                 || byId.containsKey("ll_active_result_root")
                 || byId.containsKey("rl_active_res_content")
-                || byId.containsKey("et_testee"))) {
+                || byId.containsKey("et_testee")
+                || byId.containsKey("tv_sequence_number"))) {
             String rawVal = nodeText(resValNode);
-            String unit = nodeText(byId.get("tv_result_unit"));
+            AccessibilityNodeInfo unitNode = firstNode(byId, "tv_result_unit", "tv_unit");
+            String unit = nodeText(unitNode);
             String seq = nodeText(byId.get("tv_sequence_number"));
             Double bac = parseBacValue(rawVal, unit);
             if (bac != null) {
@@ -307,7 +314,8 @@ public final class BaAccessibilityService extends AccessibilityService {
         AccessibilityNodeInfo passiveValNode = byId.get("tv_value_show");
         if (passiveValNode != null) {
             boolean panelVisible = byId.containsKey("ll_value_show")
-                    || lowerCls.contains("investigate");
+                    || lowerCls.contains("investigate")
+                    || byId.containsKey("tv_unit");
             if (panelVisible) {
                 String rawVal = nodeText(passiveValNode);
                 String unit = nodeText(byId.get("tv_unit"));
@@ -373,6 +381,10 @@ public final class BaAccessibilityService extends AccessibilityService {
     }
 
     private void dispatchCapturedResult(ParsedResult res, long capturedMs) {
+        Log.i(
+                "BaAccessibilitySvc",
+                "Captured " + res.mode + " value=" + res.bacMgPer100Ml + " unit=" + res.unit
+        );
         Intent svc = new Intent(this, FloatingBaOverlayService.class);
         svc.setAction(FloatingBaOverlayService.ACTION_LIVE_TEST_CAPTURED);
         svc.putExtra("bac_mg_per_100ml", res.bacMgPer100Ml);

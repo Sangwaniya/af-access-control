@@ -2160,7 +2160,7 @@ def create_edge_app(
                     "matched_employee_name": "Already synced",
                     "speak_text": "",
                     "saved_to_db": False,
-                    "armed_cleared": False,
+                    "armed_cleared": True,
                     "needs_selection": False,
                     "deduplicated": True,
                     "bac_mg_per_100ml": bac_val,
@@ -2286,7 +2286,13 @@ def create_edge_app(
             xls_stat = adb_dep.get_last_xls_stat(health.device_serial)
             if xls_stat is not None:
                 ba_state["xls_last_stat"] = xls_stat
-            records = await adb_dep.pull_xls_records(health.device_serial)
+            try:
+                records = await adb_dep.pull_xls_records(health.device_serial)
+            except (AdbDeviceError, AdbCommandError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
             if not records:
                 return {
                     "newly_added": 0,

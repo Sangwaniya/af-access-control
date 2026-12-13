@@ -405,9 +405,33 @@ public final class FloatingBaOverlayService extends Service {
 
         boolean autoExpand = intent.getBooleanExtra("auto_expand", false)
                 || ACTION_EXPAND_POPUP.equals(intent.getAction());
+        if (intent.getBooleanExtra("refresh_over_http", false) && !autoExpand) {
+            refreshOverHttpInBackground();
+        }
         if (autoExpand) {
             openExpandedPopup();
         }
+    }
+
+    private void refreshOverHttpInBackground() {
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                final JSONObject rosterPayload = fetchFromUsbBridge(0);
+                final JSONObject recPayload = fetchRecordsFromUsbBridge();
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        if (rosterPayload != null) {
+                            applyRosterPayload(rosterPayload, false, false);
+                        }
+                        if (recPayload != null) {
+                            applyRecordsPayload(recPayload, false);
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private int dp(int value) {
@@ -1117,9 +1141,6 @@ public final class FloatingBaOverlayService extends Service {
     }
 
     private void applyRecordsPayload(JSONObject payload, boolean fromCache) {
-        if (!showingRecordsTab) {
-            return;
-        }
         baRecords.clear();
         if (payload != null) {
             JSONArray items = payload.optJSONArray("items");
@@ -1139,6 +1160,9 @@ public final class FloatingBaOverlayService extends Service {
                     ));
                 }
             }
+        }
+        if (!isExpanded || !showingRecordsTab) {
+            return;
         }
         updateExpandedHeaderAndBanner();
         if (listView != null && emptyListView != null) {
@@ -1279,10 +1303,8 @@ public final class FloatingBaOverlayService extends Service {
         executor.execute(new Runnable() {
             @Override
             public void run() {
-                boolean armedViaHttp = postArmToWorkstation(user);
-                if (!armedViaHttp) {
-                    writeActiveSessionFallback(user);
-                }
+                writeActiveSessionFallback(user);
+                postArmToWorkstation(user);
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -1547,8 +1569,7 @@ public final class FloatingBaOverlayService extends Service {
             return;
         }
         if (!"NONE".equals(sig) && !sig.equals(lastXlsSignature) && !syncInFlight) {
-            lastXlsSignature = sig;
-            triggerXlsSyncToWorkstation();
+            triggerXlsSyncToWorkstation(sig);
         }
     }
 
@@ -1562,12 +1583,30 @@ public final class FloatingBaOverlayService extends Service {
             public void run() {
                 HttpURLConnection conn = null;
                 boolean reachable = false;
+                String pingGate = "";
+                boolean hasPingArmed = false;
+                boolean pingArmedActive = false;
                 try {
                     conn = (HttpURLConnection) new URL(EDGE_BASE_URL + "/api/breathalyzer/ping").openConnection();
                     conn.setRequestMethod("GET");
                     conn.setConnectTimeout(900);
                     conn.setReadTimeout(900);
-                    reachable = conn.getResponseCode() == 200;
+                    if (conn.getResponseCode() == 200) {
+                        reachable = true;
+                        BufferedReader br = new BufferedReader(
+                                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                        );
+                        StringBuilder pb = new StringBuilder();
+                        String pl;
+                        while ((pl = br.readLine()) != null) {
+                            pb.append(pl);
+                        }
+                        br.close();
+                        JSONObject pobj = new JSONObject(pb.toString());
+                        pingGate = pobj.optString("gate_id", "");
+                        hasPingArmed = pobj.has("armed_active");
+                        pingArmedActive = pobj.optBoolean("armed_active", false);
+                    }
                 } catch (Exception ignored) {
                     reachable = false;
                 } finally {
@@ -1581,12 +1620,34 @@ public final class FloatingBaOverlayService extends Service {
                     consecutiveBridgeFailures += 1;
                 }
                 final int misses = consecutiveBridgeFailures;
+                final String resolvedPingGate = pingGate;
+                final boolean resolvedHasArmed = hasPingArmed;
+                final boolean resolvedArmedActive = pingArmedActive;
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
                         pingInFlight = false;
                         if (misses >= MAX_BRIDGE_MISSES_BEFORE_HIDE) {
                             stopSelf();
+                            return;
+                        }
+                        if (!resolvedPingGate.isEmpty()
+                                && !"null".equalsIgnoreCase(resolvedPingGate)
+                                && !resolvedPingGate.equalsIgnoreCase(gateId)) {
+                            gateId = resolvedPingGate.toUpperCase();
+                            updatePillUi();
+                        }
+                        if (resolvedHasArmed
+                                && !resolvedArmedActive
+                                && armedEmployeeName != null
+                                && (System.currentTimeMillis() - armedAtMs) > 2500L) {
+                            clearArmedLocalState();
+                            deleteLocalActiveSessionFile();
+                            updatePillUi();
+                            updateExpandedHeaderAndBanner();
+                            if (adapter != null) {
+                                adapter.notifyDataSetChanged();
+                            }
                         }
                     }
                 });
@@ -1627,7 +1688,7 @@ public final class FloatingBaOverlayService extends Service {
                     conn = (HttpURLConnection) new URL(EDGE_BASE_URL + "/api/breathalyzer/live_capture").openConnection();
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(2500);
-                    conn.setReadTimeout(4500);
+                    conn.setReadTimeout(8000);
                     conn.setDoOutput(true);
                     conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
                     OutputStream os = conn.getOutputStream();
@@ -1661,21 +1722,24 @@ public final class FloatingBaOverlayService extends Service {
                         syncInFlight = false;
                         if (finalResp != null) {
                             boolean saved = finalResp.optBoolean("saved_to_db", false);
-                            boolean cleared = finalResp.optBoolean("armed_cleared", false) || saved;
+                            boolean deduped = finalResp.optBoolean("deduplicated", false);
+                            boolean cleared = finalResp.optBoolean("armed_cleared", false) || saved || deduped;
                             boolean needsSelection = finalResp.optBoolean("needs_selection", false);
                             String speak = finalResp.optString("speak_text", "");
                             if (cleared) {
                                 clearArmedLocalState();
                                 deleteLocalActiveSessionFile();
-                                lastEventNote = !speak.isEmpty() && !"null".equalsIgnoreCase(speak)
-                                        ? speak + " · Selection cleared."
-                                        : "Test recorded — selection auto-cleared.";
-                                lastWarningMode = false;
-                                Toast.makeText(
-                                        FloatingBaOverlayService.this,
-                                        lastEventNote,
-                                        Toast.LENGTH_LONG
-                                ).show();
+                                if (!deduped) {
+                                    lastEventNote = !speak.isEmpty() && !"null".equalsIgnoreCase(speak)
+                                            ? speak + " · Selection cleared."
+                                            : "Test recorded — selection auto-cleared.";
+                                    lastWarningMode = false;
+                                    Toast.makeText(
+                                            FloatingBaOverlayService.this,
+                                            lastEventNote,
+                                            Toast.LENGTH_LONG
+                                    ).show();
+                                }
                                 updatePillUi();
                                 if (isExpanded) {
                                     if (showingRecordsTab) {
@@ -1718,7 +1782,7 @@ public final class FloatingBaOverlayService extends Service {
         });
     }
 
-    private void triggerXlsSyncToWorkstation() {
+    private void triggerXlsSyncToWorkstation(final String syncedSig) {
         syncInFlight = true;
         executor.execute(new Runnable() {
             @Override
@@ -1734,7 +1798,7 @@ public final class FloatingBaOverlayService extends Service {
                     conn = (HttpURLConnection) new URL(EDGE_BASE_URL + "/api/breathalyzer/sync").openConnection();
                     conn.setRequestMethod("POST");
                     conn.setConnectTimeout(2500);
-                    conn.setReadTimeout(4500);
+                    conn.setReadTimeout(15000);
                     conn.setDoOutput(true);
                     conn.getOutputStream().close();
                     if (conn.getResponseCode() == 200) {
@@ -1763,6 +1827,7 @@ public final class FloatingBaOverlayService extends Service {
                     public void run() {
                         syncInFlight = false;
                         if (finalResp != null) {
+                            lastXlsSignature = syncedSig;
                             boolean armedCleared = finalResp.optBoolean("armed_cleared", false);
                             boolean needsSelection = finalResp.optBoolean("needs_selection", false);
                             String note = finalResp.optString("event_note", "");

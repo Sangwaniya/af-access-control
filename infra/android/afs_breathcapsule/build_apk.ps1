@@ -49,9 +49,11 @@ $JavaFiles = Get-ChildItem -Path (Join-Path $Root "src") -Recurse -Filter "*.jav
 & javac -Xlint:-options -source 8 -target 8 -bootclasspath $PlatformJar -d $ClsDir $JavaFiles
 if ($LASTEXITCODE -ne 0) { throw "javac failed" }
 
-$ClassFiles = Get-ChildItem -Path $ClsDir -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
-$QuotedClasses = ($ClassFiles | ForEach-Object { "`"$_`"" }) -join ' '
-& cmd /c "`"$D8`" --min-api 24 --lib `"$PlatformJar`" --output `"$DexDir`" $QuotedClasses"
+$ClassesJar = Join-Path $OutBuild "classes.jar"
+Remove-Item -Force $ClassesJar -ErrorAction SilentlyContinue
+& jar cf $ClassesJar -C $ClsDir .
+if ($LASTEXITCODE -ne 0) { throw "jar packaging failed" }
+& cmd /c "`"$D8`" --min-api 24 --lib `"$PlatformJar`" --output `"$DexDir`" `"$ClassesJar`""
 if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
 
 Add-Type -AssemblyName System.IO.Compression
