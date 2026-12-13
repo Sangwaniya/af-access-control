@@ -336,10 +336,10 @@ export function TejasHeritageStrip() {
               <HudFrame caption="STATION EST.">
                 <div style={{ padding: "0.85rem 1rem" }}>
                   <div style={{ fontSize: "1.65rem", fontWeight: 700 }}>
-                    <StatCounter value={1940} />
+                    <StatCounter value={1940} useGrouping={false} />
                   </div>
                   <div className="iaf-hud-label" style={{ marginTop: "0.2rem" }}>
-                    COIMBATORE, TN
+                    SULUR, COIMBATORE, TN
                   </div>
                 </div>
               </HudFrame>

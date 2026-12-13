@@ -6,12 +6,15 @@ interface StatCounterProps {
   decimals?: number;
   suffix?: string;
   prefix?: string;
+  useGrouping?: boolean;
 }
 
-function formatStat(value: number, decimals: number): string {
-  return decimals > 0
-    ? value.toFixed(decimals)
-    : Math.round(value).toLocaleString("en-IN");
+function formatStat(value: number, decimals: number, useGrouping = true): string {
+  if (decimals > 0) {
+    return value.toFixed(decimals);
+  }
+  const rounded = Math.round(value);
+  return useGrouping ? rounded.toLocaleString("en-IN") : String(rounded);
 }
 
 function AnimatedStatCounter({
@@ -19,6 +22,7 @@ function AnimatedStatCounter({
   decimals = 0,
   suffix = "",
   prefix = "",
+  useGrouping = true,
 }: StatCounterProps) {
   const ref = useRef<HTMLSpanElement | null>(null);
   const inView = useInView(ref, { once: true, amount: 0.4 });
@@ -55,7 +59,7 @@ function AnimatedStatCounter({
   return (
     <span ref={ref} className="afs-mono">
       {prefix}
-      {formatStat(display, decimals)}
+      {formatStat(display, decimals, useGrouping)}
       {suffix}
     </span>
   );
@@ -70,7 +74,7 @@ export function StatCounter(props: StatCounterProps) {
     return (
       <span className="afs-mono">
         {props.prefix ?? ""}
-        {formatStat(props.value, props.decimals ?? 0)}
+        {formatStat(props.value, props.decimals ?? 0, props.useGrouping ?? true)}
         {props.suffix ?? ""}
       </span>
     );
