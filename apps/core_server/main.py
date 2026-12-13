@@ -294,21 +294,18 @@ def create_app(
     application.include_router(ws_live_router)
 
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
-    icons_dir = ui_dist_dir / "icons"
-    if icons_dir.is_dir():
-        application.mount(
-            "/icons",
-            StaticFiles(directory=str(icons_dir)),
-            name="pwa-icons",
-        )
-
-    tesseract_dir = ui_dist_dir / "tesseract"
-    if tesseract_dir.is_dir():
-        application.mount(
-            "/tesseract",
-            StaticFiles(directory=str(tesseract_dir)),
-            name="offline-ocr-assets",
-        )
+    for url_prefix, subdir, mount_name in (
+        ("/icons", "icons", "pwa-icons"),
+        ("/images", "images", "ui-images"),
+        ("/tesseract", "tesseract", "offline-ocr-assets"),
+    ):
+        static_subdir = ui_dist_dir / subdir
+        if static_subdir.is_dir():
+            application.mount(
+                url_prefix,
+                StaticFiles(directory=str(static_subdir)),
+                name=mount_name,
+            )
 
     manifest_file = ui_dist_dir / "manifest.webmanifest"
     if manifest_file.is_file():

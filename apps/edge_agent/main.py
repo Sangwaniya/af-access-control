@@ -1644,6 +1644,40 @@ def create_edge_app(
                     await disconnect_task
 
     ui_dist_dir = Path(__file__).resolve().parents[1] / "core_server" / "ui_dist"
+    for url_prefix, subdir, mount_name in (
+        ("/icons", "icons", "edge-pwa-icons"),
+        ("/images", "images", "edge-ui-images"),
+        ("/tesseract", "tesseract", "edge-offline-ocr-assets"),
+    ):
+        static_subdir = ui_dist_dir / subdir
+        if static_subdir.is_dir():
+            application.mount(
+                url_prefix,
+                StaticFiles(directory=str(static_subdir)),
+                name=mount_name,
+            )
+
+    manifest_file = ui_dist_dir / "manifest.webmanifest"
+    if manifest_file.is_file():
+
+        @application.get("/manifest.webmanifest", include_in_schema=False)
+        async def serve_edge_pwa_manifest() -> FileResponse:
+            return FileResponse(
+                manifest_file,
+                media_type="application/manifest+json; charset=utf-8",
+            )
+
+    sw_file = ui_dist_dir / "sw.js"
+    if sw_file.is_file():
+
+        @application.get("/sw.js", include_in_schema=False)
+        async def serve_edge_pwa_service_worker() -> FileResponse:
+            return FileResponse(
+                sw_file,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+            )
+
     index_html = ui_dist_dir / "index.html"
     if index_html.is_file():
         assets_dir = ui_dist_dir / "assets"
