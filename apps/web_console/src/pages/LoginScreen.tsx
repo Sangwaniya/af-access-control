@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -18,7 +18,6 @@ import { formatOperatorError } from "../components/FeedbackBanner";
 import { MoonIcon, SunIcon } from "../components/Icons";
 import { HudFrame } from "../components/iaf/HudFrame";
 import { IafFooter } from "../components/iaf/IafFooter";
-import { JetScene } from "../components/iaf/JetScene";
 import { Reveal } from "../components/iaf/Reveal";
 import { TejasHeritageStrip } from "../components/iaf/TejasHeritageStrip";
 import { TricolourWipe } from "../components/iaf/TricolourWipe";
@@ -29,6 +28,29 @@ interface LoginScreenProps {
   onToggleColorMode?: () => void;
 }
 
+const LOGIN_HERO_PHOTOS = [
+  {
+    base: "/images/tejas/tejas-sq18-flight",
+    alt: "HAL Tejas LA-5018 of No. 18 Squadron Flying Bullets in flight",
+  },
+  {
+    base: "/images/tejas/tejas-sq45-flight",
+    alt: "HAL Tejas of No. 45 Squadron Flying Daggers in flight",
+  },
+  {
+    base: "/images/tejas/tejas-formation",
+    alt: "HAL Tejas aircraft flying in formation",
+  },
+  {
+    base: "/images/sulur/sulur-flight-line",
+    alt: "HAL Tejas flight line at Air Force Station Sulur",
+  },
+  {
+    base: "/images/sulur/sulur-pilots",
+    alt: "Indian Air Force pilots and ground crew at Air Force Station Sulur",
+  },
+];
+
 export function LoginScreen({
   onLoginSuccess,
   colorMode = "dark",
@@ -38,6 +60,21 @@ export function LoginScreen({
   const [password, setPassword] = useState("");
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [activePhotoIndex, setActivePhotoIndex] = useState(0);
+
+  useEffect(() => {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.matchMedia === "function" &&
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const timer = window.setInterval(() => {
+      setActivePhotoIndex((prev) => (prev + 1) % LOGIN_HERO_PHOTOS.length);
+    }, 5000);
+    return () => window.clearInterval(timer);
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -72,16 +109,22 @@ export function LoginScreen({
       <div className="iaf-tricolour-hairline" aria-hidden="true" />
 
       <div className="iaf-hero-shell iaf-film-grain" style={{ flex: "1 0 auto" }}>
-        <img
-          src="/images/tejas/tejas-sq18-flight-1024.webp"
-          srcSet="/images/tejas/tejas-sq18-flight-640.webp 640w, /images/tejas/tejas-sq18-flight-1024.webp 1024w, /images/tejas/tejas-sq18-flight-1600.webp 1600w"
-          sizes="100vw"
-          alt="HAL Tejas LA-5018 of No. 18 Squadron Flying Bullets in flight"
-          loading="eager"
-          className="iaf-hero-photo"
-        />
+        {LOGIN_HERO_PHOTOS.map((photo, idx) => (
+          <img
+            key={photo.base}
+            src={`${photo.base}-1024.webp`}
+            srcSet={`${photo.base}-640.webp 640w, ${photo.base}-1024.webp 1024w, ${photo.base}-1600.webp 1600w`}
+            sizes="100vw"
+            alt={photo.alt}
+            loading={idx === 0 ? "eager" : "lazy"}
+            className="iaf-hero-photo"
+            style={{
+              opacity: idx === activePhotoIndex ? 0.78 : 0,
+              transition: "opacity 900ms cubic-bezier(0.22, 1, 0.36, 1)",
+            }}
+          />
+        ))}
         <div className="iaf-hero-scrim" aria-hidden="true" />
-        <JetScene />
 
         <Center
           padding={6}
@@ -101,6 +144,7 @@ export function LoginScreen({
           >
             {/* Left: Editorial IAF Hero Copy */}
             <Reveal>
+              <div className="iaf-hero-copy">
               <VStack gap={3} hAlign="start">
                 <HStack gap={2} vAlign="center" wrap="wrap">
                   <img
@@ -147,11 +191,12 @@ export function LoginScreen({
 
                 <div
                   className="iaf-hud-label"
-                  style={{ marginTop: "0.5rem", opacity: 0.9 }}
+                  style={{ marginTop: "0.5rem" }}
                 >
                   AFS SULUR • NO. 18 &amp; NO. 45 SQUADRONS • 11°00′49″N 77°09′35″E
                 </div>
               </VStack>
+              </div>
             </Reveal>
 
             {/* Right: Existing Operator Sign-In Card (unchanged logic & fields) */}

@@ -61,7 +61,7 @@ export default function JetCanvasInner() {
 
     // Aircraft group
     const jet = new THREE.Group();
-    jet.scale.setScalar(0.92);
+    jet.scale.setScalar(0.76);
 
     const fuselageGeo = new THREE.CylinderGeometry(0.16, 0.24, 3.1, 10);
     const fuselageMat = new THREE.MeshStandardMaterial({
@@ -201,11 +201,11 @@ export default function JetCanvasInner() {
       const easedFly = 1 - Math.pow(1 - flyProgress, 3);
       const scrollRatio = Math.min(1, window.scrollY / Math.max(1, window.innerHeight));
 
-      const targetX = THREE.MathUtils.lerp(-3.5, 1.15 - scrollRatio * 0.6, easedFly);
+      const targetX = THREE.MathUtils.lerp(-3.6, -1.05 - scrollRatio * 0.45, easedFly);
       const targetY =
-        THREE.MathUtils.lerp(-0.9, 0.25 + Math.sin(t * 0.9) * 0.08, easedFly) +
+        THREE.MathUtils.lerp(0.15, 1.42 + Math.sin(t * 0.9) * 0.07, easedFly) +
         scrollRatio * 0.35;
-      const targetZ = THREE.MathUtils.lerp(-2.0, 0.0, easedFly);
+      const targetZ = THREE.MathUtils.lerp(-1.8, 0.0, easedFly);
 
       jet.position.set(targetX, targetY, targetZ);
 
