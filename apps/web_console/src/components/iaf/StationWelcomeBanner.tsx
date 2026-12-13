@@ -136,7 +136,7 @@ export function StationWelcomeBanner() {
                   color: "var(--iaf-offwhite)",
                 }}
               >
-                Captain Nikhil का Air Force Station Sulur — Trident Access Management में स्वागत है
+                Air Force Station Sulur — Trident Access Management
               </h2>
               <div
                 style={{
