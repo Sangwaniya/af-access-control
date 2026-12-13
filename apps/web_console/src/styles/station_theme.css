@@ -902,7 +902,7 @@ main .astryx-heading[data-level="2"] {
   letter-spacing: 0.02em;
 }
 
-/* Horizontal website-style page banner for tab headers */
+/* Horizontal website-style page banner for tab headers (Light & Dark adaptive) */
 .iaf-page-banner {
   position: relative;
   width: 100%;
@@ -919,6 +919,64 @@ main .astryx-heading[data-level="2"] {
   color: var(--iaf-offwhite);
   --color-text-primary: var(--iaf-offwhite);
   --color-text-secondary: var(--iaf-ink-muted-dark);
+}
+
+[data-theme="light"] .iaf-page-banner,
+[data-astryx-scheme="light"] .iaf-page-banner {
+  background: linear-gradient(
+    95deg,
+    #FAF8F3 0%,
+    var(--iaf-offwhite-surface) 64%,
+    rgba(93, 138, 168, 0.22) 100%
+  );
+  color: var(--iaf-ink-on-light);
+  border-color: rgba(10, 26, 51, 0.18);
+  --color-text-primary: var(--iaf-ink-on-light);
+  --color-text-secondary: var(--iaf-ink-muted-light);
+}
+
+/* SegmentedControl & Buttons inside .iaf-page-banner: guaranteed contrast */
+.iaf-page-banner [role="radiogroup"],
+.iaf-page-banner [role="tablist"] {
+  background: rgba(10, 26, 51, 0.45) !important;
+  border: 1px solid var(--iaf-border-hairline) !important;
+}
+
+[data-theme="light"] .iaf-page-banner [role="radiogroup"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="radiogroup"],
+[data-theme="light"] .iaf-page-banner [role="tablist"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="tablist"] {
+  background: rgba(10, 26, 51, 0.08) !important;
+  border: 1px solid rgba(10, 26, 51, 0.16) !important;
+}
+
+.iaf-page-banner [role="radio"][aria-checked="true"],
+.iaf-page-banner [role="radio"][aria-checked="true"] *,
+.iaf-page-banner [role="tab"][aria-selected="true"],
+.iaf-page-banner [role="tab"][aria-selected="true"] *,
+.iaf-page-banner [data-selected="true"],
+.iaf-page-banner [data-selected="true"] * {
+  background-color: var(--iaf-blue) !important;
+  color: var(--iaf-offwhite) !important;
+  font-weight: 700 !important;
+}
+
+.iaf-page-banner [role="radio"][aria-checked="false"],
+.iaf-page-banner [role="radio"][aria-checked="false"] *,
+.iaf-page-banner [role="tab"][aria-selected="false"],
+.iaf-page-banner [role="tab"][aria-selected="false"] * {
+  color: var(--iaf-ink-muted-dark) !important;
+}
+
+[data-theme="light"] .iaf-page-banner [role="radio"][aria-checked="false"],
+[data-theme="light"] .iaf-page-banner [role="radio"][aria-checked="false"] *,
+[data-astryx-scheme="light"] .iaf-page-banner [role="radio"][aria-checked="false"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="radio"][aria-checked="false"] *,
+[data-theme="light"] .iaf-page-banner [role="tab"][aria-selected="false"],
+[data-theme="light"] .iaf-page-banner [role="tab"][aria-selected="false"] *,
+[data-astryx-scheme="light"] .iaf-page-banner [role="tab"][aria-selected="false"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="tab"][aria-selected="false"] * {
+  color: var(--iaf-ink-on-light) !important;
 }
 
 .iaf-topnav-wrap header,
