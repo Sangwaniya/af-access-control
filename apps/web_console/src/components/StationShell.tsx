@@ -47,6 +47,7 @@ import {
   VisitorPassIcon,
 } from "./Icons";
 import { IafFooter } from "./iaf/IafFooter";
+import { StationWelcomeBanner } from "./iaf/StationWelcomeBanner";
 
 export interface NavTabItem {
   id: AppTabId;
@@ -460,6 +461,7 @@ export function StationShell({
           </SideNav>
         }
       >
+        <StationWelcomeBanner />
         {prefersReduced ? (
           children
         ) : (
