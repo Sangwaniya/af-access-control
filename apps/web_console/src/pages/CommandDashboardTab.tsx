@@ -395,6 +395,7 @@ export function CommandDashboardTab({
 
   return (
     <VStack gap={4}>
+      <div className="iaf-page-banner">
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>Station Live Command</Heading>
@@ -454,6 +455,7 @@ export function CommandDashboardTab({
           />
         </HStack>
       </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={statusMsg}

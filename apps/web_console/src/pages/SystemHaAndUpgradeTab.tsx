@@ -281,6 +281,7 @@ export function SystemHaAndUpgradeTab({
 
   return (
     <VStack gap={4}>
+      <div className="iaf-page-banner">
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
         <HStack gap={2} vAlign="center">
           <ServerStackIcon width={18} height={18} />
@@ -305,6 +306,7 @@ export function SystemHaAndUpgradeTab({
           />
         </HStack>
       </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={statusMsg}

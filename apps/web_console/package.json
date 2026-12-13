@@ -13,13 +13,20 @@
   "dependencies": {
     "@astryxdesign/core": "0.7.19",
     "@astryxdesign/theme-neutral": "0.7.19",
+    "@fontsource/barlow-condensed": "^5.3.1",
+    "@fontsource/ibm-plex-mono": "^5.3.2",
+    "@fontsource/ibm-plex-sans": "^5.3.1",
+    "@fontsource/noto-sans-devanagari": "^5.3.2",
     "@stylexjs/stylex": "0.19.0",
     "@tesseract.js-data/eng": "^1.0.0",
+    "@types/three": "^0.187.0",
+    "framer-motion": "^15.0.2",
     "jsqr": "^1.4.0",
     "qrcode": "^1.5.4",
     "react": "^19.3.0",
     "react-dom": "^19.3.0",
-    "tesseract.js": "^7.0.0"
+    "tesseract.js": "^7.0.0",
+    "three": "^0.187.0"
   },
   "devDependencies": {
     "@astryxdesign/cli": "0.7.19",

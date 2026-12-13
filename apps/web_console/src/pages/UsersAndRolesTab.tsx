@@ -565,6 +565,7 @@ export function UsersAndRolesTab({
 
   return (
     <VStack gap={4}>
+      <div className="iaf-page-banner">
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>Users, Roles, Feature Permissions &amp; Pass Access</Heading>
@@ -583,6 +584,7 @@ export function UsersAndRolesTab({
           <SegmentedControlItem value="ACCESS" label="Area Access, Validity & Shifts" />
         </SegmentedControl>
       </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={statusMsg}

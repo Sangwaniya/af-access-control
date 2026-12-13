@@ -337,6 +337,7 @@ export function UniversalSearchTab({
 
   return (
     <VStack gap={4}>
+      <div className="iaf-page-banner">
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>Universal Station Search</Heading>
@@ -363,6 +364,7 @@ export function UniversalSearchTab({
           />
         </HStack>
       </HStack>
+      </div>
 
       <FeedbackBanner
         errorMsg={errorMsg}

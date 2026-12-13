@@ -1,14 +1,41 @@
 :root {
-  --font-sans: system-ui, -apple-system, "Segoe UI", Roboto, Ubuntu, Cantarell, sans-serif;
-  --font-mono: ui-monospace, "Cascadia Mono", "Ubuntu Mono", Consolas, monospace;
+  /* IAF Editorial Military Design Tokens */
+  --iaf-navy: #0A1A33;
+  --iaf-navy-deep: #071326;
+  --iaf-navy-surface: #0E2242;
+  --iaf-navy-elevated: #142C52;
+  --iaf-blue: #00308F;
+  --iaf-steel: #5D8AA8;
+  --iaf-offwhite: #F4F1EA;
+  --iaf-offwhite-surface: #ECE7DC;
+  --iaf-offwhite-muted: #D9D2C5;
+  --iaf-saffron: #FF9933;
+  --iaf-green: #138808;
+  --iaf-gold: #D4AF37;
+
+  --iaf-ink-on-dark: #F4F1EA;
+  --iaf-ink-muted-dark: #B6C5D6;
+  --iaf-ink-on-light: #0A1A33;
+  --iaf-ink-muted-light: #354963;
+
+  --font-heading: "Barlow Condensed", "Oswald", system-ui, sans-serif;
+  --font-sans: "IBM Plex Sans", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, "Cascadia Mono", monospace;
+  --font-devanagari: "Noto Sans Devanagari", "IBM Plex Sans", sans-serif;
   --font-family-body: var(--font-sans);
-  --font-family-heading: var(--font-sans);
+  --font-family-heading: var(--font-heading);
   --font-family-code: var(--font-mono);
 
-  --afs-green: #10b981;
-  --afs-amber: #f59e0b;
-  --afs-red: #ef4444;
-  --afs-sky: #0284c7;
+  --iaf-ease: cubic-bezier(0.22, 1, 0.36, 1);
+  --iaf-radius-frame: 2px;
+  --iaf-radius-card: 4px;
+  --iaf-border-hairline: rgba(93, 138, 168, 0.28);
+  --iaf-border-strong: rgba(93, 138, 168, 0.55);
+
+  --afs-green: var(--iaf-green);
+  --afs-amber: var(--iaf-saffron);
+  --afs-red: #dc2626;
+  --afs-sky: var(--iaf-steel);
 }
 
 html,
@@ -25,15 +52,39 @@ body,
 }
 
 html[data-theme="light"],
-html[data-astryx-scheme="light"] {
-  background-color: #f1f5f9;
-  color: #0f172a;
+html[data-astryx-scheme="light"],
+[data-astryx-theme="afs-tactical"][data-astryx-scheme="light"] {
+  background-color: var(--iaf-offwhite);
+  color: var(--iaf-ink-on-light);
+  --color-background-body: var(--iaf-offwhite);
+  --color-background-surface: var(--iaf-offwhite-surface);
+  --color-background-card: #FAF8F3;
+  --color-text-primary: var(--iaf-ink-on-light);
+  --color-text-secondary: var(--iaf-ink-muted-light);
+  --color-accent: var(--iaf-blue);
+  --color-border: rgba(10, 26, 51, 0.16);
+  --color-border-emphasized: rgba(0, 48, 143, 0.38);
+  --font-family-heading: var(--font-heading);
+  --font-family-body: var(--font-sans);
+  --font-family-code: var(--font-mono);
 }
 
 html[data-theme="dark"],
-html[data-astryx-scheme="dark"] {
-  background-color: #070d19;
-  color: #f8fafc;
+html[data-astryx-scheme="dark"],
+[data-astryx-theme="afs-tactical"][data-astryx-scheme="dark"] {
+  background-color: var(--iaf-navy);
+  color: var(--iaf-ink-on-dark);
+  --color-background-body: var(--iaf-navy);
+  --color-background-surface: var(--iaf-navy-surface);
+  --color-background-card: var(--iaf-navy-elevated);
+  --color-text-primary: var(--iaf-ink-on-dark);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+  --color-accent: var(--iaf-steel);
+  --color-border: var(--iaf-border-hairline);
+  --color-border-emphasized: var(--iaf-border-strong);
+  --font-family-heading: var(--font-heading);
+  --font-family-body: var(--font-sans);
+  --font-family-code: var(--font-mono);
 }
 
 .mono,
@@ -625,4 +676,326 @@ html[data-astryx-scheme="dark"] {
   place-self: auto !important;
   align-self: auto !important;
   justify-self: auto !important;
+}
+
+/* ============================================================
+   IAF Editorial Military Styling & Tactical HUD Primitives
+   ============================================================ */
+
+.astryx-heading,
+h1, h2, h3, h4, h5, h6 {
+  font-family: var(--font-heading);
+  letter-spacing: 0.02em;
+}
+
+.iaf-motto {
+  font-family: var(--font-devanagari);
+  color: var(--iaf-gold);
+  letter-spacing: 0.04em;
+}
+
+.iaf-hud-label {
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  letter-spacing: 0.12em;
+  text-transform: uppercase;
+  color: var(--iaf-steel);
+}
+
+/* Tricolour hairline divider */
+.iaf-tricolour-hairline {
+  height: 2px;
+  width: 100%;
+  background: linear-gradient(
+    90deg,
+    var(--iaf-saffron) 0%,
+    var(--iaf-saffron) 33.33%,
+    var(--iaf-offwhite) 33.33%,
+    var(--iaf-offwhite) 66.66%,
+    var(--iaf-green) 66.66%,
+    var(--iaf-green) 100%
+  );
+}
+
+/* Faint tactical grid + topographic backdrop */
+.iaf-grid-backdrop {
+  background-image:
+    linear-gradient(to right, rgba(93, 138, 168, 0.06) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(93, 138, 168, 0.06) 1px, transparent 1px);
+  background-size: 40px 40px;
+}
+
+/* Subtle film grain overlay (non-interactive) */
+.iaf-film-grain {
+  position: relative;
+}
+.iaf-film-grain::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  opacity: 0.035;
+  background-image: radial-gradient(rgba(244, 241, 234, 0.8) 0.5px, transparent 0.5px);
+  background-size: 3px 3px;
+  z-index: 1;
+}
+
+/* Corner-bracket HUD frame */
+.iaf-hud-frame {
+  position: relative;
+  border: 1px solid var(--iaf-border-hairline);
+  border-radius: var(--iaf-radius-frame);
+  background: var(--color-background-surface);
+}
+
+.iaf-hud-bracket {
+  position: absolute;
+  width: 10px;
+  height: 10px;
+  pointer-events: none;
+  z-index: 3;
+  border-color: var(--iaf-steel);
+  border-style: solid;
+  transition: border-color 300ms var(--iaf-ease), transform 450ms var(--iaf-ease);
+}
+.iaf-hud-bracket--tl { top: -1px; left: -1px; border-width: 2px 0 0 2px; }
+.iaf-hud-bracket--tr { top: -1px; right: -1px; border-width: 2px 2px 0 0; }
+.iaf-hud-bracket--bl { bottom: -1px; left: -1px; border-width: 0 0 2px 2px; }
+.iaf-hud-bracket--br { bottom: -1px; right: -1px; border-width: 0 2px 2px 0; }
+
+.iaf-hud-frame:hover .iaf-hud-bracket {
+  border-color: var(--iaf-gold);
+}
+
+/* Link underline sweep */
+.iaf-link-sweep {
+  position: relative;
+  text-decoration: none;
+  color: inherit;
+}
+.iaf-link-sweep::after {
+  content: "";
+  position: absolute;
+  left: 0;
+  bottom: -2px;
+  width: 100%;
+  height: 1px;
+  background: var(--iaf-saffron);
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 420ms var(--iaf-ease);
+}
+.iaf-link-sweep:hover::after,
+.iaf-link-sweep:focus-visible::after {
+  transform: scaleX(1);
+}
+
+/* Editorial Hero & Image Overlay */
+.iaf-hero-shell {
+  position: relative;
+  overflow: hidden;
+  background: var(--iaf-navy);
+  color: var(--iaf-offwhite);
+  border-bottom: 1px solid var(--iaf-border-hairline);
+}
+
+.iaf-hero-photo {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  opacity: 0.42;
+  filter: contrast(1.06) saturate(0.9);
+}
+
+.iaf-hero-scrim {
+  position: absolute;
+  inset: 0;
+  background: linear-gradient(
+    110deg,
+    rgba(10, 26, 51, 0.96) 0%,
+    rgba(10, 26, 51, 0.84) 48%,
+    rgba(0, 48, 143, 0.46) 100%
+  );
+}
+
+/* Aircraft marquee strip */
+.iaf-marquee-track {
+  display: flex;
+  gap: 2.5rem;
+  white-space: nowrap;
+  animation: iaf-marquee-scroll 34s linear infinite;
+}
+.iaf-marquee-track:hover {
+  animation-play-state: paused;
+}
+
+@keyframes iaf-marquee-scroll {
+  0% { transform: translateX(0); }
+  100% { transform: translateX(-50%); }
+}
+
+/* Shrinking editorial top bar on scroll */
+.iaf-topnav-wrap {
+  transition: padding-block 320ms var(--iaf-ease), background-color 320ms var(--iaf-ease);
+}
+.iaf-topnav-wrap[data-scrolled="true"] .astryx-topnav {
+  min-height: 46px;
+}
+
+/* Official IAF Air Force Theme for Sidebar & TopNav (Light & Dark) */
+.iaf-topnav-wrap nav[aria-label="Side navigation"],
+.iaf-topnav-wrap aside {
+  background-color: var(--iaf-navy) !important;
+  color: var(--iaf-offwhite) !important;
+  border-inline-end: 1px solid var(--iaf-border-hairline) !important;
+  --color-background-surface: var(--iaf-navy);
+  --color-background-card: var(--iaf-navy-elevated);
+  --color-background-muted: rgba(93, 138, 168, 0.18);
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+  --color-border: var(--iaf-border-hairline);
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] button,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] a,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [role="menuitem"] {
+  color: var(--iaf-ink-muted-dark);
+  border-radius: 3px;
+  transition: background-color 200ms var(--iaf-ease), color 200ms var(--iaf-ease), border-color 200ms var(--iaf-ease);
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] button:hover,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] a:hover {
+  background-color: rgba(93, 138, 168, 0.16) !important;
+  color: var(--iaf-offwhite) !important;
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"] *,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] * {
+  color: var(--iaf-offwhite) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.015em;
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] {
+  background-color: rgba(0, 48, 143, 0.62) !important;
+  border-inline-start: 3px solid var(--iaf-saffron) !important;
+}
+
+/* Bold active inner tabs & section titles */
+[role="tab"][aria-selected="true"],
+[role="tab"][aria-selected="true"] *,
+[data-astryx-tab][data-selected="true"],
+[data-astryx-tab][data-selected="true"] * {
+  font-weight: 700 !important;
+}
+
+main h2,
+main .astryx-heading[data-level="2"] {
+  font-family: var(--font-heading);
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+/* Horizontal website-style page banner for tab headers (Light & Dark adaptive) */
+.iaf-page-banner {
+  position: relative;
+  width: 100%;
+  padding: 1.1rem 1.35rem;
+  border: 1px solid var(--iaf-border-hairline);
+  border-inline-start: 4px solid var(--iaf-saffron);
+  border-radius: var(--iaf-radius-card);
+  background: linear-gradient(
+    95deg,
+    var(--iaf-navy) 0%,
+    var(--iaf-navy-surface) 62%,
+    rgba(0, 48, 143, 0.72) 100%
+  );
+  color: var(--iaf-offwhite);
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+}
+
+[data-theme="light"] .iaf-page-banner,
+[data-astryx-scheme="light"] .iaf-page-banner {
+  background: linear-gradient(
+    95deg,
+    #FAF8F3 0%,
+    var(--iaf-offwhite-surface) 64%,
+    rgba(93, 138, 168, 0.22) 100%
+  );
+  color: var(--iaf-ink-on-light);
+  border-color: rgba(10, 26, 51, 0.18);
+  --color-text-primary: var(--iaf-ink-on-light);
+  --color-text-secondary: var(--iaf-ink-muted-light);
+}
+
+/* SegmentedControl & Buttons inside .iaf-page-banner: guaranteed contrast */
+.iaf-page-banner [role="radiogroup"],
+.iaf-page-banner [role="tablist"] {
+  background: rgba(10, 26, 51, 0.45) !important;
+  border: 1px solid var(--iaf-border-hairline) !important;
+}
+
+[data-theme="light"] .iaf-page-banner [role="radiogroup"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="radiogroup"],
+[data-theme="light"] .iaf-page-banner [role="tablist"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="tablist"] {
+  background: rgba(10, 26, 51, 0.08) !important;
+  border: 1px solid rgba(10, 26, 51, 0.16) !important;
+}
+
+.iaf-page-banner [role="radio"][aria-checked="true"],
+.iaf-page-banner [role="radio"][aria-checked="true"] *,
+.iaf-page-banner [role="tab"][aria-selected="true"],
+.iaf-page-banner [role="tab"][aria-selected="true"] *,
+.iaf-page-banner [data-selected="true"],
+.iaf-page-banner [data-selected="true"] * {
+  background-color: var(--iaf-blue) !important;
+  color: var(--iaf-offwhite) !important;
+  font-weight: 700 !important;
+}
+
+.iaf-page-banner [role="radio"][aria-checked="false"],
+.iaf-page-banner [role="radio"][aria-checked="false"] *,
+.iaf-page-banner [role="tab"][aria-selected="false"],
+.iaf-page-banner [role="tab"][aria-selected="false"] * {
+  color: var(--iaf-ink-muted-dark) !important;
+}
+
+[data-theme="light"] .iaf-page-banner [role="radio"][aria-checked="false"],
+[data-theme="light"] .iaf-page-banner [role="radio"][aria-checked="false"] *,
+[data-astryx-scheme="light"] .iaf-page-banner [role="radio"][aria-checked="false"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="radio"][aria-checked="false"] *,
+[data-theme="light"] .iaf-page-banner [role="tab"][aria-selected="false"],
+[data-theme="light"] .iaf-page-banner [role="tab"][aria-selected="false"] *,
+[data-astryx-scheme="light"] .iaf-page-banner [role="tab"][aria-selected="false"],
+[data-astryx-scheme="light"] .iaf-page-banner [role="tab"][aria-selected="false"] * {
+  color: var(--iaf-ink-on-light) !important;
+}
+
+.iaf-topnav-wrap header,
+.iaf-topnav-wrap .astryx-layout-header {
+  background-color: var(--iaf-navy-deep) !important;
+  color: var(--iaf-offwhite) !important;
+  border-bottom: 1px solid var(--iaf-border-hairline) !important;
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+}
+
+/* Respect reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .iaf-marquee-track {
+    animation: none;
+  }
+  *,
+  *::before,
+  *::after {
+    scroll-behavior: auto !important;
+  }
 }

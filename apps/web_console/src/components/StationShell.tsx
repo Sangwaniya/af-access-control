@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { motion, useReducedMotion } from "framer-motion";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -45,6 +46,8 @@ import {
   VehicleIcon,
   VisitorPassIcon,
 } from "./Icons";
+import { IafFooter } from "./iaf/IafFooter";
+import { StationWelcomeBanner } from "./iaf/StationWelcomeBanner";
 
 export interface NavTabItem {
   id: AppTabId;
@@ -137,7 +140,17 @@ export function StationShell({
 }: StationShellProps) {
   const [istTime, setIstTime] = useState<string>(() => formatIstClock());
   const [searchOpen, setSearchOpen] = useState(false);
+  const [isScrolled, setIsScrolled] = useState(false);
+  const prefersReduced = useReducedMotion();
   const entityLookupRef = useRef<Map<string, InspectedEntity>>(new Map());
+
+  useEffect(() => {
+    function onScroll() {
+      setIsScrolled(window.scrollY > 18);
+    }
+    window.addEventListener("scroll", onScroll, { passive: true });
+    return () => window.removeEventListener("scroll", onScroll);
+  }, []);
 
   useEffect(() => {
     const timer = window.setInterval(() => {
@@ -319,7 +332,9 @@ export function StationShell({
 
   return (
     <>
-      <AppShell
+      <div className="iaf-tricolour-hairline" aria-hidden="true" />
+      <div className="iaf-topnav-wrap iaf-grid-backdrop" data-scrolled={isScrolled ? "true" : "false"}>
+        <AppShell
         variant="elevated"
         height="fill"
         contentPadding={4}
@@ -328,7 +343,15 @@ export function StationShell({
           <TopNav
             label="Station Tactical Status Bar"
             heading={
-              <Text weight="semibold" size="sm">
+              <Text
+                weight="bold"
+                size="base"
+                style={{
+                  fontFamily: "var(--font-heading)",
+                  letterSpacing: "0.03em",
+                  color: "var(--iaf-offwhite)",
+                }}
+              >
                 {activeTabLabel}
               </Text>
             }
@@ -398,7 +421,13 @@ export function StationShell({
                 heading="Trident Access"
                 superheading="Air Force Station Sulur"
                 subheading="Unified Biometric & ANPR"
-                icon={<ShieldIcon width={20} height={20} />}
+                icon={
+                  <img
+                    src="/images/iaf/iaf-crest.svg"
+                    alt="Official Indian Air Force Crest"
+                    style={{ width: 24, height: 24, objectFit: "contain" }}
+                  />
+                }
               />
             }
             footer={
@@ -440,8 +469,22 @@ export function StationShell({
           </SideNav>
         }
       >
-        {children}
+        <StationWelcomeBanner />
+        {prefersReduced ? (
+          children
+        ) : (
+          <motion.div
+            key={activeTab}
+            initial={{ opacity: 0, y: 6 }}
+            animate={{ opacity: 1, y: 0 }}
+            transition={{ duration: 0.25, ease: [0.22, 1, 0.36, 1] }}
+          >
+            {children}
+          </motion.div>
+        )}
+        <IafFooter />
       </AppShell>
+      </div>
 
       <CommandPalette<GlobalSearchItem>
         isOpen={searchOpen}
