@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -47,6 +47,7 @@ import {
   type RecentFrtPunchesResponse,
   type VisitorPassResponse,
 } from "../api/types";
+import { BaGatePunchPopupDialog } from "../components/BaGatePunchPopupDialog";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import {
@@ -97,6 +98,11 @@ export function BaMachineTab({
   const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
   const [armedLabel, setArmedLabel] = useState<string | null>(null);
   const [recentPunches, setRecentPunches] = useState<RecentFrtPunchItem[]>([]);
+  const [recentHasMore, setRecentHasMore] = useState(false);
+  const [recentTotalCount, setRecentTotalCount] = useState(0);
+  const [fetchingMoreRecent, setFetchingMoreRecent] = useState(false);
+  const [punchPopupOpen, setPunchPopupOpen] = useState(false);
+  const autoPopupKeyRef = useRef<string | null>(null);
   const [activeVisitors, setActiveVisitors] = useState<VisitorPassResponse[]>([]);
 
   // Active BA Test form state
@@ -147,7 +153,17 @@ export function BaMachineTab({
     setLoading(true);
     setErrorMsg(null);
     try {
-      const [reg, hw, punchesResp, visitors] = await Promise.all([
+      const hw = await fetchEdgeHardwareCapabilities(token);
+      const effectiveGate = hw?.capabilities.assigned_gate_id || baGateId;
+      if (
+        hw?.capabilities.assigned_gate_id &&
+        STATION_GATES.includes(
+          hw.capabilities.assigned_gate_id as (typeof STATION_GATES)[number]
+        )
+      ) {
+        setBaGateId(hw.capabilities.assigned_gate_id);
+      }
+      const [reg, punchesResp, visitors] = await Promise.all([
         apiRequest<BreathalyzerRegisterResponse>("/api/v1/visitors/ba-checks", {
           token,
           params: {
@@ -158,11 +174,42 @@ export function BaMachineTab({
             limit: 120,
           },
         }),
-        fetchEdgeHardwareCapabilities(token),
-        apiRequest<RecentFrtPunchesResponse>("/api/v1/edge-sync/recent-punches", {
-          token,
-          params: { limit: 12 },
-        }).catch(() => ({ items: [], server_time_utc: "" })),
+        hw
+          ? edgeHardwareRequest<RecentFrtPunchesResponse>(
+              hw.baseUrl,
+              "/api/v1/edge/hardware/ba/recent-punches",
+              {
+                token,
+                params: {
+                  gate_id: effectiveGate,
+                  limit: 10,
+                  offset: 0,
+                  entry_only: true,
+                },
+              }
+            ).catch(() => ({
+              items: [],
+              server_time_utc: "",
+              has_more: false,
+              total_count: 0,
+            }))
+          : apiRequest<RecentFrtPunchesResponse>(
+              "/api/v1/edge-sync/recent-punches",
+              {
+                token,
+                params: {
+                  gate_id: effectiveGate,
+                  limit: 10,
+                  offset: 0,
+                  entry_only: true,
+                },
+              }
+            ).catch(() => ({
+              items: [],
+              server_time_utc: "",
+              has_more: false,
+              total_count: 0,
+            })),
         apiRequest<VisitorPassResponse[]>("/api/v1/visitors/passes", {
           token,
           params: { limit: 100 },
@@ -170,7 +217,10 @@ export function BaMachineTab({
       ]);
       setRegisterData(reg);
       setEdgeHw(hw);
-      setRecentPunches(punchesResp.items ?? []);
+      const loadedItems = punchesResp.items ?? [];
+      setRecentPunches(loadedItems);
+      setRecentHasMore(Boolean(punchesResp.has_more));
+      setRecentTotalCount(punchesResp.total_count ?? loadedItems.length);
       const activeVp = visitors.filter(
         (v) =>
           v.status === "CHECKED_IN_ACTIVE" || v.status === "OVERSTAY_ALERT"
@@ -189,6 +239,15 @@ export function BaMachineTab({
               { token }
             );
           setAdbStatus(baStatus);
+          if (baStatus.state === "CONNECTED_READY") {
+            const devKey = baStatus.device_serial ?? "USB";
+            if (autoPopupKeyRef.current !== devKey) {
+              autoPopupKeyRef.current = devKey;
+              setPunchPopupOpen(true);
+            }
+          } else {
+            autoPopupKeyRef.current = null;
+          }
         } catch {
           setAdbStatus({
             enabled: true,
@@ -202,9 +261,17 @@ export function BaMachineTab({
             last_reading_at: null,
             detail: "Workstation USB bridge active",
           });
+          if (hw.capabilities.adb_ba_status === "CONNECTED_READY") {
+            const devKey = hw.capabilities.adb_device_serial ?? "USB";
+            if (autoPopupKeyRef.current !== devKey) {
+              autoPopupKeyRef.current = devKey;
+              setPunchPopupOpen(true);
+            }
+          }
         }
       } else {
         setAdbStatus(null);
+        autoPopupKeyRef.current = null;
       }
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Failed to refresh BA machine workspace"));
@@ -218,6 +285,7 @@ export function BaMachineTab({
     autoSuspendedOnly,
     registerSearch,
     baVisitorPassId,
+    baGateId,
   ]);
 
   useEffect(() => {
@@ -242,6 +310,15 @@ export function BaMachineTab({
             parsedEvt.adb_ba_status
           ) {
             setAdbStatus(parsedEvt.adb_ba_status);
+            if (parsedEvt.adb_ba_status.state === "CONNECTED_READY") {
+              const devKey = parsedEvt.adb_ba_status.device_serial ?? "USB";
+              if (autoPopupKeyRef.current !== devKey) {
+                autoPopupKeyRef.current = devKey;
+                setPunchPopupOpen(true);
+              }
+            } else {
+              autoPopupKeyRef.current = null;
+            }
           } else if (
             parsedEvt.event_kind === "ADB_BA_CHECK_CAPTURED" &&
             parsedEvt.ba_check_result
@@ -275,10 +352,68 @@ export function BaMachineTab({
       setStatusMsg(
         `USB BA bridge Telemetry updated: ${adbBadgeMeta(nextStatus.state, nextStatus.device_serial).label}`
       );
+      if (nextStatus.state === "CONNECTED_READY") {
+        setPunchPopupOpen(true);
+      }
     } catch (err) {
       setErrorMsg(
         formatOperatorError(err, "Unable to probe local USB ADB Breathalyzer")
       );
+    }
+  }
+
+  async function handleFetchMoreRecent() {
+    const activeGate = edgeHw?.capabilities.assigned_gate_id || baGateId || "G2_MAIN";
+    setFetchingMoreRecent(true);
+    setErrorMsg(null);
+    try {
+      const resp = edgeHw
+        ? await edgeHardwareRequest<RecentFrtPunchesResponse>(
+            edgeHw.baseUrl,
+            "/api/v1/edge/hardware/ba/recent-punches",
+            {
+              token,
+              params: {
+                gate_id: activeGate,
+                limit: 10,
+                offset: recentPunches.length,
+                entry_only: true,
+              },
+            }
+          )
+        : await apiRequest<RecentFrtPunchesResponse>(
+            "/api/v1/edge-sync/recent-punches",
+            {
+              token,
+              params: {
+                gate_id: activeGate,
+                limit: 10,
+                offset: recentPunches.length,
+                entry_only: true,
+              },
+            }
+          );
+      const nextItems = resp.items ?? [];
+      setRecentPunches((prev) => {
+        const seen = new Set(prev.map((x) => x.identity_id || x.tx_id));
+        const merged = [...prev];
+        for (const item of nextItems) {
+          const k = item.identity_id || item.tx_id;
+          if (!seen.has(k)) {
+            seen.add(k);
+            merged.push(item);
+          }
+        }
+        return merged;
+      });
+      setRecentHasMore(Boolean(resp.has_more));
+      if (typeof resp.total_count === "number") {
+        setRecentTotalCount(resp.total_count);
+      }
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to fetch more gate punches"));
+    } finally {
+      setFetchingMoreRecent(false);
     }
   }
 
@@ -499,6 +634,12 @@ export function BaMachineTab({
           )}
           <Button
             size="sm"
+            variant="primary"
+            label="Recent Gate Users Pop-up (10+)"
+            onClick={() => setPunchPopupOpen(true)}
+          />
+          <Button
+            size="sm"
             variant="secondary"
             icon={<RefreshIcon width={14} height={14} />}
             label="Refresh All"
@@ -630,22 +771,41 @@ export function BaMachineTab({
               <VStack gap={2}>
                 <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                   <Text weight="semibold">
-                    Recent FRT Gate Punches — Click to Select &amp; Arm SC806 ({recentPunches.length})
+                    Recent Punch-In Users ({humanGateLabel(edgeHw?.capabilities.assigned_gate_id || baGateId)}) — Showing {recentPunches.length}{recentTotalCount > recentPunches.length ? ` of ${recentTotalCount}` : ""}
                   </Text>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    label="Reload Queue"
-                    onClick={() => void loadAll()}
-                  />
+                  <HStack gap={1.5} wrap="wrap">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Open Pop-up"
+                      onClick={() => setPunchPopupOpen(true)}
+                    />
+                    {recentHasMore && (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label="Fetch More (+10)"
+                        isLoading={fetchingMoreRecent}
+                        isDisabled={fetchingMoreRecent}
+                        onClick={() => void handleFetchMoreRecent()}
+                      />
+                    )}
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Reload Queue"
+                      onClick={() => void loadAll()}
+                    />
+                  </HStack>
                 </HStack>
                 {recentPunches.length === 0 ? (
                   <Text type="supporting" color="secondary">
-                    No recent FRT punches queued yet. Pick a subject below or scan at an FRT gate terminal.
+                    No recent FRT punch-in users queued at{" "}
+                    {humanGateLabel(edgeHw?.capabilities.assigned_gate_id || baGateId)} yet. Pick a subject below or scan at the gate FRT terminal.
                   </Text>
                 ) : (
                   <HStack gap={1.5} wrap="wrap">
-                    {recentPunches.slice(0, 8).map((punch) => {
+                    {recentPunches.map((punch) => {
                       const isSel =
                         baSubjectKind === "IDENTITY" &&
                         baIdentityId === punch.identity_id;
@@ -1074,6 +1234,39 @@ export function BaMachineTab({
           </Table>
         </VStack>
       </Card>
+
+      <BaGatePunchPopupDialog
+        isOpen={punchPopupOpen}
+        onOpenChange={setPunchPopupOpen}
+        token={token}
+        edgeHw={edgeHw}
+        adbStatus={adbStatus}
+        assignedGateId={edgeHw?.capabilities.assigned_gate_id || baGateId}
+        workstationCode={edgeHw?.capabilities.workstation_code}
+        canRecordTests={canRecordTests}
+        onArmedSubject={(punch, speechText) => {
+          const displayName = punch.rank_or_title
+            ? `${punch.rank_or_title} ${punch.full_name}`
+            : punch.full_name;
+          if (punch.identity_id) {
+            setBaSubjectKind("IDENTITY");
+            setBaIdentityId(punch.identity_id);
+          }
+          if (
+            STATION_GATES.includes(
+              punch.gate_id as (typeof STATION_GATES)[number]
+            )
+          ) {
+            setBaGateId(punch.gate_id);
+          }
+          setArmedLabel(`${displayName} (${punch.display_pass_code})`);
+          setStatusMsg(speechText);
+        }}
+        onCapturedReading={(res) => {
+          setLastBaResult(res);
+          void loadRegisterOnly();
+        }}
+      />
     </VStack>
   );
 }

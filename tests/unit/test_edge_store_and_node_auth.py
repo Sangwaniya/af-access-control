@@ -26,12 +26,14 @@ from core_server.db import Base, InfraManager
 from core_server.main import create_app
 from core_server.models.audit_ledger import ForensicAuditLedger
 from core_server.models.operator import SystemOperator
+from core_server.models.transaction import GateTransaction
 from core_server.models.workstation_node import WorkstationNode
 from core_server.security.auth_rbac import AuthenticationError, TokenService
 from core_server.security.crypto_vault import CryptoVault, VaultIntegrityError
 from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
 from edge_agent.main import create_edge_app
+from edge_agent.sync_worker import EdgeSyncWorker
 from shared_contracts.enums import (
     BiometricCredentialKind,
     BreathalyzerResult,
@@ -1494,3 +1496,238 @@ async def test_island_evaluator_all_gates_rules_vehicles_visitors_and_http_guard
     async with _AsgiWsProbe(edge_app, "/ws/edge/gates/G2_MAIN/wall", "") as no_tok_ws:
         assert no_tok_ws.accepted is False
         assert no_tok_ws.close_code == 1008
+
+
+async def test_edge_store_delta_replaces_recreated_unique_records(
+    tmp_path: Path,
+) -> None:
+    """Re-onboarded records reusing unique keys with a new UUID must upsert cleanly."""
+    key_b64 = base64.b64encode(b"k" * 32).decode("ascii")
+    store = EdgeStore(
+        db_path=tmp_path / "unique_replace.sqlite3",
+        workstation_code="WKS-G2-MAIN",
+        vault=CryptoVault(active_key_id="k1", active_key_b64=key_b64),
+    )
+    await store.initialize()
+
+    now_utc = datetime.now(UTC)
+    today = now_utc.date()
+    policy_bundle = EdgePolicyBundlePayload(
+        active_policy=StationPolicyVersionResponse(
+            version_no=1,
+            policy_id=uuid4(),
+            is_active=True,
+            change_summary="Baseline",
+            policy_payload=StationPolicyPayload(),
+            created_by_service_no="CMD-ADMIN-1",
+            created_at=now_utc,
+        )
+    )
+
+    old_dev_id, new_dev_id = uuid4(), uuid4()
+    old_person_id, new_person_id = uuid4(), uuid4()
+    old_veh_id, new_veh_id = uuid4(), uuid4()
+    old_vp_id, new_vp_id = uuid4(), uuid4()
+    person_code = "-".join(["IAF", "1001"])
+    veh_code = f"{person_code}.C1"
+    vp_code = "-".join(["VIS", "0001"])
+
+    def _make_delta(
+        dev_id: Any,
+        person_id: Any,
+        veh_id: Any,
+        vp_id: Any,
+        dev_name: str,
+    ) -> EdgeDeltaSnapshotResponse:
+        return EdgeDeltaSnapshotResponse(
+            server_watermark_utc=now_utc,
+            active_policy_bundle=policy_bundle,
+            devices=[
+                DeviceResponse(
+                    id=dev_id,
+                    serial_number="HHB5262900024",
+                    mac_address=None,
+                    display_name=dev_name,
+                    gate_id="G2_MAIN",
+                    lane_type=LaneType.PEDESTRIAN,
+                    operational_mode=DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                    dock_state=DeviceDockState.OUTDOOR_MOUNTED,
+                    duplicate_cooldown_sec=30,
+                    last_known_ip="192.168.137.50",
+                    last_seen_at=now_utc,
+                    attlog_stamp="0",
+                    operlog_stamp="0",
+                    is_enabled=True,
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                )
+            ],
+            identities=[
+                IdentityEdgeCacheItem(
+                    id=person_id,
+                    device_pin=1001,
+                    display_pass_code=person_code,
+                    full_name=f"User {dev_name}",
+                    category=StationCategory.IAF_SERVING,
+                    residency_type=ResidencyType.INSIDE_QUARTER,
+                    status=IdentityStatus.ACTIVE,
+                    pv_status=PoliceVerificationStatus.NOT_REQUIRED,
+                    valid_from=today,
+                    valid_until=today + timedelta(days=30),
+                    presence_state=PresenceState.OUTSIDE,
+                    gate_permissions=[],
+                    updated_at=now_utc,
+                )
+            ],
+            vehicles=[
+                VehicleEdgeCacheItem(
+                    id=veh_id,
+                    vehicle_pass_code=veh_code,
+                    plate_number_normalized="TN38AA1234",
+                    plate_format=PlateFormat.CIVILIAN_HSRP,
+                    owner_identity_id=person_id,
+                    vehicle_category=VehicleCategory.FOUR_WHEELER,
+                    make_model="Honda City",
+                    color="White",
+                    permit_valid_from=today,
+                    permit_valid_until=today + timedelta(days=30),
+                    status=VehicleStatus.ACTIVE,
+                    is_blacklisted=False,
+                    presence_state=PresenceState.OUTSIDE,
+                    updated_at=now_utc,
+                )
+            ],
+            visitor_passes=[
+                VisitorPassEdgeCacheItem(
+                    id=vp_id,
+                    pass_number=vp_code,
+                    visitor_full_name="Guest Visitor",
+                    assigned_zone=SecurityZone.DOMESTIC_GREEN,
+                    granular_subzones=[],
+                    host_identity_id=person_id,
+                    host_quarter_or_unit="43 WG",
+                    purpose_of_visit="Official",
+                    checked_in_gate_id="G2_MAIN",
+                    valid_from=now_utc,
+                    valid_until=now_utc + timedelta(hours=4),
+                    status=VisitorPassStatus.CHECKED_IN_ACTIVE,
+                    updated_at=now_utc,
+                )
+            ],
+            has_more=False,
+        )
+
+    await store.apply_delta_snapshot(
+        _make_delta(old_dev_id, old_person_id, old_veh_id, old_vp_id, "Old FRT")
+    )
+    await store.apply_delta_snapshot(
+        _make_delta(new_dev_id, new_person_id, new_veh_id, new_vp_id, "Replaced FRT")
+    )
+
+    assert await store.get_device_by_serial("HHB5262900024") is not None
+    dev_after = await store.get_device_by_serial("HHB5262900024")
+    assert dev_after is not None and dev_after.id == new_dev_id
+    id_after = await store.get_identity_by_code_or_pin("1001")
+    assert id_after is not None and id_after.id == new_person_id
+    veh_after = await store.get_vehicle_by_plate("TN38AA1234")
+    assert veh_after is not None and veh_after.id == new_veh_id
+
+
+async def test_core_and_worker_gate_recent_punches_pagination(
+    core_edge_env: tuple[FastAPI, InfraManager, httpx.AsyncClient],
+    tmp_path: Path,
+) -> None:
+    """Verify Core + EdgeSyncWorker gate-filtered recent punch-in pagination and fetch-more."""
+    _, infra, client = core_edge_env
+    admin_tok = await _login_token(client, "CMD-ADMIN", "CmdAdmin!123")
+    admin_hdrs = {"Authorization": f"Bearer {admin_tok}"}
+
+    async with infra.session_factory() as session:
+        now_utc = datetime.now(UTC)
+        ids = [uuid4(), uuid4(), uuid4()]
+        for idx, uid in enumerate(ids):
+            session.add(
+                GateTransaction(
+                    event_uid=f"evt-pg-{idx}",
+                    event_time=now_utc - timedelta(minutes=10 - idx),
+                    device_serial="ESSL-G2-MAIN-01",
+                    device_display_name="G2 Main FRT",
+                    gate_id="G2_MAIN" if idx < 2 else "G5_TECH",
+                    device_pin=7001 + idx,
+                    verify_method=VerificationMethod.FACE,
+                    decision=PunchDecision.ACCEPTED_IN,
+                    resulting_presence=PresenceState.INSIDE,
+                    identity_id=uid,
+                    service_no_snapshot=f"IAF-700{idx}",
+                    full_name_snapshot=f"Paged User {idx}",
+                    category_snapshot="IAF_SERVING",
+                )
+            )
+        # Add an ACCEPTED_OUT row on G2_MAIN that entry_only=true must skip
+        session.add(
+            GateTransaction(
+                event_uid="evt-pg-exit",
+                event_time=now_utc + timedelta(seconds=10),
+                device_serial="ESSL-G2-MAIN-01",
+                device_display_name="G2 Main FRT",
+                gate_id="G2_MAIN",
+                device_pin=7099,
+                verify_method=VerificationMethod.FACE,
+                decision=PunchDecision.ACCEPTED_OUT,
+                resulting_presence=PresenceState.OUTSIDE,
+                identity_id=uuid4(),
+                service_no_snapshot="IAF-7099",
+                full_name_snapshot="Exit Only User",
+                category_snapshot="IAF_SERVING",
+            )
+        )
+        await session.commit()
+
+    p1_resp = await client.get(
+        "/api/v1/edge-sync/recent-punches",
+        headers=admin_hdrs,
+        params={"gate_id": "G2_MAIN", "limit": 1, "offset": 0, "entry_only": True},
+    )
+    assert p1_resp.status_code == 200
+    p1 = p1_resp.json()
+    assert p1["gate_id"] == "G2_MAIN"
+    assert p1["total_count"] == 2
+    assert p1["has_more"] is True
+    assert len(p1["items"]) == 1
+
+    p2_resp = await client.get(
+        "/api/v1/edge-sync/recent-punches",
+        headers=admin_hdrs,
+        params={"gate_id": "G2_MAIN", "limit": 1, "offset": 1, "entry_only": True},
+    )
+    assert p2_resp.status_code == 200
+    assert p2_resp.json()["has_more"] is False
+    assert len(p2_resp.json()["items"]) == 1
+
+    # Exercise EdgeSyncWorker Core fetch-more path against ASGI Core app
+    key_b64 = base64.b64encode(b"z" * 32).decode("ascii")
+    edge_store = EdgeStore(
+        db_path=tmp_path / "worker_pg.sqlite3",
+        workstation_code="WKS-G2-MAIN",
+        vault=CryptoVault(active_key_id="k1", active_key_b64=key_b64),
+    )
+    await edge_store.initialize()
+    edge_cfg = EdgeSettings(
+        WORKSTATION_CODE="WKS-G2-MAIN",
+        ASSIGNED_GATE_ID="G2_MAIN",
+        CORE_SERVER_URL="http://edge-unit.local",
+        EDGE_NODE_TOKEN=admin_tok,
+        LOCAL_DB_PATH=str(tmp_path / "worker_pg.sqlite3"),
+        MASTER_ENCRYPTION_KEY_B64=key_b64,
+        AUTH_TOKEN_SECRET="-".join(["secret"] * 8),
+    )
+    worker = EdgeSyncWorker(settings=edge_cfg, store=edge_store, http_client=client)
+    first_page = await worker.list_recent_punches_page(
+        gate_id="G2_MAIN", limit=1, offset=0, entry_only=True, refresh_from_core=True
+    )
+    assert first_page.has_more is True
+    second_page = await worker.list_recent_punches_page(
+        gate_id="G2_MAIN", limit=1, offset=1, entry_only=True, refresh_from_core=False
+    )
+    assert len(second_page.items) == 1
+    assert second_page.items[0].identity_id != first_page.items[0].identity_id

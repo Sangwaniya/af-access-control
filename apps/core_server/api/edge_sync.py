@@ -329,13 +329,17 @@ async def list_recent_frt_punches(
     ],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     edge_sync_service: Annotated[EdgeSyncService, Depends(_get_edge_sync_service)],
-    limit: Annotated[int, Query(ge=1, le=50)] = 15,
+    limit: Annotated[int, Query(ge=1, le=100)] = 10,
+    offset: Annotated[int, Query(ge=0, le=1000)] = 0,
     gate_id: str | None = None,
+    entry_only: bool = False,
 ) -> RecentFrtPunchesResponse:
     """Return latest real FRT punches for workstation BA screens & sentry selection."""
     del principal
     return await edge_sync_service.list_recent_frt_punches(
         session,
         limit=limit,
+        offset=offset,
         gate_id=gate_id,
+        entry_only=entry_only,
     )

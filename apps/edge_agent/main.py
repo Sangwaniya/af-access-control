@@ -95,6 +95,7 @@ from shared_contracts.schemas import (
     LocalQrDecodeResponse,
     ManualCheckoutRequest,
     ManualCheckoutResponse,
+    RecentFrtPunchesResponse,
     RecentFrtPunchItem,
     VisitorPassCheckoutRequest,
     VisitorPassEdgeCacheItem,
@@ -242,6 +243,8 @@ def _format_punch_for_apk(item: RecentFrtPunchItem) -> dict[str, Any]:
         "display_pass_code": item.display_pass_code,
         "identity_id": str(item.identity_id) if item.identity_id else None,
         "gate_id": item.gate_id,
+        "rank_or_title": item.rank_or_title,
+        "decision": item.decision.value,
         "tx_id": int(item.tx_id.int % 2_000_000_000) or 1,
         "time_short": item.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
         "event_time": item.event_time.isoformat(),
@@ -301,7 +304,11 @@ async def _record_and_publish_ba_result(
         gate_hint = gate_hint or cast(str | None, armed.get("gate_id"))
 
     if target_identity_id is None:
-        recent = await sync_worker.get_merged_recent_punches(limit=1)
+        recent = await sync_worker.get_merged_recent_punches(
+            limit=1,
+            gate_id=cfg.ASSIGNED_GATE_ID,
+            entry_only=True,
+        )
         if recent:
             age = datetime.now(UTC) - recent[0].event_time
             if age <= timedelta(minutes=30) and recent[0].identity_id is not None:
@@ -533,6 +540,7 @@ def create_edge_app(
         store=edge_store,
         http_client=sync_client,
         adb_ba_adapter=adb_ba_adapter,
+        hardware_event_bus=hardware_event_bus,
     )
     upstream_bridge = UpstreamBridge(
         settings=resolved_settings,
@@ -1184,16 +1192,153 @@ def create_edge_app(
         }
 
     @application.get(
+        "/api/v1/edge/hardware/ba/recent-punches",
+        response_model=RecentFrtPunchesResponse,
+    )
+    async def edge_operator_ba_recent_punches(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        gate_id: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+        offset: Annotated[int, Query(ge=0, le=500)] = 0,
+        entry_only: bool = True,
+        refresh: bool = False,
+        push_to_device: bool = False,
+    ) -> RecentFrtPunchesResponse:
+        """Return paginated recent punch-in users for this BA workstation's gate."""
+        del principal
+        target_gate = (
+            gate_id.strip().upper()
+            if gate_id and gate_id.strip()
+            else cfg.ASSIGNED_GATE_ID
+        )
+        page = await sync_dep.list_recent_punches_page(
+            gate_id=target_gate,
+            limit=limit,
+            offset=offset,
+            entry_only=entry_only,
+            refresh_from_core=refresh or offset > 0,
+        )
+        if push_to_device and adb_dep.enabled:
+            health = await adb_dep.probe_device_health()
+            if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
+                roster_items = [_format_punch_for_apk(item) for item in page.items[:10]]
+                await adb_dep.sync_roster_to_device(
+                    health.device_serial,
+                    roster_items=roster_items,
+                    gate_id=target_gate,
+                    workstation_code=cfg.WORKSTATION_CODE,
+                    has_more=page.has_more,
+                    total_count=page.total_count,
+                )
+                await adb_dep.trigger_device_popup(
+                    health.device_serial,
+                    gate_id=target_gate,
+                    workstation_code=cfg.WORKSTATION_CODE,
+                    auto_open=True,
+                    roster_count=len(roster_items),
+                )
+        return page
+
+    @application.post("/api/v1/edge/hardware/ba/push-roster")
+    async def edge_operator_push_ba_roster(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        payload: Annotated[dict[str, Any] | None, Body()] = None,
+    ) -> dict[str, Any]:
+        """Push gate-filtered recent punch-in users onto the connected SC806 BA machine."""
+        del principal
+        body = payload or {}
+        target_gate = str(body.get("gate_id") or cfg.ASSIGNED_GATE_ID).strip().upper()
+        req_limit = max(1, min(int(body.get("limit", 10)), 50))
+        req_offset = max(0, int(body.get("offset", 0)))
+        open_popup = bool(body.get("open_popup", True))
+        page = await sync_dep.list_recent_punches_page(
+            gate_id=target_gate,
+            limit=req_limit,
+            offset=req_offset,
+            entry_only=bool(body.get("entry_only", True)),
+            refresh_from_core=True,
+        )
+        health = await adb_dep.probe_device_health() if adb_dep.enabled else None
+        pushed = False
+        if (
+            health is not None
+            and health.state is EdgeHardwareDeviceState.CONNECTED_READY
+            and health.device_serial
+        ):
+            roster_items = [_format_punch_for_apk(item) for item in page.items]
+            await adb_dep.sync_roster_to_device(
+                health.device_serial,
+                roster_items=roster_items,
+                gate_id=target_gate,
+                workstation_code=cfg.WORKSTATION_CODE,
+                has_more=page.has_more,
+                total_count=page.total_count,
+            )
+            await adb_dep.trigger_device_popup(
+                health.device_serial,
+                gate_id=target_gate,
+                workstation_code=cfg.WORKSTATION_CODE,
+                auto_open=open_popup,
+                roster_count=len(roster_items),
+            )
+            pushed = True
+        return {
+            "pushed": pushed,
+            "gate_id": target_gate,
+            "workstation_code": cfg.WORKSTATION_CODE,
+            "device_serial": health.device_serial if health else None,
+            "device_state": health.state.value if health else "DISABLED_ON_THIS_WORKSTATION",
+            "pushed_count": len(page.items),
+            "total_count": page.total_count,
+            "has_more": page.has_more,
+        }
+
+    @application.get(
         "/api/essl/recent_punches",
         dependencies=[Depends(_require_local_adb_loopback)],
     )
     async def ba_usb_recent_punches(
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
         sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
-        limit: Annotated[int, Query(ge=1, le=25)] = 10,
+        limit: Annotated[int, Query(ge=1, le=50)] = 10,
+        offset: Annotated[int, Query(ge=0, le=500)] = 0,
+        gate_id: str | None = None,
+        entry_only: bool = True,
     ) -> dict[str, Any]:
         """Serve real recent FRT punches over USB adb-reverse for com.afs.breathcapsule."""
-        punches = await sync_dep.get_merged_recent_punches(limit=limit)
-        return {"items": [_format_punch_for_apk(item) for item in punches]}
+        target_gate = (
+            gate_id.strip().upper()
+            if gate_id and gate_id.strip()
+            else cfg.ASSIGNED_GATE_ID
+        )
+        page = await sync_dep.list_recent_punches_page(
+            gate_id=target_gate,
+            limit=limit,
+            offset=offset,
+            entry_only=entry_only,
+            refresh_from_core=offset > 0,
+        )
+        return {
+            "items": [_format_punch_for_apk(item) for item in page.items],
+            "gate_id": page.gate_id or target_gate,
+            "workstation_code": cfg.WORKSTATION_CODE,
+            "limit": page.limit,
+            "offset": page.offset,
+            "total_count": page.total_count,
+            "has_more": page.has_more,
+        }
 
     @application.post(
         "/api/breathalyzer/arm",

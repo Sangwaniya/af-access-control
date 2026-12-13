@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -9,17 +9,24 @@ import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
+  buildEdgeHardwareWsUrl,
+  edgeHardwareRequest,
+  fetchEdgeHardwareCapabilities,
   getStoredOperatorToken,
   setStoredOperatorToken,
+  type EdgeHardwareEndpoint,
 } from "./api/client";
 import type {
   ActiveGovernanceBootstrapResponse,
+  AdbBreathalyzerStatusResponse,
   DeviceResponse,
+  EdgeHardwareLiveEvent,
   FormTemplateResponse,
   GateAccessWindowResponse,
   OperatorLoginResponse,
   OperatorMeResponse,
 } from "./api/types";
+import { BaGatePunchPopupDialog } from "./components/BaGatePunchPopupDialog";
 import {
   ConsoleProviders,
   readStoredColorMode,
@@ -243,6 +250,11 @@ export function App() {
     Boolean(getStoredOperatorToken())
   );
   const [sessionError, setSessionError] = useState<string | null>(null);
+  const [globalEdgeHw, setGlobalEdgeHw] = useState<EdgeHardwareEndpoint | null>(null);
+  const [globalAdbStatus, setGlobalAdbStatus] =
+    useState<AdbBreathalyzerStatusResponse | null>(null);
+  const [globalBaPopupOpen, setGlobalBaPopupOpen] = useState(false);
+  const globalAutoPopupKeyRef = useRef<string | null>(null);
 
   const navigateTo = useCallback((path: string) => {
     window.history.pushState(null, "", path);
@@ -308,6 +320,89 @@ export function App() {
     }
     void hydrateSession(token);
   }, [token, route.kind, hydrateSession]);
+
+  const canOperateBaWorkstation =
+    me?.role === "MASTER_ADMIN" ||
+    me?.role === "PASS_AUTHORIZER" ||
+    me?.role === "GATE_SENTRY";
+  const activeTabSlugForHook = route.kind === "APP" ? route.tab : null;
+
+  useEffect(() => {
+    if (!token || !me || !canOperateBaWorkstation || route.kind !== "APP") {
+      setGlobalEdgeHw(null);
+      setGlobalAdbStatus(null);
+      return;
+    }
+    let cancelled = false;
+    let ws: WebSocket | null = null;
+    async function initWorkstationBaWatch() {
+      const hw = await fetchEdgeHardwareCapabilities(token);
+      if (cancelled || !hw || !hw.capabilities.adb_ba_enabled) {
+        return;
+      }
+      setGlobalEdgeHw(hw);
+      try {
+        const st = await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
+          hw.baseUrl,
+          "/api/v1/edge/hardware/ba/status",
+          { token }
+        );
+        if (!cancelled) {
+          setGlobalAdbStatus(st);
+          if (st.state === "CONNECTED_READY") {
+            const devKey = st.device_serial ?? "USB";
+            if (
+              activeTabSlugForHook !== "ba_machine" &&
+              globalAutoPopupKeyRef.current !== devKey
+            ) {
+              globalAutoPopupKeyRef.current = devKey;
+              setGlobalBaPopupOpen(true);
+            }
+          }
+        }
+      } catch {
+        // Ignore transient status error
+      }
+      if (typeof WebSocket === "undefined") {
+        return;
+      }
+      try {
+        ws = new WebSocket(buildEdgeHardwareWsUrl(hw.baseUrl, token));
+        ws.onmessage = (evt) => {
+          try {
+            const parsed = JSON.parse(String(evt.data)) as EdgeHardwareLiveEvent;
+            if (
+              parsed.event_kind === "ADB_BA_STATUS_CHANGED" &&
+              parsed.adb_ba_status
+            ) {
+              setGlobalAdbStatus(parsed.adb_ba_status);
+              if (parsed.adb_ba_status.state === "CONNECTED_READY") {
+                const devKey = parsed.adb_ba_status.device_serial ?? "USB";
+                if (
+                  activeTabSlugForHook !== "ba_machine" &&
+                  globalAutoPopupKeyRef.current !== devKey
+                ) {
+                  globalAutoPopupKeyRef.current = devKey;
+                  setGlobalBaPopupOpen(true);
+                }
+              } else {
+                globalAutoPopupKeyRef.current = null;
+              }
+            }
+          } catch {
+            // Ignore malformed WS events
+          }
+        };
+      } catch {
+        // Ignore WS connection error
+      }
+    }
+    void initWorkstationBaWatch();
+    return () => {
+      cancelled = true;
+      ws?.close();
+    };
+  }, [token, me, canOperateBaWorkstation, route.kind, activeTabSlugForHook]);
 
   function handleLoginSuccess(loginData: OperatorLoginResponse) {
     setToken(loginData.access_token);
@@ -613,6 +708,25 @@ export function App() {
         onDataChanged={handleInspectorDataChanged}
         onWindowsChanged={refreshWindowsOnly}
       />
+
+      {globalEdgeHw?.capabilities.adb_ba_enabled && effectiveTab !== "ba_machine" && (
+        <BaGatePunchPopupDialog
+          isOpen={globalBaPopupOpen}
+          onOpenChange={setGlobalBaPopupOpen}
+          token={token}
+          edgeHw={globalEdgeHw}
+          adbStatus={globalAdbStatus}
+          assignedGateId={globalEdgeHw.capabilities.assigned_gate_id}
+          workstationCode={globalEdgeHw.capabilities.workstation_code}
+          canRecordTests={canOperateBaWorkstation}
+          onCapturedReading={() => {
+            setRefreshSignal((prev) => prev + 1);
+          }}
+          onOpenBaMachineTab={() => {
+            navigateTo("/app/ba_machine");
+          }}
+        />
+      )}
     </ConsoleProviders>
   );
 }

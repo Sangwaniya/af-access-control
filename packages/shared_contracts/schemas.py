@@ -4608,6 +4608,11 @@ class RecentFrtPunchesResponse(_ResponseContract):
 
     items: list[RecentFrtPunchItem]
     server_time_utc: datetime
+    gate_id: str | None = None
+    limit: int = 10
+    offset: int = 0
+    total_count: int = 0
+    has_more: bool = False
 
 
 _SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")

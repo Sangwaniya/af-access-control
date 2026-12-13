@@ -49,21 +49,32 @@ from edge_agent.main import create_edge_app
 from edge_agent.upstream_bridge import UpstreamBridge
 from shared_contracts.enums import (
     BreathalyzerResult,
+    DeviceDockState,
+    DeviceOperationalMode,
     EdgeHardwareDeviceState,
+    EdgeHardwareEventKind,
+    EdgeOutboxEventKind,
     IdentityStatus,
+    LaneType,
     PlateFormat,
     PresenceState,
+    PunchDecision,
     ResidencyType,
     StationCategory,
     SystemRole,
     VehicleCategory,
     VehicleStatus,
+    VerificationMethod,
 )
 from shared_contracts.schemas import (
     AnprScanEventRequest,
+    DeviceResponse,
     EdgeDeltaSnapshotResponse,
+    EdgeOutboxEventItem,
     EdgePolicyBundlePayload,
+    GatePermissionInput,
     IdentityEdgeCacheItem,
+    OfflineAdmsPunchPayload,
     StationPolicyPayload,
     StationPolicyVersionResponse,
     VehicleEdgeCacheItem,
@@ -984,3 +995,363 @@ async def test_edge_hardware_ws_and_http_error_routes(tmp_path: Path) -> None:
     )
     with pytest.raises(AdbDeviceError, match="Failed to pull SC806"):
         await bad_json_adapter.capture_ba_reading()
+
+
+async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
+    tmp_path: Path,
+) -> None:
+    """Verify gate-filtered recent-10 punch-in pagination, SC806 push, and WS popup events."""
+    cfg = _make_settings(tmp_path / "gate_ba_popup")
+
+    class _PopupAdbRunner(_MockAdbRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.written_roster: dict[str, Any] | None = None
+
+        async def run(
+            self, args: Sequence[str], *, timeout_sec: float
+        ) -> tuple[int, bytes, bytes]:
+            self.commands.append(list(args))
+            if args == ["devices", "-l"]:
+                return (0, self.devices_stdout.encode("utf-8"), b"")
+            if len(args) >= 3 and args[2] == "reverse":
+                return (0, b"", b"")
+            if len(args) >= 5 and args[2:4] == ["shell", "cat >"]:
+                return (0, b"", b"")
+            if len(args) >= 3 and args[2] == "shell":
+                cmd_str = " ".join(args[3:])
+                if "/sdcard/user/afs_roster.json" in cmd_str and "printf '%s' '" in cmd_str:
+                    b64_part = cmd_str.split("printf '%s' '", 1)[1].split("'", 1)[0]
+                    self.written_roster = json.loads(
+                        base64.b64decode(b64_part).decode("utf-8")
+                    )
+                    return (0, b"OK", b"")
+                return (0, self.shell_stdout.encode("utf-8"), b"")
+            return await super().run(args, timeout_sec=timeout_sec)
+
+    runner = _PopupAdbRunner()
+    edge_app = create_edge_app(settings=cfg, adb_runner=runner)
+    await edge_app.state.edge_store.initialize()
+
+    now_utc = datetime.now(UTC)
+    today = now_utc.date()
+    policy_bundle = EdgePolicyBundlePayload(
+        active_policy=StationPolicyVersionResponse(
+            version_no=1,
+            policy_id=uuid4(),
+            is_active=True,
+            change_summary="BA popup test",
+            policy_payload=StationPolicyPayload(),
+            created_by_service_no="CMD-ADMIN-1",
+            created_at=now_utc,
+        )
+    )
+
+    identities: list[IdentityEdgeCacheItem] = []
+    g2_ids: list[Any] = []
+    pass_ids: list[Any] = []
+    for idx in range(15):
+        uid = uuid4()
+        pin = 5001 + idx
+        target_gate = "G2_MAIN" if idx < 13 else "G5_TECH"
+        if idx < 13:
+            g2_ids.append(uid)
+        else:
+            pass_ids.append(uid)
+        identities.append(
+            IdentityEdgeCacheItem(
+                id=uid,
+                device_pin=pin,
+                display_pass_code=f"IAF-{pin}",
+                full_name=f"Member {idx + 1}",
+                rank_or_title="Sgt",
+                category=StationCategory.IAF_SERVING,
+                residency_type=ResidencyType.INSIDE_QUARTER,
+                status=IdentityStatus.ACTIVE,
+                presence_state=PresenceState.OUTSIDE,
+                gate_permissions=[GatePermissionInput(gate_id=target_gate)],
+                valid_from=today - timedelta(days=1),
+                valid_until=today + timedelta(days=30),
+                updated_at=now_utc,
+            )
+        )
+
+    await edge_app.state.edge_store.apply_delta_snapshot(
+        EdgeDeltaSnapshotResponse(
+            server_watermark_utc=now_utc,
+            active_policy_bundle=policy_bundle,
+            devices=[
+                DeviceResponse(
+                    id=uuid4(),
+                    serial_number="ESSL-G2-ENT",
+                    mac_address=None,
+                    display_name="G2 Main Entry FRT",
+                    gate_id="G2_MAIN",
+                    lane_type=LaneType.PEDESTRIAN,
+                    operational_mode=DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                    dock_state=DeviceDockState.OUTDOOR_MOUNTED,
+                    duplicate_cooldown_sec=30,
+                    last_known_ip="10.48.2.21",
+                    last_seen_at=now_utc,
+                    is_enabled=True,
+                    attlog_stamp="0",
+                    operlog_stamp="0",
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                ),
+                DeviceResponse(
+                    id=uuid4(),
+                    serial_number="ESSL-PASS-ENT",
+                    mac_address=None,
+                    display_name="Pass Entry FRT",
+                    gate_id="PASS_SECTION",
+                    lane_type=LaneType.PASS_COUNTER,
+                    operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                    dock_state=DeviceDockState.OUTDOOR_MOUNTED,
+                    duplicate_cooldown_sec=30,
+                    last_known_ip="10.48.2.22",
+                    last_seen_at=now_utc,
+                    is_enabled=True,
+                    attlog_stamp="0",
+                    operlog_stamp="0",
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                ),
+            ],
+            identities=identities,
+            has_more=False,
+        )
+    )
+
+    for idx in range(13):
+        ev_id = uuid4()
+        ts = now_utc - timedelta(minutes=20 - idx)
+        await edge_app.state.edge_store.enqueue_outbox_event(
+            EdgeOutboxEventItem(
+                outbox_event_id=ev_id,
+                event_kind=EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH,
+                occurred_at=ts,
+                gate_id="G2_MAIN",
+                payload=OfflineAdmsPunchPayload(
+                    device_serial="ESSL-G2-ENT",
+                    device_display_name="G2 Main Entry FRT",
+                    device_pin=5001 + idx,
+                    identity_id=g2_ids[idx],
+                    verify_method=VerificationMethod.FACE,
+                    decision=PunchDecision.ACCEPTED_IN,
+                    resulting_presence=PresenceState.INSIDE,
+                    raw_attlog_line=f"{5001 + idx}\t2026-12-13 23:00:00\t0\t15",
+                ),
+            )
+        )
+    # Seed PASS_SECTION punches + an ACCEPTED_OUT event that must be excluded for G2_MAIN BA
+    for p_idx, p_uid in enumerate(pass_ids):
+        ev_id = uuid4()
+        ts = now_utc + timedelta(seconds=10 + p_idx)
+        await edge_app.state.edge_store.enqueue_outbox_event(
+            EdgeOutboxEventItem(
+                outbox_event_id=ev_id,
+                event_kind=EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH,
+                occurred_at=ts,
+                gate_id="PASS_SECTION",
+                payload=OfflineAdmsPunchPayload(
+                    device_serial="ESSL-PASS-ENT",
+                    device_display_name="Pass Entry FRT",
+                    device_pin=5014 + p_idx,
+                    identity_id=p_uid,
+                    verify_method=VerificationMethod.FACE,
+                    decision=PunchDecision.ACCEPTED_IN,
+                    resulting_presence=PresenceState.INSIDE,
+                    raw_attlog_line=f"{5014 + p_idx}\t2026-12-13 23:00:10\t0\t15",
+                ),
+            )
+        )
+    exit_id = uuid4()
+    await edge_app.state.edge_store.enqueue_outbox_event(
+        EdgeOutboxEventItem(
+            outbox_event_id=exit_id,
+            event_kind=EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH,
+            occurred_at=now_utc + timedelta(seconds=30),
+            gate_id="G2_MAIN",
+            payload=OfflineAdmsPunchPayload(
+                device_serial="ESSL-G2-ENT",
+                device_display_name="G2 Main Entry FRT",
+                device_pin=5999,
+                identity_id=uuid4(),
+                verify_method=VerificationMethod.FACE,
+                decision=PunchDecision.ACCEPTED_OUT,
+                resulting_presence=PresenceState.OUTSIDE,
+                raw_attlog_line="5999\t2026-12-13 23:00:30\t0\t15",
+            ),
+        )
+    )
+
+    tok_svc = TokenService(_TEST_SIGNING_KEY)
+    sentry_tok, _ = tok_svc.issue_operator_token(
+        operator_id=uuid4(),
+        service_no="SENTRY-1",
+        rank="Sgt",
+        full_name="Sentry One",
+        role=SystemRole.GATE_SENTRY,
+        can_approve_passes=False,
+    )
+    headers = {"Authorization": f"Bearer {sentry_tok}"}
+
+    async with edge_app.state.hardware_event_bus.subscribe() as hw_q:
+        health = await edge_app.state.sync_worker.poll_adb_ba_status_and_sync()
+        assert health is not None and health.state is EdgeHardwareDeviceState.CONNECTED_READY
+        evt = hw_q.get_nowait()
+        assert evt.event_kind is EdgeHardwareEventKind.ADB_BA_STATUS_CHANGED
+        assert evt.adb_ba_status is not None
+        assert evt.adb_ba_status.device_serial == "SC806DEV01"
+
+    assert runner.written_roster is not None
+    assert runner.written_roster["gate_id"] == "G2_MAIN"
+    assert len(runner.written_roster["items"]) == 10
+    assert runner.written_roster["has_more"] is True
+    assert runner.written_roster["total_count"] == 13
+    assert any(
+        cmd[2:] == [
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "com.afs.breathcapsule/.PunchPopupActivity",
+            "-f",
+            "0x30000000",
+            "--es",
+            "gate_id",
+            "G2_MAIN",
+            "--es",
+            "workstation_code",
+            "WKS-G2-MAIN",
+            "--ez",
+            "auto_popup",
+            "true",
+        ]
+        for cmd in runner.commands
+    )
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=edge_app, client=("127.0.0.1", 9001)),
+        base_url="http://127.0.0.1:8085",
+    ) as client:
+        page1 = await client.get(
+            "/api/v1/edge/hardware/ba/recent-punches",
+            headers=headers,
+            params={"limit": 10, "offset": 0},
+        )
+        assert page1.status_code == 200
+        p1 = page1.json()
+        assert p1["gate_id"] == "G2_MAIN"
+        assert len(p1["items"]) == 10
+        assert p1["has_more"] is True
+        assert p1["total_count"] == 13
+        assert all(item["gate_id"] == "G2_MAIN" for item in p1["items"])
+
+        page2 = await client.get(
+            "/api/v1/edge/hardware/ba/recent-punches",
+            headers=headers,
+            params={"limit": 10, "offset": 10},
+        )
+        assert page2.status_code == 200
+        p2 = page2.json()
+        assert len(p2["items"]) == 3
+        assert p2["has_more"] is False
+        assert p2["total_count"] == 13
+
+        usb_p1 = await client.get("/api/essl/recent_punches", params={"limit": 10, "offset": 0})
+        assert usb_p1.status_code == 200
+        assert usb_p1.json()["gate_id"] == "G2_MAIN"
+        assert len(usb_p1.json()["items"]) == 10
+        assert usb_p1.json()["has_more"] is True
+
+        usb_p2 = await client.get("/api/essl/recent_punches", params={"limit": 10, "offset": 10})
+        assert usb_p2.status_code == 200
+        assert len(usb_p2.json()["items"]) == 3
+        assert usb_p2.json()["has_more"] is False
+
+        push_resp = await client.post(
+            "/api/v1/edge/hardware/ba/push-roster",
+            headers=headers,
+            json={"limit": 10, "open_popup": True},
+        )
+        assert push_resp.status_code == 200
+        assert push_resp.json()["pushed"] is True
+        assert push_resp.json()["pushed_count"] == 10
+
+        push_via_get = await client.get(
+            "/api/v1/edge/hardware/ba/recent-punches",
+            headers=headers,
+            params={"limit": 10, "offset": 0, "refresh": True, "push_to_device": True},
+        )
+        assert push_via_get.status_code == 200
+        assert push_via_get.json()["has_more"] is True
+
+    fake_apk = tmp_path / "dummy.apk"
+    fake_apk.write_bytes(b"PK\x03\x04dummy-apk")
+
+    class _ApkInstallRunner(_MockAdbRunner):
+        def __init__(self) -> None:
+            super().__init__()
+            self.installed = False
+
+        async def run(
+            self, args: Sequence[str], *, timeout_sec: float
+        ) -> tuple[int, bytes, bytes]:
+            self.commands.append(list(args))
+            if len(args) >= 3 and args[2] == "install":
+                self.installed = True
+                return (0, b"Success\n", b"")
+            if len(args) >= 3 and args[2] == "shell" and "pm path" in " ".join(args[3:]):
+                return (1, b"", b"")
+            return await super().run(args, timeout_sec=timeout_sec)
+
+    apk_runner = _ApkInstallRunner()
+    apk_adapter = WorkstationAdbBreathalyzerAdapter(enabled=True, runner=apk_runner)
+    assert await apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk) is True
+    assert apk_runner.installed is True
+    assert await apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk) is True
+
+    class _ApkFailRunner(_MockAdbRunner):
+        async def run(
+            self, args: Sequence[str], *, timeout_sec: float
+        ) -> tuple[int, bytes, bytes]:
+            if len(args) >= 3 and args[2] == "install":
+                return (1, b"", b"INSTALL_FAILED_ABORTED")
+            if len(args) >= 3 and args[2] == "shell" and "pm path" in " ".join(args[3:]):
+                return (1, b"", b"")
+            return await super().run(args, timeout_sec=timeout_sec)
+
+    fail_apk_adapter = WorkstationAdbBreathalyzerAdapter(enabled=True, runner=_ApkFailRunner())
+    assert await fail_apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk) is False
+
+    disabled_apk_adapter = WorkstationAdbBreathalyzerAdapter(enabled=False, runner=apk_runner)
+    assert (
+        await disabled_apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk)
+        is False
+    )
+    await disabled_apk_adapter.sync_roster_to_device("SC806DEV01", roster_items=[])
+    await disabled_apk_adapter.trigger_device_popup(
+        "SC806DEV01", gate_id="G2_MAIN", workstation_code="WKS-G2-MAIN"
+    )
+
+    edge_app.state.sync_worker.start_background_loop()
+    await edge_app.state.sync_worker.stop_background_loop()
+
+    # Exercise Core recent-punches fetch error handling cleanly
+    async def _err_handler(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError("core offline", request=request)
+
+    err_client = httpx.AsyncClient(
+        transport=httpx.MockTransport(_err_handler),
+        base_url="http://core-offline.local",
+    )
+    edge_app.state.sync_worker._http_client = err_client
+    assert (
+        await edge_app.state.sync_worker._fetch_core_recent_punches(
+            gate_id="G2_MAIN", limit=10, offset=0, entry_only=True
+        )
+        is None
+    )
+    await err_client.aclose()

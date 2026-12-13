@@ -601,6 +601,10 @@ class EdgeStore:
 
                 for dev in delta.devices:
                     await conn.execute(
+                        "DELETE FROM cached_devices WHERE serial_number = ? AND id != ?",
+                        (dev.serial_number, str(dev.id)),
+                    )
+                    await conn.execute(
                         """
                         INSERT INTO cached_devices (
                             id, serial_number, mac_address, display_name, gate_id, lane_type,
@@ -645,6 +649,11 @@ class EdgeStore:
                     )
 
                 for person in delta.identities:
+                    if person.device_pin is not None:
+                        await conn.execute(
+                            "DELETE FROM cached_identities WHERE device_pin = ? AND id != ?",
+                            (person.device_pin, str(person.id)),
+                        )
                     perms_json = json.dumps(
                         [p.model_dump(mode="json") for p in person.gate_permissions]
                     )
@@ -701,6 +710,10 @@ class EdgeStore:
                     )
 
                 for veh in delta.vehicles:
+                    await conn.execute(
+                        "DELETE FROM cached_vehicles WHERE plate_number_normalized = ? AND id != ?",
+                        (veh.plate_number_normalized, str(veh.id)),
+                    )
                     await conn.execute(
                         """
                         INSERT INTO cached_vehicles (
@@ -798,6 +811,10 @@ class EdgeStore:
                     )
 
                 for vp in delta.visitor_passes:
+                    await conn.execute(
+                        "DELETE FROM cached_visitor_passes WHERE pass_number = ? AND id != ?",
+                        (vp.pass_number, str(vp.id)),
+                    )
                     await conn.execute(
                         """
                         INSERT INTO cached_visitor_passes (
@@ -1125,21 +1142,38 @@ class EdgeStore:
         self,
         *,
         limit: int = 15,
+        offset: int = 0,
+        gate_id: str | None = None,
+        entry_only: bool = False,
     ) -> list[RecentFrtPunchItem]:
         """Return newest ADMS FRT punches from local outbox for offline BA selection."""
         await self._ensure_initialized()
+        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        scan_limit = max((offset + limit) * 6, 80)
         async with self._lock:
             async with self._connect() as conn:
-                cursor = await conn.execute(
-                    """
-                    SELECT outbox_event_id, occurred_at, gate_id, payload_encrypted
-                    FROM edge_outbox_queue
-                    WHERE event_kind = ?
-                    ORDER BY occurred_at DESC, seq_id DESC
-                    LIMIT ?
-                    """,
-                    (EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH.value, max(limit * 4, 40)),
-                )
+                if normalized_gate is not None:
+                    cursor = await conn.execute(
+                        """
+                        SELECT outbox_event_id, occurred_at, gate_id, payload_encrypted
+                        FROM edge_outbox_queue
+                        WHERE event_kind = ? AND gate_id = ?
+                        ORDER BY occurred_at DESC, seq_id DESC
+                        LIMIT ?
+                        """,
+                        (EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH.value, normalized_gate, scan_limit),
+                    )
+                else:
+                    cursor = await conn.execute(
+                        """
+                        SELECT outbox_event_id, occurred_at, gate_id, payload_encrypted
+                        FROM edge_outbox_queue
+                        WHERE event_kind = ?
+                        ORDER BY occurred_at DESC, seq_id DESC
+                        LIMIT ?
+                        """,
+                        (EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH.value, scan_limit),
+                    )
                 outbox_rows = await cursor.fetchall()
                 dev_cursor = await conn.execute(
                     "SELECT serial_number, display_name FROM cached_devices"
@@ -1157,6 +1191,14 @@ class EdgeStore:
                         aad_context=self.outbox_aad(event_id_str),
                     )
                     payload = OfflineAdmsPunchPayload.model_validate(json.loads(raw))
+                    if entry_only and not (
+                        payload.decision == PunchDecision.ACCEPTED_IN
+                        or (
+                            payload.decision == PunchDecision.DUPLICATE_IGNORED
+                            and payload.resulting_presence != PresenceState.OUTSIDE
+                        )
+                    ):
+                        continue
                     id_key = str(payload.identity_id or payload.device_pin)
                     if id_key in seen_ids:
                         continue
@@ -1201,9 +1243,9 @@ class EdgeStore:
                             employee_id=emp_id,
                         )
                     )
-                    if len(results) >= limit:
+                    if len(results) >= offset + limit:
                         break
-                return results
+                return results[offset : offset + limit]
 
     async def get_vehicle_by_plate(self, plate_norm: str) -> VehicleEdgeCacheItem | None:
         """Fetch cached vehicle record by normalized plate string."""

@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from uuid import UUID
+from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -28,11 +28,18 @@ from core_server.security.release_signer import (
 )
 from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
-from shared_contracts.enums import EdgeOperatingMode
+from shared_contracts.enums import (
+    EdgeHardwareDeviceState,
+    EdgeHardwareEventKind,
+    EdgeOperatingMode,
+    PresenceState,
+    PunchDecision,
+)
 from shared_contracts.schemas import (
     AdbBreathalyzerStatusResponse,
     BackupLatestMetaResponse,
     EdgeDeltaSnapshotResponse,
+    EdgeHardwareLiveEvent,
     EdgeHeartbeatRequest,
     EdgeReconcileBatchRequest,
     EdgeReconcileBatchResponse,
@@ -43,6 +50,7 @@ from shared_contracts.schemas import (
 
 if TYPE_CHECKING:
     from edge_agent.hardware.adb_ba_adapter import WorkstationAdbBreathalyzerAdapter
+    from edge_agent.main import EdgeHardwareEventBus
 
 _logger = structlog.get_logger(__name__)
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -172,15 +180,25 @@ class EdgeSyncWorker:
         store: EdgeStore,
         http_client: httpx.AsyncClient | None = None,
         adb_ba_adapter: WorkstationAdbBreathalyzerAdapter | None = None,
+        hardware_event_bus: EdgeHardwareEventBus | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._http_client = http_client
         self._adb_ba_adapter = adb_ba_adapter
+        self._hw_bus = hardware_event_bus
         self._armed_ba_active = False
         self._core_recent_punches: list[RecentFrtPunchItem] = []
+        self._core_recent_punches_total: int = 0
+        self._core_recent_punches_has_more: bool = False
+        self._last_adb_state_key: tuple[EdgeHardwareDeviceState, str | None] | None = None
+        self._last_popup_key: tuple[str, str | None] | None = None
+        self._companion_apk_path = (
+            Path(__file__).resolve().parent / "assets" / "afs_breathcapsule.apk"
+        )
         self._cycle_lock = asyncio.Lock()
         self._bg_task: asyncio.Task[None] | None = None
+        self._adb_watch_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
         self._local_mac = self._settings.WORKSTATION_MAC_ADDRESS or (
             _detect_local_mac_address() if http_client is None else None
@@ -191,38 +209,199 @@ class EdgeSyncWorker:
         """Track whether SC806 currently holds an active user-armed BA session."""
         self._armed_ba_active = active
 
-    async def get_merged_recent_punches(self, *, limit: int = 15) -> list[RecentFrtPunchItem]:
-        """Merge local Island punches with ML110 Core FRT punches sorted newest first."""
-        local_items = await self._store.list_recent_local_punches(limit=limit)
-        combined = [*local_items, *self._core_recent_punches]
-        combined.sort(key=lambda item: item.event_time, reverse=True)
+    @staticmethod
+    def _is_entry_punch(item: RecentFrtPunchItem) -> bool:
+        return item.decision == PunchDecision.ACCEPTED_IN or (
+            item.decision == PunchDecision.DUPLICATE_IGNORED
+            and item.resulting_presence != PresenceState.OUTSIDE
+        )
+
+    @staticmethod
+    def _dedupe_sorted_punches(items: list[RecentFrtPunchItem]) -> list[RecentFrtPunchItem]:
+        ordered = sorted(items, key=lambda item: item.event_time, reverse=True)
         deduped: list[RecentFrtPunchItem] = []
         seen: set[str] = set()
-        for item in combined:
+        for item in ordered:
             key = str(item.identity_id or item.device_pin or item.employee_id)
             if key in seen:
                 continue
             seen.add(key)
             deduped.append(item)
-            if len(deduped) >= limit:
-                break
         return deduped
+
+    async def get_merged_recent_punches(
+        self,
+        *,
+        limit: int = 15,
+        offset: int = 0,
+        gate_id: str | None = None,
+        entry_only: bool = False,
+    ) -> list[RecentFrtPunchItem]:
+        """Merge local Island punches with ML110 Core FRT punches sorted newest first."""
+        page = await self.list_recent_punches_page(
+            limit=limit,
+            offset=offset,
+            gate_id=gate_id,
+            entry_only=entry_only,
+            refresh_from_core=False,
+        )
+        return list(page.items)
+
+    async def list_recent_punches_page(
+        self,
+        *,
+        gate_id: str | None = None,
+        limit: int = 10,
+        offset: int = 0,
+        entry_only: bool = True,
+        refresh_from_core: bool = False,
+    ) -> RecentFrtPunchesResponse:
+        """Return paginated, gate-filtered recent FRT punches across Core + local Island."""
+        normalized_gate = (
+            gate_id.strip().upper()
+            if gate_id and gate_id.strip()
+            else None
+        )
+        local_items = await self._store.list_recent_local_punches(
+            limit=max(offset + limit + 25, 50),
+            offset=0,
+            gate_id=normalized_gate,
+            entry_only=entry_only,
+        )
+
+        core_items = list(self._core_recent_punches)
+        core_total_hint = (
+            self._core_recent_punches_total
+            if (
+                normalized_gate in {None, self._settings.ASSIGNED_GATE_ID}
+                and len(core_items) > 0
+            )
+            else 0
+        )
+        core_has_more_hint = False
+
+        needs_core_fetch = refresh_from_core or (
+            normalized_gate is not None
+            and normalized_gate != self._settings.ASSIGNED_GATE_ID
+        ) or ((offset + limit) > len(core_items) and self._core_recent_punches_has_more)
+
+        if needs_core_fetch:
+            fetched = await self._fetch_core_recent_punches(
+                gate_id=normalized_gate,
+                limit=min(max(offset + limit, 10), 100),
+                offset=0,
+                entry_only=entry_only,
+            )
+            if fetched is not None:
+                core_items = list(fetched.items)
+                core_total_hint = fetched.total_count
+                core_has_more_hint = fetched.has_more
+                if normalized_gate in {None, self._settings.ASSIGNED_GATE_ID}:
+                    self._core_recent_punches = list(fetched.items)
+                    self._core_recent_punches_total = fetched.total_count
+                    self._core_recent_punches_has_more = fetched.has_more
+
+        filtered_core = [
+            item
+            for item in core_items
+            if (normalized_gate is None or item.gate_id == normalized_gate)
+            and (not entry_only or self._is_entry_punch(item))
+        ]
+        deduped = self._dedupe_sorted_punches([*local_items, *filtered_core])
+        total_count = max(len(deduped), core_total_hint)
+        page_items = deduped[offset : offset + limit]
+        has_more = core_has_more_hint or ((offset + len(page_items)) < total_count)
+        return RecentFrtPunchesResponse(
+            items=page_items,
+            server_time_utc=datetime.now(UTC),
+            gate_id=normalized_gate,
+            limit=limit,
+            offset=offset,
+            total_count=total_count,
+            has_more=has_more,
+        )
+
+    async def _fetch_core_recent_punches(
+        self,
+        *,
+        gate_id: str | None,
+        limit: int,
+        offset: int = 0,
+        entry_only: bool = True,
+    ) -> RecentFrtPunchesResponse | None:
+        owns_client = self._http_client is None
+        client = self._http_client or httpx.AsyncClient(
+            base_url=self._settings.CORE_SERVER_URL,
+            timeout=self._settings.HTTP_TIMEOUT_SEC,
+        )
+        try:
+            params: dict[str, Any] = {
+                "limit": limit,
+                "offset": offset,
+                "entry_only": entry_only,
+            }
+            if gate_id:
+                params["gate_id"] = gate_id
+            resp = await client.get(
+                "/api/v1/edge-sync/recent-punches",
+                headers=self._auth_headers(),
+                params=params,
+            )
+            if resp.status_code == 200:
+                return RecentFrtPunchesResponse.model_validate(resp.json())
+        except Exception:
+            return None
+        finally:
+            if owns_client:
+                await client.aclose()
+        return None
 
     async def _pull_recent_punches(self, client: httpx.AsyncClient) -> None:
         with suppress(Exception):
             resp = await client.get(
                 "/api/v1/edge-sync/recent-punches",
                 headers=self._auth_headers(),
-                params={"limit": 15},
+                params={
+                    "limit": 50,
+                    "offset": 0,
+                    "gate_id": self._settings.ASSIGNED_GATE_ID,
+                    "entry_only": True,
+                },
             )
             if resp.status_code == 200:
                 parsed = RecentFrtPunchesResponse.model_validate(resp.json())
                 self._core_recent_punches = list(parsed.items)
+                self._core_recent_punches_total = parsed.total_count
+                self._core_recent_punches_has_more = parsed.has_more
+
+    def _publish_adb_status_if_changed(
+        self,
+        adb_health: AdbBreathalyzerStatusResponse | None,
+    ) -> bool:
+        if adb_health is None:
+            return False
+        next_key = (adb_health.state, adb_health.device_serial)
+        changed = self._last_adb_state_key != next_key
+        if changed:
+            self._last_adb_state_key = next_key
+            if self._hw_bus is not None:
+                self._hw_bus.publish(
+                    EdgeHardwareLiveEvent(
+                        event_id=uuid4(),
+                        event_kind=EdgeHardwareEventKind.ADB_BA_STATUS_CHANGED,
+                        workstation_code=self._settings.WORKSTATION_CODE,
+                        gate_id=self._settings.ASSIGNED_GATE_ID,
+                        emitted_at=datetime.now(UTC),
+                        adb_ba_status=adb_health,
+                    )
+                )
+        return changed and adb_health.state is EdgeHardwareDeviceState.CONNECTED_READY
 
     async def _sync_ba_usb_roster(
         self,
         adb_health: AdbBreathalyzerStatusResponse | None,
     ) -> None:
+        just_connected = self._publish_adb_status_if_changed(adb_health)
         if (
             self._adb_ba_adapter is None
             or adb_health is None
@@ -230,24 +409,70 @@ class EdgeSyncWorker:
             or adb_health.state.value != "CONNECTED_READY"
         ):
             return
-        punches = await self.get_merged_recent_punches(limit=10)
+        await self._adb_ba_adapter.ensure_companion_apk_installed(
+            adb_health.device_serial,
+            self._companion_apk_path,
+        )
+        page = await self.list_recent_punches_page(
+            gate_id=self._settings.ASSIGNED_GATE_ID,
+            limit=10,
+            offset=0,
+            entry_only=True,
+            refresh_from_core=False,
+        )
         roster_items: list[dict[str, Any]] = []
-        for p in punches:
+        for p in page.items:
             label = f"{p.rank_or_title} {p.full_name}".strip() if p.rank_or_title else p.full_name
             roster_items.append(
                 {
                     "employee_id": p.employee_id,
                     "employee_name": label,
+                    "display_pass_code": p.display_pass_code,
+                    "identity_id": str(p.identity_id) if p.identity_id else None,
                     "gate_id": p.gate_id,
+                    "rank_or_title": p.rank_or_title,
+                    "decision": p.decision.value,
                     "tx_id": int(p.tx_id.int % 2_000_000_000) or 1,
                     "time_short": p.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
+                    "event_time": p.event_time.isoformat(),
                 }
             )
         await self._adb_ba_adapter.sync_roster_to_device(
             adb_health.device_serial,
             roster_items=roster_items,
             has_armed_session=self._armed_ba_active,
+            gate_id=self._settings.ASSIGNED_GATE_ID,
+            workstation_code=self._settings.WORKSTATION_CODE,
+            has_more=page.has_more,
+            total_count=page.total_count,
         )
+        top_tx_key = str(page.items[0].tx_id) if page.items else None
+        popup_key = (adb_health.device_serial, top_tx_key)
+        punch_arrived = (
+            self._last_popup_key is not None
+            and top_tx_key is not None
+            and self._last_popup_key != popup_key
+        )
+        if just_connected or punch_arrived:
+            self._last_popup_key = popup_key
+            if not self._armed_ba_active:
+                await self._adb_ba_adapter.trigger_device_popup(
+                    adb_health.device_serial,
+                    gate_id=self._settings.ASSIGNED_GATE_ID,
+                    workstation_code=self._settings.WORKSTATION_CODE,
+                    auto_open=True,
+                    roster_count=len(roster_items),
+                )
+        elif self._last_popup_key is None:
+            self._last_popup_key = popup_key
+
+    async def poll_adb_ba_status_and_sync(self) -> AdbBreathalyzerStatusResponse | None:
+        """Probe ADB BA connectivity rapidly and push gate roster when ready."""
+        if self._adb_ba_adapter is None or not self._adb_ba_adapter.enabled:
+            return None
+        adb_health = await self._adb_ba_adapter.probe_device_health()
+        await self._sync_ba_usb_roster(adb_health)
+        return adb_health
 
     @property
     def active_software_version(self) -> str:
@@ -671,17 +896,35 @@ class EdgeSyncWorker:
             except TimeoutError:
                 continue
 
+    async def _adb_watch_loop(self) -> None:
+        while not self._stop_event.is_set():
+            with suppress(Exception):
+                await self.poll_adb_ba_status_and_sync()
+            try:
+                await asyncio.wait_for(self._stop_event.wait(), timeout=2.5)
+            except TimeoutError:
+                continue
+
     def start_background_loop(self) -> None:
         """Start periodic background sync loop for unattended cold-boot catch-up."""
         if self._bg_task is None or self._bg_task.done():
             self._stop_event.clear()
             self._bg_task = asyncio.create_task(self._background_loop())
+        if (
+            self._adb_ba_adapter is not None
+            and self._adb_ba_adapter.enabled
+            and (self._adb_watch_task is None or self._adb_watch_task.done())
+        ):
+            self._stop_event.clear()
+            self._adb_watch_task = asyncio.create_task(self._adb_watch_loop())
 
     async def stop_background_loop(self) -> None:
         """Gracefully stop periodic background sync loop without orphan tasks."""
         self._stop_event.set()
-        if self._bg_task is not None:
-            self._bg_task.cancel()
-            with suppress(asyncio.CancelledError):
-                await self._bg_task
-            self._bg_task = None
+        for task_attr in ("_bg_task", "_adb_watch_task"):
+            task = getattr(self, task_attr)
+            if task is not None:
+                task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await task
+                setattr(self, task_attr, None)

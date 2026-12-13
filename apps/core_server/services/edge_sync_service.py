@@ -1789,19 +1789,29 @@ class EdgeSyncService:
         self,
         session: AsyncSession,
         *,
-        limit: int = 15,
+        limit: int = 10,
+        offset: int = 0,
         gate_id: str | None = None,
+        entry_only: bool = False,
     ) -> RecentFrtPunchesResponse:
         """Return newest real FRT gate punches enriched with IdentityProfile metadata."""
         now_utc = datetime.now(UTC)
+        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        scan_limit = max((offset + limit) * 6, 300)
         stmt = (
             select(GateTransaction)
             .where(GateTransaction.identity_id.is_not(None))
             .order_by(GateTransaction.event_time.desc())
-            .limit(max(limit * 4, 40))
+            .limit(scan_limit)
         )
-        if gate_id and gate_id.strip():
-            stmt = stmt.where(GateTransaction.gate_id == gate_id.strip().upper())
+        if normalized_gate is not None:
+            stmt = stmt.where(GateTransaction.gate_id == normalized_gate)
+        if entry_only:
+            stmt = stmt.where(
+                GateTransaction.decision.in_(
+                    [PunchDecision.ACCEPTED_IN, PunchDecision.DUPLICATE_IGNORED]
+                )
+            )
         tx_rows = (await session.execute(stmt)).scalars().all()
 
         identity_ids = {row.identity_id for row in tx_rows if row.identity_id is not None}
@@ -1819,9 +1829,15 @@ class EdgeSyncService:
             identities_by_id = {person.id: person for person in id_rows}
 
         seen_identities: set[UUID] = set()
-        items: list[RecentFrtPunchItem] = []
+        deduped_items: list[RecentFrtPunchItem] = []
         for tx in tx_rows:
             if tx.identity_id is None or tx.identity_id in seen_identities:
+                continue
+            if (
+                entry_only
+                and tx.decision == PunchDecision.DUPLICATE_IGNORED
+                and tx.resulting_presence == PresenceState.OUTSIDE
+            ):
                 continue
             seen_identities.add(tx.identity_id)
             person = identities_by_id.get(tx.identity_id)
@@ -1840,7 +1856,7 @@ class EdgeSyncService:
                 if person is not None and person.device_pin is not None
                 else tx.device_pin
             )
-            items.append(
+            deduped_items.append(
                 RecentFrtPunchItem(
                     tx_id=tx.id,
                     event_time=_ensure_utc(tx.event_time),
@@ -1860,7 +1876,16 @@ class EdgeSyncService:
                     employee_id=str(device_pin) if device_pin > 0 else pass_code,
                 )
             )
-            if len(items) >= limit:
-                break
 
-        return RecentFrtPunchesResponse(items=items, server_time_utc=now_utc)
+        total_count = len(deduped_items)
+        page_items = deduped_items[offset : offset + limit]
+        has_more = (offset + len(page_items)) < total_count
+        return RecentFrtPunchesResponse(
+            items=page_items,
+            server_time_utc=now_utc,
+            gate_id=normalized_gate,
+            limit=limit,
+            offset=offset,
+            total_count=total_count,
+            has_more=has_more,
+        )

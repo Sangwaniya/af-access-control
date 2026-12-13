@@ -1,0 +1,63 @@
+$ErrorActionPreference = "Stop"
+
+$Root = Split-Path -Parent $MyInvocation.MyCommand.Path
+$RepoRoot = Resolve-Path (Join-Path $Root "..\..\..")
+$SdkDir = if ($env:ANDROID_HOME) { $env:ANDROID_HOME } else { Join-Path $env:LOCALAPPDATA "Android\Sdk" }
+$PlatformJar = Join-Path $SdkDir "platforms\android-25\android.jar"
+$BuildTools = Join-Path $SdkDir "build-tools\35.0.0"
+$Aapt2 = Join-Path $BuildTools "aapt2.exe"
+$D8 = Join-Path $BuildTools "d8.bat"
+$ZipAlign = Join-Path $BuildTools "zipalign.exe"
+$ApkSigner = Join-Path $BuildTools "apksigner.bat"
+
+$OutBuild = Join-Path $Root "build"
+$ClsDir = Join-Path $OutBuild "classes"
+$DexDir = Join-Path $OutBuild "dex"
+$Keystore = Join-Path $OutBuild "debug.keystore"
+$UnalignedApk = Join-Path $OutBuild "unaligned.apk"
+$AlignedApk = Join-Path $OutBuild "aligned.apk"
+$FinalApk = Join-Path $RepoRoot "apps\edge_agent\assets\afs_breathcapsule.apk"
+
+Remove-Item -Recurse -Force $OutBuild -ErrorAction SilentlyContinue
+New-Item -ItemType Directory -Force -Path $ClsDir, $DexDir, (Split-Path -Parent $FinalApk) | Out-Null
+
+if (-not (Test-Path $Keystore)) {
+    & keytool -genkeypair -v -keystore $Keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=AFS Sulur,O=IAF,C=IN" | Out-Null
+}
+
+& $Aapt2 link `
+    -o $UnalignedApk `
+    -I $PlatformJar `
+    --manifest (Join-Path $Root "AndroidManifest.xml") `
+    --min-sdk-version 24 `
+    --target-sdk-version 25
+if ($LASTEXITCODE -ne 0) { throw "aapt2 link failed" }
+
+$JavaFiles = Get-ChildItem -Path (Join-Path $Root "src") -Recurse -Filter "*.java" | ForEach-Object { $_.FullName }
+& javac -Xlint:-options -source 8 -target 8 -bootclasspath $PlatformJar -d $ClsDir $JavaFiles
+if ($LASTEXITCODE -ne 0) { throw "javac failed" }
+
+$ClassFiles = Get-ChildItem -Path $ClsDir -Recurse -Filter "*.class" | ForEach-Object { $_.FullName }
+$QuotedClasses = ($ClassFiles | ForEach-Object { "`"$_`"" }) -join ' '
+& cmd /c "`"$D8`" --min-api 24 --lib `"$PlatformJar`" --output `"$DexDir`" $QuotedClasses"
+if ($LASTEXITCODE -ne 0) { throw "d8 failed" }
+
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$zip = [System.IO.Compression.ZipFile]::Open($UnalignedApk, [System.IO.Compression.ZipArchiveMode]::Update)
+$dexEntry = $zip.GetEntry("classes.dex")
+if ($dexEntry) { $dexEntry.Delete() }
+[System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $DexDir "classes.dex"), "classes.dex") | Out-Null
+$zip.Dispose()
+
+& $ZipAlign -f 4 $UnalignedApk $AlignedApk
+if ($LASTEXITCODE -ne 0) { throw "zipalign failed" }
+
+& cmd /c "`"$ApkSigner`" sign --ks `"$Keystore`" --ks-pass pass:android --key-pass pass:android --out `"$FinalApk`" `"$AlignedApk`""
+if ($LASTEXITCODE -ne 0) { throw "apksigner failed" }
+
+& cmd /c "`"$ApkSigner`" verify --print-certs `"$FinalApk`""
+if ($LASTEXITCODE -ne 0) { throw "apksigner verify failed" }
+
+Write-Host "Built APK cleanly: $FinalApk"
+Get-Item $FinalApk | Select-Object FullName, Length

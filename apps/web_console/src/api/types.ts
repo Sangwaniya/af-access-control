@@ -1546,6 +1546,11 @@ export interface RecentFrtPunchItem {
 export interface RecentFrtPunchesResponse {
   items: RecentFrtPunchItem[];
   server_time_utc: string;
+  gate_id?: string | null;
+  limit?: number;
+  offset?: number;
+  total_count?: number;
+  has_more?: boolean;
 }
 
 export interface WorkstationNodeTokenResponse {

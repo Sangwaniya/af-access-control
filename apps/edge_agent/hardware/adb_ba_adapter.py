@@ -551,6 +551,7 @@ class WorkstationAdbBreathalyzerAdapter:
         self._last_clock_offset_sec: float = 0.0
         self._last_roster_sha256: dict[str, str] = {}
         self._cleaned_dummy_serials: set[str] = set()
+        self._companion_checked_serials: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -765,6 +766,10 @@ class WorkstationAdbBreathalyzerAdapter:
         *,
         roster_items: list[dict[str, Any]],
         has_armed_session: bool = False,
+        gate_id: str | None = None,
+        workstation_code: str | None = None,
+        has_more: bool = False,
+        total_count: int | None = None,
     ) -> None:
         """Ensure ADB reverse tunnel, clear stale dummy JSON, and push live FRT punches."""
         if not self._enabled:
@@ -773,7 +778,13 @@ class WorkstationAdbBreathalyzerAdapter:
         await self.ensure_reverse_tunnel(norm_serial)
         if not has_armed_session:
             await self.clear_stale_session_files(norm_serial, force=False)
-        body = {"items": roster_items}
+        body: dict[str, Any] = {
+            "items": roster_items,
+            "gate_id": gate_id,
+            "workstation_code": workstation_code,
+            "has_more": has_more,
+            "total_count": total_count if total_count is not None else len(roster_items),
+        }
         digest = hashlib.sha256(
             json.dumps(body, sort_keys=True, ensure_ascii=True).encode("utf-8")
         ).hexdigest()
@@ -786,6 +797,112 @@ class WorkstationAdbBreathalyzerAdapter:
         )
         if ok:
             self._last_roster_sha256[norm_serial] = digest
+
+    async def ensure_companion_apk_installed(
+        self,
+        serial: str,
+        apk_path: Path,
+    ) -> bool:
+        """Install companion BA punch-picker APK onto Android SC806 once if absent."""
+        if not self._enabled or not await asyncio.to_thread(apk_path.is_file):
+            return False
+        norm_serial = validate_adb_serial(serial)
+        if norm_serial in self._companion_checked_serials:
+            return True
+        pm_probe_cmd = (
+            "/system/bin/pm path com.afs.breathcapsule 2>/dev/null "
+            "|| pm path com.afs.breathcapsule 2>/dev/null"
+        )
+        with suppress(AdbCommandError):
+            rc, out_b, _ = await self._runner.run(
+                [
+                    "-s",
+                    norm_serial,
+                    "shell",
+                    pm_probe_cmd,
+                ],
+                timeout_sec=self._timeout_sec,
+            )
+            if rc == 0 and b"package:" in out_b:
+                self._companion_checked_serials.add(norm_serial)
+                return True
+            install_rc, _, err_b = await self._runner.run(
+                ["-s", norm_serial, "install", "-r", "-g", str(apk_path)],
+                timeout_sec=max(self._timeout_sec, 30.0),
+            )
+            if install_rc == 0:
+                self._companion_checked_serials.add(norm_serial)
+                _logger.info("adb_ba_companion_apk_installed", serial=norm_serial)
+                return True
+            _logger.warning(
+                "adb_ba_companion_apk_install_failed",
+                serial=norm_serial,
+                detail=err_b.decode("utf-8", errors="replace").strip()[:160],
+            )
+        return False
+
+    async def trigger_device_popup(
+        self,
+        serial: str,
+        *,
+        gate_id: str,
+        workstation_code: str,
+        auto_open: bool = True,
+        roster_count: int = 0,
+    ) -> None:
+        """Notify and optionally foreground com.afs.breathcapsule punch popup on SC806."""
+        if not self._enabled:
+            return
+        norm_serial = validate_adb_serial(serial)
+        with suppress(AdbCommandError):
+            await self._runner.run(
+                [
+                    "-s",
+                    norm_serial,
+                    "shell",
+                    "am",
+                    "broadcast",
+                    "-a",
+                    "com.afs.breathcapsule.ACTION_ROSTER_UPDATED",
+                    "-p",
+                    "com.afs.breathcapsule",
+                    "--es",
+                    "gate_id",
+                    gate_id,
+                    "--es",
+                    "workstation_code",
+                    workstation_code,
+                    "--ei",
+                    "roster_count",
+                    str(roster_count),
+                ],
+                timeout_sec=self._timeout_sec,
+            )
+        if auto_open:
+            with suppress(AdbCommandError):
+                await self._runner.run(
+                    [
+                        "-s",
+                        norm_serial,
+                        "shell",
+                        "am",
+                        "start",
+                        "-n",
+                        "com.afs.breathcapsule/.PunchPopupActivity",
+                        "-f",
+                        "0x30000000",
+                        "--es",
+                        "gate_id",
+                        gate_id,
+                        "--es",
+                        "workstation_code",
+                        workstation_code,
+                        "--ez",
+                        "auto_popup",
+                        "true",
+                    ],
+                    timeout_sec=self._timeout_sec,
+                )
 
     async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
         """Pull and parse SC806 /sdcard/user/test_record.xls via exec-out."""
