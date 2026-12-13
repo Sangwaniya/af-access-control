@@ -1020,49 +1020,51 @@ export function EnrollmentAndQrRenewTab({
 
   return (
     <VStack gap={4}>
-      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
-        <VStack gap={0.5}>
-          <HStack gap={2} vAlign="center" wrap="wrap">
-            <Heading level={2}>Pass Section &amp; Enrollment</Heading>
-            <Badge
-              variant="blue"
-              label="Inside G2 Main Gate · Auto-IN Desk"
+      <div className="iaf-page-banner">
+        <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+          <VStack gap={0.5}>
+            <HStack gap={2} vAlign="center" wrap="wrap">
+              <Heading level={2}>Pass Section &amp; Enrollment</Heading>
+              <Badge
+                variant="blue"
+                label="Inside G2 Main Gate · Auto-IN Desk"
+              />
+            </HStack>
+            <Text type="supporting" color="secondary">
+              Zero-training guided enrollment inside Main Gate with Verifying Officer FRT custody, supporting docs vault, and timed biometric capture
+            </Text>
+          </VStack>
+          <HStack gap={2} wrap="wrap" vAlign="center">
+            <Button
+              size="sm"
+              variant="secondary"
+              label="Verifying Officers (Face & Finger)"
+              onClick={() => setOfficersModalOpen(true)}
             />
+            <SegmentedControl
+              label="Enrollment workspace view"
+              value={workspaceMode}
+              onChange={(v) => setWorkspaceMode(v as WorkspaceMode)}
+              size="md"
+            >
+              <SegmentedControlItem
+                value="WIZARD"
+                label="Guided Wizard"
+                icon={<IdBadgeIcon width={14} height={14} />}
+              />
+              <SegmentedControlItem
+                value="QR_RENEWAL"
+                label={`QR Scanner Mode (${scannedQueue.length})`}
+                icon={<QrCodeIcon width={14} height={14} />}
+              />
+              <SegmentedControlItem
+                value="DIRECTORY"
+                label="Pass Directory"
+              />
+            </SegmentedControl>
           </HStack>
-          <Text type="supporting" color="secondary">
-            Zero-training guided enrollment inside Main Gate with Verifying Officer FRT custody, supporting docs vault, and timed biometric capture
-          </Text>
-        </VStack>
-        <HStack gap={2} wrap="wrap" vAlign="center">
-          <Button
-            size="sm"
-            variant="secondary"
-            label="Verifying Officers (Face & Finger)"
-            onClick={() => setOfficersModalOpen(true)}
-          />
-          <SegmentedControl
-            label="Enrollment workspace view"
-            value={workspaceMode}
-            onChange={(v) => setWorkspaceMode(v as WorkspaceMode)}
-            size="md"
-          >
-            <SegmentedControlItem
-              value="WIZARD"
-              label="Guided Wizard"
-              icon={<IdBadgeIcon width={14} height={14} />}
-            />
-            <SegmentedControlItem
-              value="QR_RENEWAL"
-              label={`QR Scanner Mode (${scannedQueue.length})`}
-              icon={<QrCodeIcon width={14} height={14} />}
-            />
-            <SegmentedControlItem
-              value="DIRECTORY"
-              label="Pass Directory"
-            />
-          </SegmentedControl>
         </HStack>
-      </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={statusMsg}

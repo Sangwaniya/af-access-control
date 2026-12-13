@@ -902,6 +902,25 @@ main .astryx-heading[data-level="2"] {
   letter-spacing: 0.02em;
 }
 
+/* Horizontal website-style page banner for tab headers */
+.iaf-page-banner {
+  position: relative;
+  width: 100%;
+  padding: 1.1rem 1.35rem;
+  border: 1px solid var(--iaf-border-hairline);
+  border-inline-start: 4px solid var(--iaf-saffron);
+  border-radius: var(--iaf-radius-card);
+  background: linear-gradient(
+    95deg,
+    var(--iaf-navy) 0%,
+    var(--iaf-navy-surface) 62%,
+    rgba(0, 48, 143, 0.72) 100%
+  );
+  color: var(--iaf-offwhite);
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+}
+
 .iaf-topnav-wrap header,
 .iaf-topnav-wrap .astryx-layout-header {
   background-color: var(--iaf-navy-deep) !important;
