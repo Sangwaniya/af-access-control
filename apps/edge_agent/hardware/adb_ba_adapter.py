@@ -14,6 +14,7 @@ import base64
 import hashlib
 import json
 import re
+import shlex
 import shutil
 import struct
 from collections.abc import Sequence
@@ -737,7 +738,7 @@ class WorkstationAdbBreathalyzerAdapter:
         )
         try:
             rc, _, _ = await self._runner.run(
-                ["-s", norm_serial, "shell", "sh", "-c", cmd],
+                ["-s", norm_serial, "shell", cmd],
                 timeout_sec=self._timeout_sec,
             )
             return rc == 0
@@ -835,7 +836,7 @@ class WorkstationAdbBreathalyzerAdapter:
         )
         with suppress(AdbCommandError):
             await self._runner.run(
-                ["-s", norm_serial, "shell", "sh", "-c", perm_cmd],
+                ["-s", norm_serial, "shell", perm_cmd],
                 timeout_sec=self._timeout_sec,
             )
 
@@ -926,16 +927,16 @@ class WorkstationAdbBreathalyzerAdapter:
         )
         expand_str = "true" if auto_expand else "false"
         svc_cmd = (
-            "am start-foreground-service -n com.afs.breathcapsule/.FloatingBaOverlayService "
+            "am startservice -n com.afs.breathcapsule/.FloatingBaOverlayService "
             f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
             f"--ez auto_expand {expand_str} 2>/dev/null || "
-            "am startservice -n com.afs.breathcapsule/.FloatingBaOverlayService "
+            "am start-foreground-service -n com.afs.breathcapsule/.FloatingBaOverlayService "
             f"--es gate_id '{safe_gate}' --es workstation_code '{safe_wks}' "
             f"--ez auto_expand {expand_str}"
         )
         with suppress(AdbCommandError):
             rc, _, _ = await self._runner.run(
-                ["-s", norm_serial, "shell", "sh", "-c", svc_cmd],
+                ["-s", norm_serial, "shell", svc_cmd],
                 timeout_sec=self._timeout_sec,
             )
             if rc == 0:
@@ -963,10 +964,7 @@ class WorkstationAdbBreathalyzerAdapter:
                 workstation_code=workstation_code,
                 auto_expand=auto_open,
             )
-        cmd_args: list[str] = [
-            "-s",
-            norm_serial,
-            "shell",
+        broadcast_args: list[str] = [
             "am",
             "broadcast",
             "-a",
@@ -995,13 +993,17 @@ class WorkstationAdbBreathalyzerAdapter:
                 armed_session.get("display_pass_code") or armed_session.get("employee_id") or ""
             ).strip()
             if emp_name:
-                cmd_args.extend(["--es", "armed_employee_name", emp_name[:80]])
+                broadcast_args.extend(["--es", "armed_employee_name", emp_name[:80]])
             if pass_code:
-                cmd_args.extend(["--es", "armed_pass_code", pass_code[:40]])
+                broadcast_args.extend(["--es", "armed_pass_code", pass_code[:40]])
         if event_note and event_note.strip():
-            cmd_args.extend(["--es", "event_note", event_note.strip()[:180]])
+            broadcast_args.extend(["--es", "event_note", event_note.strip()[:180]])
+        shell_cmd = " ".join(shlex.quote(arg) for arg in broadcast_args)
         with suppress(AdbCommandError):
-            await self._runner.run(cmd_args, timeout_sec=self._timeout_sec)
+            await self._runner.run(
+                ["-s", norm_serial, "shell", shell_cmd],
+                timeout_sec=self._timeout_sec,
+            )
 
     async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
         """Pull and parse SC806 /sdcard/user/test_record.xls via exec-out."""
