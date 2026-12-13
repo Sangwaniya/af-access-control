@@ -249,6 +249,7 @@ export function AuditLogsTab({
 
   return (
     <VStack gap={4}>
+      <div className="iaf-page-banner">
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>Audit Logs &amp; Security Ledger</Heading>
@@ -272,6 +273,7 @@ export function AuditLogsTab({
           />
         </HStack>
       </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={null}

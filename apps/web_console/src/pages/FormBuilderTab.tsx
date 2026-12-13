@@ -782,6 +782,7 @@ export function FormBuilderTab({
     <Section variant="transparent" maxWidth={1140}>
       <VStack gap={4}>
         {/* Studio Top Command Bar */}
+        <div className="iaf-page-banner">
         <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
           <VStack gap={0.5}>
             <HStack gap={2} vAlign="center" wrap="wrap">
@@ -827,6 +828,7 @@ export function FormBuilderTab({
           )}
         </HStack>
       </HStack>
+      </div>
 
       <FeedbackBanner
         statusMsg={statusMsg}
