@@ -1,8 +1,10 @@
-import { useState } from "react";
-import { motion, useReducedMotion } from "framer-motion";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { HudFrame } from "./HudFrame";
 
 const IAF_EASE = [0.22, 1, 0.36, 1] as const;
+const WELCOME_VOICE_TEXT =
+  "Captain Nikhil ka Air Force Station Sulur, Trident Access Management mein swagat hai.";
 
 const AFTER_LOGIN_PHOTOS = [
   {
@@ -23,13 +25,67 @@ const AFTER_LOGIN_PHOTOS = [
 ] as const;
 
 /**
- * Editorial IAF welcome banner & animated Tejas flight-line strip
- * shown on the after-login console shell.
+ * Editorial IAF welcome banner with automatic Tejas/Sulur photo cycling
+ * and Web Speech API voice greeting after login.
  */
 export function StationWelcomeBanner() {
   const prefersReduced = useReducedMotion();
   const [photoIdx, setPhotoIdx] = useState(0);
+  const [isSpeaking, setIsSpeaking] = useState(false);
+  const hasSpokenOnMountRef = useRef(false);
   const current = AFTER_LOGIN_PHOTOS[photoIdx] ?? AFTER_LOGIN_PHOTOS[0];
+
+  const speakWelcome = useCallback(() => {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+      return;
+    }
+    try {
+      const synth = window.speechSynthesis;
+      synth.cancel();
+      const utter = new SpeechSynthesisUtterance(WELCOME_VOICE_TEXT);
+      const voices = synth.getVoices();
+      const preferred =
+        voices.find((v) => v.lang.toLowerCase().startsWith("en-in")) ??
+        voices.find((v) => v.lang.toLowerCase().startsWith("hi-in")) ??
+        voices[0];
+      if (preferred) {
+        utter.voice = preferred;
+      }
+      utter.rate = 0.96;
+      utter.pitch = 1.0;
+      utter.onstart = () => setIsSpeaking(true);
+      utter.onend = () => setIsSpeaking(false);
+      utter.onerror = () => setIsSpeaking(false);
+      synth.speak(utter);
+    } catch {
+      setIsSpeaking(false);
+    }
+  }, []);
+
+  // Automatic photo cycling every 5 seconds
+  useEffect(() => {
+    if (prefersReduced) return;
+    const id = window.setInterval(() => {
+      setPhotoIdx((prev) => (prev + 1) % AFTER_LOGIN_PHOTOS.length);
+    }, 5000);
+    return () => window.clearInterval(id);
+  }, [prefersReduced]);
+
+  // Speak welcome greeting once when entering the signed-in console
+  useEffect(() => {
+    if (hasSpokenOnMountRef.current) return;
+    hasSpokenOnMountRef.current = true;
+    speakWelcome();
+    return () => {
+      if (typeof window !== "undefined" && "speechSynthesis" in window) {
+        try {
+          window.speechSynthesis.cancel();
+        } catch {
+          // Ignore cleanup errors
+        }
+      }
+    };
+  }, [speakWelcome]);
 
   const inner = (
     <div style={{ marginBottom: "1.25rem" }}>
@@ -52,23 +108,26 @@ export function StationWelcomeBanner() {
             color: "var(--iaf-offwhite)",
           }}
         >
-          {/* Animated Tejas / Sulur Photo Backdrop */}
-          <motion.img
-            key={current.src}
-            src={current.src}
-            alt={current.alt}
-            initial={prefersReduced ? false : { opacity: 0, scale: 1.05 }}
-            animate={{ opacity: 0.36, scale: 1 }}
-            transition={{ duration: 0.9, ease: IAF_EASE }}
-            style={{
-              position: "absolute",
-              inset: 0,
-              width: "100%",
-              height: "100%",
-              objectFit: "cover",
-              pointerEvents: "none",
-            }}
-          />
+          {/* Auto-cycling Tejas / Sulur Photo Backdrop */}
+          <AnimatePresence mode="wait">
+            <motion.img
+              key={current.src}
+              src={current.src}
+              alt={current.alt}
+              initial={prefersReduced ? false : { opacity: 0, scale: 1.05 }}
+              animate={{ opacity: 0.38, scale: 1 }}
+              exit={prefersReduced ? undefined : { opacity: 0 }}
+              transition={{ duration: 0.85, ease: IAF_EASE }}
+              style={{
+                position: "absolute",
+                inset: 0,
+                width: "100%",
+                height: "100%",
+                objectFit: "cover",
+                pointerEvents: "none",
+              }}
+            />
+          </AnimatePresence>
           <div
             aria-hidden="true"
             style={{
@@ -141,7 +200,7 @@ export function StationWelcomeBanner() {
             </div>
           </div>
 
-          {/* Right: Photo Switcher Pills */}
+          {/* Right: Voice Replay + Auto-Slide Indicator */}
           <div
             style={{
               position: "relative",
@@ -149,12 +208,30 @@ export function StationWelcomeBanner() {
               display: "flex",
               gap: "0.4rem",
               flexWrap: "wrap",
+              alignItems: "center",
             }}
           >
+            <button
+              type="button"
+              onClick={speakWelcome}
+              style={{
+                background: isSpeaking ? "var(--iaf-saffron)" : "rgba(10, 26, 51, 0.78)",
+                border: "1px solid var(--iaf-border-strong)",
+                color: isSpeaking ? "var(--iaf-navy)" : "var(--iaf-offwhite)",
+                fontFamily: "var(--font-mono)",
+                fontSize: "0.68rem",
+                letterSpacing: "0.08em",
+                padding: "0.32rem 0.65rem",
+                cursor: "pointer",
+              }}
+            >
+              {isSpeaking ? "SPEAKING..." : "VOICE GREETING"}
+            </button>
             {AFTER_LOGIN_PHOTOS.map((p, idx) => (
               <button
                 key={p.src}
                 type="button"
+                aria-label={`Show slide ${idx + 1}`}
                 onClick={() => setPhotoIdx(idx)}
                 style={{
                   background:
@@ -167,7 +244,7 @@ export function StationWelcomeBanner() {
                   fontFamily: "var(--font-mono)",
                   fontSize: "0.68rem",
                   letterSpacing: "0.08em",
-                  padding: "0.32rem 0.6rem",
+                  padding: "0.32rem 0.55rem",
                   cursor: "pointer",
                 }}
               >
