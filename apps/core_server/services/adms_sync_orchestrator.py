@@ -128,6 +128,42 @@ def _strip_cmd_prefix(command: str) -> str:
     return cleaned
 
 
+def _convert_legacy_fp_to_biodata(raw_cmd: str) -> str | None:
+    """Translate legacy DATA UPDATE FP into unified DATA UPDATE BIODATA (Type=1) for eSSL Face 8."""
+    prefix = ""
+    body = raw_cmd
+    if raw_cmd.startswith("C:"):
+        parts = raw_cmd.split(":", 2)
+        if len(parts) == 3:
+            prefix = f"{parts[0]}:{parts[1]}:"
+            body = parts[2]
+    if not body.startswith("DATA UPDATE FP\t"):
+        return None
+    kv: dict[str, str] = {}
+    for seg in body.split("\t")[1:]:
+        if "=" in seg:
+            k, v = seg.split("=", 1)
+            kv[k.strip().upper()] = v
+    pin = kv.get("PIN")
+    tmp = kv.get("TMP")
+    if not pin or not tmp:
+        return None
+    fid = kv.get("FID", "0")
+    return (
+        f"{prefix}DATA UPDATE BIODATA\t"
+        f"Pin={pin}\t"
+        f"No={fid}\t"
+        f"Index=0\t"
+        f"Valid=1\t"
+        f"Duress=0\t"
+        f"Type=1\t"
+        f"MajorVer=10\t"
+        f"MinorVer=0\t"
+        f"Format=0\t"
+        f"Tmp={tmp}"
+    )
+
+
 def _classify_command_verb(raw_body: str) -> AdmsCommandVerb:
     if raw_body.startswith("DATA UPDATE USERINFO"):
         return AdmsCommandVerb.USERINFO_UPSERT
@@ -1818,6 +1854,27 @@ class AdmsSyncOrchestrator:
             if ret_code == 0:
                 row.status = DeviceCommandStatus.ACKED_OK
                 row.acked_at = effective_now
+            elif ret_code == -1004 and row.command_verb is AdmsCommandVerb.FP_UPSERT:
+                converted_cmd: str | None = None
+                try:
+                    aad = build_adms_queue_aad_context(row.device_serial, row.command_uid)
+                    decrypted = self._vault.decrypt_str(row.payload_encrypted, aad_context=aad)
+                    converted_cmd = _convert_legacy_fp_to_biodata(decrypted)
+                    if converted_cmd is not None:
+                        row.payload_encrypted = self._vault.encrypt_str(
+                            converted_cmd, aad_context=aad
+                        )
+                except Exception:
+                    converted_cmd = None
+                if converted_cmd is not None:
+                    row.command_verb = AdmsCommandVerb.BIODATA_UPSERT
+                    row.status = DeviceCommandStatus.PENDING
+                    row.sent_at = None
+                    row.acked_at = None
+                    row.last_return_code = None
+                else:
+                    row.status = DeviceCommandStatus.FAILED_TERMINAL
+                    row.acked_at = effective_now
             elif ret_code in _TERMINAL_FATAL_RETURN_CODES or row.attempt_count >= row.max_attempts:
                 row.status = DeviceCommandStatus.FAILED_TERMINAL
                 row.acked_at = effective_now
