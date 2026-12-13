@@ -720,6 +720,7 @@ export function PolicyAndRuleStudioTab({
                 isIntegerOnly
               />
               <Selector
+                placement="below"
                 label="Late Exit Enforcement Behaviour"
                 value={policyDraft.late_exit_action_mode}
                 onChange={(v) =>
@@ -1007,6 +1008,7 @@ export function PolicyAndRuleStudioTab({
                 </Text>
                 <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                   <Selector
+                    placement="below"
                     label="Gate Security Posture Level"
                     value={draftPosture}
                     onChange={(v) => setDraftPosture(v as GatePostureLevel)}
@@ -1120,6 +1122,7 @@ export function PolicyAndRuleStudioTab({
                 isRequired
               />
               <Selector
+                placement="below"
                 label="Applies To Stream"
                 value={ruleScope}
                 onChange={(v) => setRuleScope(v as RuleTargetScope)}
@@ -1131,6 +1134,7 @@ export function PolicyAndRuleStudioTab({
                 )}
               />
               <Selector
+                placement="below"
                 label="Gate Condition"
                 value={ruleGateFilter}
                 onChange={setRuleGateFilter}
@@ -1144,6 +1148,7 @@ export function PolicyAndRuleStudioTab({
               />
               {ruleScope === "PERSONNEL_PUNCH" ? (
                 <Selector
+                  placement="below"
                   label="Personnel Category"
                   value={ruleCategoryFilter}
                   onChange={setRuleCategoryFilter}
@@ -1157,6 +1162,7 @@ export function PolicyAndRuleStudioTab({
                 />
               ) : (
                 <Selector
+                  placement="below"
                   label="Vehicle Category"
                   value={ruleVehicleCatFilter}
                   onChange={setRuleVehicleCatFilter}
@@ -1172,6 +1178,7 @@ export function PolicyAndRuleStudioTab({
                 />
               )}
               <Selector
+                placement="below"
                 label="Verification Method"
                 value={ruleVerifyMethod}
                 onChange={setRuleVerifyMethod}
@@ -1208,6 +1215,7 @@ export function PolicyAndRuleStudioTab({
                 isIntegerOnly
               />
               <Selector
+                placement="below"
                 label="THEN Enforced Action"
                 value={ruleEffect}
                 onChange={(v) => setRuleEffect(v as RuleEffectKind)}
@@ -1458,11 +1466,7 @@ export function PolicyAndRuleStudioTab({
             ? `Save ${ROLE_META[bioAction.role].label} Permissions`
             : "Update Station Governance Rule"
         }
-        expectedAction={
-          bioAction?.kind === "TOGGLE_TARANG"
-            ? "TARANG_SHAKTI_TOGGLE"
-            : "POLICY_GOVERNANCE_MUTATION"
-        }
+        expectedAction="POLICY_GOVERNANCE_MUTATION"
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}

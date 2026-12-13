@@ -22,7 +22,10 @@ env/
 coverage.xml
 htmlcov/
 
-# Local environment secrets and runtime captures
+# Local SQLite databases & captures
+*.db
+*.sqlite
+*.sqlite3
 .env
 .env.*
 !.env.example

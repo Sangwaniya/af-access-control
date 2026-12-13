@@ -176,6 +176,7 @@ export function VerifyingOfficersModal({
                           placeholder="e.g., ANITA RAO"
                         />
                         <Selector
+                          placement="below"
                           label="Authority Role"
                           value={role}
                           onChange={(v) => setRole(v as SystemRole)}

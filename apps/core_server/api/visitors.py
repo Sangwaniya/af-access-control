@@ -1,5 +1,6 @@
 """Visitor pass, offline RAM-only QR parser, 001-200 RFID pool, and BA Check endpoints."""
 
+from datetime import datetime
 from typing import Annotated, cast
 from uuid import UUID
 
@@ -24,6 +25,7 @@ from core_server.services.visitor_service import (
     VisitorValidationError,
 )
 from shared_contracts.enums import (
+    BreathalyzerResult,
     RfidCardColorBatch,
     RfidCardStatus,
     RoleCapabilityKey,
@@ -34,6 +36,7 @@ from shared_contracts.enums import (
 from shared_contracts.schemas import (
     BreathalyzerCheckCreateRequest,
     BreathalyzerCheckResponse,
+    BreathalyzerRegisterResponse,
     OfflineQrParseRequest,
     ParsedOfflineVisitorDemographics,
     RfidCardResponse,
@@ -297,3 +300,34 @@ async def record_breathalyzer_check(
         )
         await session.commit()
     return result
+
+
+@router.get("/ba-checks", response_model=BreathalyzerRegisterResponse)
+async def list_breathalyzer_checks(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+    gate_id: str | None = None,
+    result: BreathalyzerResult | None = None,
+    analyzer_serial_no: str | None = None,
+    auto_suspended_only: bool = False,
+    search: str | None = None,
+    checked_from: datetime | None = None,
+    checked_to: datetime | None = None,
+    limit: Annotated[int, Query(ge=1, le=500)] = 100,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> BreathalyzerRegisterResponse:
+    """List gate Breathalyzer register rows, summary counters, and per-gate tallies."""
+    del principal
+    return await visitor_service.list_breathalyzer_checks(
+        session,
+        gate_id=gate_id,
+        result=result,
+        analyzer_serial_no=analyzer_serial_no,
+        auto_suspended_only=auto_suspended_only,
+        search=search,
+        checked_from=checked_from,
+        checked_to=checked_to,
+        limit=limit,
+        offset=offset,
+    )

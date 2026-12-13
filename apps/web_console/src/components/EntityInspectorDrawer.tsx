@@ -21,18 +21,27 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  apiRequestBlob,
+  formatIstTimestamp,
+  formatValidityWindow24h,
+} from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
   type ComplianceAlertTier,
   type DeviceResponse,
+  type FormAttachmentSummaryResponse,
   type GateAccessWindowResponse,
   type GatePermissionInput,
   type GatePermissionsSyncPlanResponse,
   type IdentityDetailResponse,
   type IdentityStatus,
+  type IdentityUpdateRequest,
+  type LinkSpouseRequest,
   type OperatorMeResponse,
   type QrStickySlipResponse,
   type VehicleDetailResponse,
@@ -48,16 +57,26 @@ import {
   RESIDENCY_LABELS,
   SECURITY_ZONE_META,
   toIsoDateString,
+  toIsoTimeString,
   VEHICLE_CATEGORY_LABELS,
   VEHICLE_DOC_LABELS,
   VEHICLE_STATUS_LABELS,
   VISITOR_STATUS_LABELS,
 } from "../utils/humanLabels";
+import { computeMinVehiclePermitDate } from "../utils/vehicleValidity";
 import { ApprovalLineageCard } from "./ApprovalLineageCard";
 import { BiometricApproverModal } from "./BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
-import { CameraIcon, ClockIcon, PrinterIcon, QrCodeIcon } from "./Icons";
+import {
+  CameraIcon,
+  ClockIcon,
+  DownloadIcon,
+  PrinterIcon,
+  QrCodeIcon,
+} from "./Icons";
+import { IdentityProfileEditCard } from "./IdentityProfileEditCard";
 import { ShiftManagerDialog } from "./ShiftManagerDialog";
+import { StationPassCardModal } from "./StationPassCardModal";
 import { SupportingDocsPanel } from "./SupportingDocsPanel";
 import { TimedFrtCaptureDialog } from "./TimedFrtCaptureDialog";
 import {
@@ -85,8 +104,114 @@ interface EntityInspectorDrawerProps {
   onWindowsChanged?: () => Promise<void> | void;
 }
 
+const INTERNAL_META_KEYS = new Set([
+  "local_shift_schedules",
+  "deferred_enrollment_frt",
+  "excel_bulk_imported",
+  "excel_import_form_key",
+]);
+
+function formatCustomMetaValue(val: unknown): string {
+  if (val === null || val === undefined) return "—";
+  if (typeof val === "boolean") return val ? "Yes" : "No";
+  if (typeof val === "object" && !Array.isArray(val)) {
+    const obj = val as Record<string, unknown>;
+    if (typeof obj.filename === "string") {
+      return `Encrypted Attachment: ${obj.filename}`;
+    }
+    return JSON.stringify(obj);
+  }
+  return String(val);
+}
+
+interface CustomMetadataSectionProps {
+  formTemplateKey?: string | null;
+  customMetadata?: Record<string, unknown> | null;
+  attachments: FormAttachmentSummaryResponse[];
+  onDownloadAttachment: (att: FormAttachmentSummaryResponse) => void;
+}
+
+function EntityCustomMetadataSection({
+  formTemplateKey,
+  customMetadata,
+  attachments,
+  onDownloadAttachment,
+}: CustomMetadataSectionProps) {
+  const entries = Object.entries(customMetadata ?? {}).filter(
+    ([k, v]) =>
+      !INTERNAL_META_KEYS.has(k) &&
+      v !== null &&
+      v !== undefined &&
+      String(v).trim() !== ""
+  );
+  if (!formTemplateKey && entries.length === 0 && attachments.length === 0) {
+    return null;
+  }
+  return (
+    <Card padding={3}>
+      <VStack gap={2}>
+        <HStack hAlign="between" vAlign="center" wrap="wrap" gap={1.5}>
+          <Heading level={4}>Configured Form Fields &amp; Encrypted Media</Heading>
+          {formTemplateKey && (
+            <Badge label={`Form: ${formTemplateKey}`} variant="neutral" />
+          )}
+        </HStack>
+        {entries.length > 0 && (
+          <MetadataList columns="multi">
+            {entries.map(([key, val]) => (
+              <MetadataListItem key={key} label={key}>
+                {formatCustomMetaValue(val)}
+              </MetadataListItem>
+            ))}
+          </MetadataList>
+        )}
+        {attachments.length > 0 && (
+          <VStack gap={1.5}>
+            <Text type="supporting" weight="semibold">
+              AES-256-GCM Encrypted Form Attachments ({attachments.length})
+            </Text>
+            {attachments.map((att) => (
+              <HStack
+                key={att.id}
+                hAlign="between"
+                vAlign="center"
+                wrap="wrap"
+                gap={2}
+              >
+                <HStack gap={1.5} vAlign="center">
+                  <Badge
+                    label={
+                      att.capture_source === "CAMERA_CAPTURE"
+                        ? "Camera Scan"
+                        : "File Upload"
+                    }
+                    variant="blue"
+                  />
+                  <Text size="sm">
+                    {att.field_key}: {att.original_filename} (
+                    {Math.max(1, Math.round(att.byte_size / 1024))} KB)
+                  </Text>
+                </HStack>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<DownloadIcon width={14} height={14} />}
+                  label="Download"
+                  onClick={() => onDownloadAttachment(att)}
+                />
+              </HStack>
+            ))}
+          </VStack>
+        )}
+      </VStack>
+    </Card>
+  );
+}
+
 type PendingDrawerBioAction =
   | { kind: "RENEW_IDENTITY" }
+  | { kind: "EDIT_IDENTITY_PROFILE"; payload: IdentityUpdateRequest }
+  | { kind: "LINK_SPOUSE"; req: LinkSpouseRequest }
   | { kind: "SAVE_GATE_MATRIX" }
   | { kind: "ROTATE_QR" }
   | { kind: "STATUS_CHANGE"; newStatus: IdentityStatus; reason: string }
@@ -118,7 +243,10 @@ export function EntityInspectorDrawer({
   onDataChanged,
   onWindowsChanged,
 }: EntityInspectorDrawerProps) {
+  const [renewValidFrom, setRenewValidFrom] = useState("");
+  const [renewValidFromTime, setRenewValidFromTime] = useState("00:00");
   const [renewValidUntil, setRenewValidUntil] = useState(addDaysIso(365));
+  const [renewValidUntilTime, setRenewValidUntilTime] = useState("23:59");
   const [drawerGates, setDrawerGates] = useState<
     Record<string, GatePermissionInput>
   >({});
@@ -127,6 +255,8 @@ export function EntityInspectorDrawer({
   );
   const [shiftManagerOpen, setShiftManagerOpen] = useState(false);
   const [frtCaptureOpen, setFrtCaptureOpen] = useState(false);
+  const [isEditingProfile, setIsEditingProfile] = useState(false);
+  const [passCardOpen, setPassCardOpen] = useState(false);
   const [qrSlip, setQrSlip] = useState<QrStickySlipResponse | null>(null);
   const [syncPlan, setSyncPlan] =
     useState<GatePermissionsSyncPlanResponse | null>(null);
@@ -136,12 +266,18 @@ export function EntityInspectorDrawer({
   const [renewIns, setRenewIns] = useState("");
   const [renewPuc, setRenewPuc] = useState("");
   const [renewPermit, setRenewPermit] = useState("");
+  const [renewPermitManual, setRenewPermitManual] = useState(false);
+  const [renewPermitFromTime, setRenewPermitFromTime] = useState("00:00");
+  const [renewPermitUntilTime, setRenewPermitUntilTime] = useState("23:59");
   const [blacklistReason, setBlacklistReason] = useState(
     "Security compliance hold / Sentry verification"
   );
 
   const [pendingAction, setPendingAction] =
     useState<PendingDrawerBioAction | null>(null);
+  const [formAttachments, setFormAttachments] = useState<
+    FormAttachmentSummaryResponse[]
+  >([]);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -168,10 +304,26 @@ export function EntityInspectorDrawer({
     setQrSlip(null);
     setSyncPlan(null);
     setPendingAction(null);
+    setIsEditingProfile(false);
+    setPassCardOpen(false);
+    setFormAttachments([]);
     setLocalShifts(getAllAvailableLocalShifts());
     if (!entity) {
       return;
     }
+    let active = true;
+    apiRequest<FormAttachmentSummaryResponse[]>(
+      `/api/v1/forms/attachments/entity/${entity.data.id}`,
+      { token }
+    )
+      .then((rows) => {
+        if (active && Array.isArray(rows)) {
+          setFormAttachments(rows);
+        }
+      })
+      .catch(() => {
+        // Ignore if endpoint is unmocked or entity has no attachments
+      });
     if (entity.kind === "IDENTITY") {
       setDrawerGates(
         hydratePermSelectionsFromIdentity(
@@ -179,15 +331,43 @@ export function EntityInspectorDrawer({
           entity.data.custom_metadata
         )
       );
+      setRenewValidFrom(entity.data.valid_from);
+      setRenewValidFromTime(entity.data.valid_from_time ?? "00:00");
       setRenewValidUntil(addDaysIso(365));
+      setRenewValidUntilTime(entity.data.valid_until_time ?? "23:59");
     } else if (entity.kind === "VEHICLE") {
       setRenewRc("");
       setRenewDl("");
       setRenewIns("");
       setRenewPuc("");
       setRenewPermit("");
+      setRenewPermitManual(false);
+      setRenewPermitFromTime(entity.data.permit_valid_from_time ?? "00:00");
+      setRenewPermitUntilTime(entity.data.permit_valid_until_time ?? "23:59");
     }
-  }, [devices, entity]);
+    return () => {
+      active = false;
+    };
+  }, [devices, entity, token]);
+
+  async function handleDownloadFormAttachment(att: FormAttachmentSummaryResponse) {
+    setErrorMsg(null);
+    try {
+      const blob = await apiRequestBlob(`/api/v1/forms/attachments/${att.id}/content`, {
+        token,
+      });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = att.original_filename;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to decrypt attachment"));
+    }
+  }
 
   async function handleShowQrSlip(identityId: string) {
     setErrorMsg(null);
@@ -242,11 +422,46 @@ export function EntityInspectorDrawer({
             method: "POST",
             token,
             approverTicket: ticket,
-            body: { valid_until: renewValidUntil },
+            body: {
+              valid_from: renewValidFrom || undefined,
+              valid_from_time: renewValidFromTime || "00:00",
+              valid_until: renewValidUntil,
+              valid_until_time: renewValidUntilTime || "23:59",
+            },
           }
         );
         setStatusMsg(
-          `Renewed ${updated.display_pass_code} until ${updated.valid_until}`
+          `Renewed ${updated.display_pass_code} until ${updated.valid_until} ${updated.valid_until_time ?? "23:59"}`
+        );
+        onEntityUpdated({ kind: "IDENTITY", data: updated });
+      } else if (pendingAction.kind === "EDIT_IDENTITY_PROFILE") {
+        const updated = await apiRequest<IdentityDetailResponse>(
+          `/api/v1/identities/${entity.data.id}`,
+          {
+            method: "PATCH",
+            token,
+            approverTicket: ticket,
+            body: pendingAction.payload,
+          }
+        );
+        setIsEditingProfile(false);
+        setStatusMsg(
+          `Updated details for ${updated.display_pass_code} (${updated.full_name}) and synced changes.`
+        );
+        onEntityUpdated({ kind: "IDENTITY", data: updated });
+      } else if (pendingAction.kind === "LINK_SPOUSE") {
+        const updated = await apiRequest<IdentityDetailResponse>(
+          `/api/v1/identities/${entity.data.id}/link-spouse`,
+          {
+            method: "POST",
+            token,
+            approverTicket: ticket,
+            body: pendingAction.req,
+          }
+        );
+        setIsEditingProfile(false);
+        setStatusMsg(
+          `Created symmetric Government-Employed Spouse link for ${updated.display_pass_code}.`
         );
         onEntityUpdated({ kind: "IDENTITY", data: updated });
       } else if (pendingAction.kind === "SAVE_GATE_MATRIX") {
@@ -313,6 +528,8 @@ export function EntityInspectorDrawer({
         if (renewIns) patchBody.insurance_expiry = renewIns;
         if (renewPuc) patchBody.puc_expiry = renewPuc;
         if (renewPermit) patchBody.permit_valid_until = renewPermit;
+        if (renewPermitFromTime) patchBody.permit_valid_from_time = renewPermitFromTime;
+        if (renewPermitUntilTime) patchBody.permit_valid_until_time = renewPermitUntilTime;
 
         const updated = await apiRequest<VehicleDetailResponse>(
           `/api/v1/vehicles/${entity.data.id}/documents`,
@@ -461,7 +678,12 @@ export function EntityInspectorDrawer({
                               />
                               <Badge
                                 variant={tierToBadgeVariant(validity.tier)}
-                                label={`Valid until ${person.valid_until} — ${validity.text}`}
+                                label={`Valid: ${formatValidityWindow24h(
+                                  person.valid_from,
+                                  person.valid_from_time,
+                                  person.valid_until,
+                                  person.valid_until_time
+                                )} (${validity.text})`}
                               />
                               <Badge
                                 variant="blue"
@@ -491,8 +713,49 @@ export function EntityInspectorDrawer({
                                 {formatIstTimestamp(person.last_accepted_punch_at)}
                               </MetadataListItem>
                             </MetadataList>
+
+                            {canModifyPasses && (
+                              <HStack gap={2} wrap="wrap">
+                                <Button
+                                  size="sm"
+                                  variant={isEditingProfile ? "primary" : "secondary"}
+                                  label={
+                                    isEditingProfile
+                                      ? "Hide Profile Editor"
+                                      : "Edit Person Details"
+                                  }
+                                  onClick={() =>
+                                    setIsEditingProfile((prev) => !prev)
+                                  }
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  icon={<PrinterIcon width={14} height={14} />}
+                                  label="Print Pass & QR Card"
+                                  onClick={() => setPassCardOpen(true)}
+                                />
+                              </HStack>
+                            )}
                           </VStack>
                         </Card>
+
+                        {isEditingProfile && canModifyPasses && (
+                          <IdentityProfileEditCard
+                            person={person}
+                            token={token}
+                            onCancel={() => setIsEditingProfile(false)}
+                            onRequestSave={(payload) =>
+                              setPendingAction({
+                                kind: "EDIT_IDENTITY_PROFILE",
+                                payload,
+                              })
+                            }
+                            onRequestSpouseLink={(req) =>
+                              setPendingAction({ kind: "LINK_SPOUSE", req })
+                            }
+                          />
+                        )}
 
                         <ApprovalLineageCard
                           lineage={person.approval_lineage}
@@ -506,6 +769,24 @@ export function EntityInspectorDrawer({
                               </Heading>
                               <HStack gap={2} vAlign="end" wrap="wrap">
                                 <DateInput
+                                  label="Valid From"
+                                  format="system_date"
+                                  presentation="native"
+                                  value={toIsoDateString(renewValidFrom)}
+                                  onChange={(val) => {
+                                    if (val) setRenewValidFrom(val);
+                                  }}
+                                />
+                                <TimeInput
+                                  label="From Time (24H)"
+                                  hourFormat="24h"
+                                  presentation="native"
+                                  value={toIsoTimeString(renewValidFromTime, "00:00")}
+                                  onChange={(val) =>
+                                    setRenewValidFromTime(val ?? "00:00")
+                                  }
+                                />
+                                <DateInput
                                   label="Extend Validity Until"
                                   format="system_date"
                                   presentation="native"
@@ -513,6 +794,15 @@ export function EntityInspectorDrawer({
                                   onChange={(val) => {
                                     if (val) setRenewValidUntil(val);
                                   }}
+                                />
+                                <TimeInput
+                                  label="Until Time (24H)"
+                                  hourFormat="24h"
+                                  presentation="native"
+                                  value={toIsoTimeString(renewValidUntilTime, "23:59")}
+                                  onChange={(val) =>
+                                    setRenewValidUntilTime(val ?? "23:59")
+                                  }
                                 />
                                 <Button
                                   variant="primary"
@@ -531,6 +821,13 @@ export function EntityInspectorDrawer({
                                   icon={<QrCodeIcon width={14} height={14} />}
                                   label="Show QR Sticky-Slip"
                                   onClick={() => void handleShowQrSlip(person.id)}
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  icon={<PrinterIcon width={14} height={14} />}
+                                  label="Open Printable Pass Card"
+                                  onClick={() => setPassCardOpen(true)}
                                 />
                                 {canEditGatesAndStatus && (
                                   <Button
@@ -598,21 +895,34 @@ export function EntityInspectorDrawer({
 
                               <Divider />
 
-                              <Heading level={5}>
-                                Timed FRT Biometrics (Face &amp; Finger Re-Registration)
-                              </Heading>
-                              <HStack gap={2} vAlign="center" wrap="wrap">
-                                <Text type="supporting" color="secondary">
-                                  Launch the 60-second FRT capture window to register, clean/wipe, or re-register Face &amp; Fingerprint templates.
-                                </Text>
-                                <Button
-                                  size="sm"
-                                  variant="primary"
-                                  icon={<CameraIcon width={14} height={14} />}
-                                  label="Manage / Re-Register FRT Biometrics"
-                                  onClick={() => setFrtCaptureOpen(true)}
-                                />
-                              </HStack>
+                              {person.device_pin !== null ? (
+                                <>
+                                  <Heading level={5}>
+                                    Timed FRT Biometrics (Face &amp; Finger Re-Registration)
+                                  </Heading>
+                                  <HStack gap={2} vAlign="center" wrap="wrap">
+                                    <Text type="supporting" color="secondary">
+                                      Launch the 60-second FRT capture window to register, clean/wipe, or re-register Face &amp; Fingerprint templates.
+                                    </Text>
+                                    <Button
+                                      size="sm"
+                                      variant="primary"
+                                      icon={<CameraIcon width={14} height={14} />}
+                                      label="Manage / Re-Register FRT Biometrics"
+                                      onClick={() => setFrtCaptureOpen(true)}
+                                    />
+                                  </HStack>
+                                </>
+                              ) : (
+                                <>
+                                  <Heading level={5}>
+                                    Registry-Only Record (No FRT PIN)
+                                  </Heading>
+                                  <Text type="supporting" color="secondary">
+                                    This Org Anchor / dormant profile has no eSSL FRT PIN allocated, so no terminal biometrics or gate sync are needed.
+                                  </Text>
+                                </>
+                              )}
                             </VStack>
                           </Card>
                         )}
@@ -679,6 +989,7 @@ export function EntityInspectorDrawer({
                                         />
                                         {allowed && (
                                           <Selector
+                                            placement="below"
                                             label="Shift Window"
                                             isLabelHidden
                                             size="sm"
@@ -717,6 +1028,15 @@ export function EntityInspectorDrawer({
                             </VStack>
                           </Card>
                         )}
+
+                        <EntityCustomMetadataSection
+                          formTemplateKey={person.form_template_key}
+                          customMetadata={person.custom_metadata}
+                          attachments={formAttachments}
+                          onDownloadAttachment={(att) =>
+                            void handleDownloadFormAttachment(att)
+                          }
+                        />
                       </>
                     );
                   })()}
@@ -763,9 +1083,14 @@ export function EntityInspectorDrawer({
                               <MetadataListItem label="Purpose">
                                 {vp.purpose_of_visit}
                               </MetadataListItem>
-                              <MetadataListItem label="Valid Window">
-                                {vp.printable_pass_summary.valid_from_ist} →{" "}
-                                {vp.printable_pass_summary.valid_until_ist}
+                              <MetadataListItem label="Valid Window (24H)">
+                                {formatIstTimestamp(
+                                  vp.printable_pass_summary.valid_from_ist
+                                )}{" "}
+                                →{" "}
+                                {formatIstTimestamp(
+                                  vp.printable_pass_summary.valid_until_ist
+                                )}
                               </MetadataListItem>
                             </MetadataList>
                           </VStack>
@@ -819,6 +1144,15 @@ export function EntityInspectorDrawer({
                             </Text>
                           </VStack>
                         </div>
+
+                        <EntityCustomMetadataSection
+                          formTemplateKey={vp.form_template_key}
+                          customMetadata={vp.custom_metadata}
+                          attachments={formAttachments}
+                          onDownloadAttachment={(att) =>
+                            void handleDownloadFormAttachment(att)
+                          }
+                        />
 
                         <HStack gap={2} wrap="wrap">
                           <Button
@@ -888,6 +1222,14 @@ export function EntityInspectorDrawer({
                                   ? ` (${humanGateLabel(veh.last_gate_id)})`
                                   : ""}
                               </MetadataListItem>
+                              <MetadataListItem label="Permit Window (24H)">
+                                {formatValidityWindow24h(
+                                  veh.permit_valid_from,
+                                  veh.permit_valid_from_time,
+                                  veh.permit_valid_until,
+                                  veh.permit_valid_until_time
+                                )}
+                              </MetadataListItem>
                               <MetadataListItem label="Compliance Finding">
                                 {veh.compliance_report.primary_reason}
                               </MetadataListItem>
@@ -926,6 +1268,15 @@ export function EntityInspectorDrawer({
                           )}
                         </Grid>
 
+                        <EntityCustomMetadataSection
+                          formTemplateKey={veh.form_template_key}
+                          customMetadata={veh.custom_metadata}
+                          attachments={formAttachments}
+                          onDownloadAttachment={(att) =>
+                            void handleDownloadFormAttachment(att)
+                          }
+                        />
+
                         {canRenewVehicle && (
                           <Card padding={3}>
                             <VStack gap={3}>
@@ -938,35 +1289,124 @@ export function EntityInspectorDrawer({
                                   format="system_date"
                                   presentation="native"
                                   value={toIsoDateString(renewRc)}
-                                  onChange={(v) => setRenewRc(v ?? "")}
+                                  onChange={(v) => {
+                                    const next = v ?? "";
+                                    setRenewRc(next);
+                                    if (!renewPermitManual) {
+                                      const min = computeMinVehiclePermitDate({
+                                        rcExpiry: next || veh.rc_expiry,
+                                        dlExpiry: renewDl || veh.dl_expiry,
+                                        insuranceExpiry:
+                                          renewIns || veh.insurance_expiry,
+                                        pucExpiry: renewPuc || veh.puc_expiry,
+                                        exemptInsurance:
+                                          veh.exempt_documents.includes("INSURANCE"),
+                                        exemptPuc:
+                                          veh.exempt_documents.includes("PUC"),
+                                      });
+                                      if (min.sourceLabel) setRenewPermit(min.date);
+                                    }
+                                  }}
                                 />
                                 <DateInput
                                   label="DL Expiry"
                                   format="system_date"
                                   presentation="native"
                                   value={toIsoDateString(renewDl)}
-                                  onChange={(v) => setRenewDl(v ?? "")}
+                                  onChange={(v) => {
+                                    const next = v ?? "";
+                                    setRenewDl(next);
+                                    if (!renewPermitManual) {
+                                      const min = computeMinVehiclePermitDate({
+                                        rcExpiry: renewRc || veh.rc_expiry,
+                                        dlExpiry: next || veh.dl_expiry,
+                                        insuranceExpiry:
+                                          renewIns || veh.insurance_expiry,
+                                        pucExpiry: renewPuc || veh.puc_expiry,
+                                        exemptInsurance:
+                                          veh.exempt_documents.includes("INSURANCE"),
+                                        exemptPuc:
+                                          veh.exempt_documents.includes("PUC"),
+                                      });
+                                      if (min.sourceLabel) setRenewPermit(min.date);
+                                    }
+                                  }}
                                 />
                                 <DateInput
                                   label="Insurance Expiry"
                                   format="system_date"
                                   presentation="native"
                                   value={toIsoDateString(renewIns)}
-                                  onChange={(v) => setRenewIns(v ?? "")}
+                                  onChange={(v) => {
+                                    const next = v ?? "";
+                                    setRenewIns(next);
+                                    if (!renewPermitManual) {
+                                      const min = computeMinVehiclePermitDate({
+                                        rcExpiry: renewRc || veh.rc_expiry,
+                                        dlExpiry: renewDl || veh.dl_expiry,
+                                        insuranceExpiry:
+                                          next || veh.insurance_expiry,
+                                        pucExpiry: renewPuc || veh.puc_expiry,
+                                        exemptInsurance:
+                                          veh.exempt_documents.includes("INSURANCE"),
+                                        exemptPuc:
+                                          veh.exempt_documents.includes("PUC"),
+                                      });
+                                      if (min.sourceLabel) setRenewPermit(min.date);
+                                    }
+                                  }}
                                 />
                                 <DateInput
                                   label="PUC Expiry"
                                   format="system_date"
                                   presentation="native"
                                   value={toIsoDateString(renewPuc)}
-                                  onChange={(v) => setRenewPuc(v ?? "")}
+                                  onChange={(v) => {
+                                    const next = v ?? "";
+                                    setRenewPuc(next);
+                                    if (!renewPermitManual) {
+                                      const min = computeMinVehiclePermitDate({
+                                        rcExpiry: renewRc || veh.rc_expiry,
+                                        dlExpiry: renewDl || veh.dl_expiry,
+                                        insuranceExpiry:
+                                          renewIns || veh.insurance_expiry,
+                                        pucExpiry: next || veh.puc_expiry,
+                                        exemptInsurance:
+                                          veh.exempt_documents.includes("INSURANCE"),
+                                        exemptPuc:
+                                          veh.exempt_documents.includes("PUC"),
+                                      });
+                                      if (min.sourceLabel) setRenewPermit(min.date);
+                                    }
+                                  }}
                                 />
                                 <DateInput
-                                  label="Permit Until"
+                                  label="Permit Until (Auto Min)"
                                   format="system_date"
                                   presentation="native"
                                   value={toIsoDateString(renewPermit)}
-                                  onChange={(v) => setRenewPermit(v ?? "")}
+                                  onChange={(v) => {
+                                    setRenewPermitManual(true);
+                                    setRenewPermit(v ?? "");
+                                  }}
+                                />
+                                <TimeInput
+                                  label="Permit From Time (24H)"
+                                  hourFormat="24h"
+                                  presentation="native"
+                                  value={toIsoTimeString(renewPermitFromTime, "00:00")}
+                                  onChange={(v) =>
+                                    setRenewPermitFromTime(v ?? "00:00")
+                                  }
+                                />
+                                <TimeInput
+                                  label="Permit Until Time (24H)"
+                                  hourFormat="24h"
+                                  presentation="native"
+                                  value={toIsoTimeString(renewPermitUntilTime, "23:59")}
+                                  onChange={(v) =>
+                                    setRenewPermitUntilTime(v ?? "23:59")
+                                  }
                                 />
                               </Grid>
                               <Button
@@ -1033,15 +1473,19 @@ export function EntityInspectorDrawer({
         actionLabel={
           pendingAction?.kind === "RENEW_IDENTITY"
             ? `Renew Pass (${entity?.kind === "IDENTITY" ? entity.data.display_pass_code : ""})`
-            : pendingAction?.kind === "SAVE_GATE_MATRIX"
-              ? `Update Gate Matrix (${entity?.kind === "IDENTITY" ? entity.data.display_pass_code : ""})`
-              : pendingAction?.kind === "ROTATE_QR"
-                ? `Rotate QR Sticky-Slip`
-                : pendingAction?.kind === "RENEW_VEHICLE_DOCS"
-                  ? `Renew Vehicle Certificates`
-                  : pendingAction?.kind === "TOGGLE_BLACKLIST"
-                    ? `Toggle Vehicle Blacklist`
-                    : `Change Pass Status`
+            : pendingAction?.kind === "EDIT_IDENTITY_PROFILE"
+              ? `Save Edited Profile (${entity?.kind === "IDENTITY" ? entity.data.display_pass_code : ""})`
+              : pendingAction?.kind === "LINK_SPOUSE"
+                ? `Link Mutual Spouse (${entity?.kind === "IDENTITY" ? entity.data.display_pass_code : ""})`
+                : pendingAction?.kind === "SAVE_GATE_MATRIX"
+                  ? `Update Gate Matrix (${entity?.kind === "IDENTITY" ? entity.data.display_pass_code : ""})`
+                  : pendingAction?.kind === "ROTATE_QR"
+                    ? `Rotate QR Sticky-Slip`
+                    : pendingAction?.kind === "RENEW_VEHICLE_DOCS"
+                      ? `Renew Vehicle Certificates`
+                      : pendingAction?.kind === "TOGGLE_BLACKLIST"
+                        ? `Toggle Vehicle Blacklist`
+                        : `Change Pass Status`
         }
         expectedAction="PASS_APPROVAL"
         operatorRole={me.role}
@@ -1061,17 +1505,35 @@ export function EntityInspectorDrawer({
       />
 
       {entity?.kind === "IDENTITY" && (
-        <TimedFrtCaptureDialog
-          isOpen={frtCaptureOpen}
-          token={token}
-          subjectKind="IDENTITY"
-          subjectId={entity.data.id}
-          subjectLabel={`${entity.data.full_name} (${entity.data.display_pass_code})`}
-          subjectPin={entity.data.device_pin}
-          devices={devices}
-          onClose={() => setFrtCaptureOpen(false)}
-          onCredentialsChanged={onDataChanged}
-        />
+        <>
+          <TimedFrtCaptureDialog
+            isOpen={frtCaptureOpen}
+            token={token}
+            subjectKind="IDENTITY"
+            subjectId={entity.data.id}
+            subjectLabel={`${entity.data.full_name} (${entity.data.display_pass_code})`}
+            subjectPin={entity.data.device_pin}
+            devices={devices}
+            onClose={() => setFrtCaptureOpen(false)}
+            onCredentialsChanged={async () => {
+              const refreshed = await apiRequest<IdentityDetailResponse>(
+                `/api/v1/identities/${entity.data.id}`,
+                { token }
+              );
+              onEntityUpdated({ kind: "IDENTITY", data: refreshed });
+              await onDataChanged();
+            }}
+          />
+          {passCardOpen && (
+            <StationPassCardModal
+              isOpen={passCardOpen}
+              onClose={() => setPassCardOpen(false)}
+              token={token}
+              identity={entity.data}
+              initialQrSlip={qrSlip}
+            />
+          )}
+        </>
       )}
     </>
   );

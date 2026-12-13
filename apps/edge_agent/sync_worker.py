@@ -5,30 +5,47 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import hmac
+import json
 import os
 import shutil
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 import httpx
 import structlog
 
 from core_server.logging_guard import scrub_value
+from core_server.security.release_signer import (
+    Ed25519ReleaseVerifier,
+    ReleaseCryptoError,
+    compare_semver,
+    safe_extract_payload_tar,
+)
 from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
 from shared_contracts.enums import EdgeOperatingMode
 from shared_contracts.schemas import (
+    AdbBreathalyzerStatusResponse,
     BackupLatestMetaResponse,
     EdgeDeltaSnapshotResponse,
     EdgeHeartbeatRequest,
     EdgeReconcileBatchRequest,
     EdgeReconcileBatchResponse,
+    EdgeTargetReleaseResponse,
+    RecentFrtPunchesResponse,
+    RecentFrtPunchItem,
 )
 
+if TYPE_CHECKING:
+    from edge_agent.hardware.adb_ba_adapter import WorkstationAdbBreathalyzerAdapter
+
 _logger = structlog.get_logger(__name__)
+_IST_TZ = ZoneInfo("Asia/Kolkata")
 _BYTES_PER_GB = 1024**3
 _MIN_LOCAL_MIRROR_FILES = 2
 
@@ -45,6 +62,7 @@ class EdgeSyncCycleReport:
     outbox_pending_count: int
     last_synced_watermark: datetime | None
     mirrored_backup_id: UUID | None = None
+    upgraded_to_version: str | None = None
     error_detail: str | None = None
 
 
@@ -114,6 +132,36 @@ def _finalize_mirror_write(
     )
 
 
+def _detect_local_mac_address() -> str | None:
+    """Read primary active Ethernet NIC MAC from Linux sysfs without raising."""
+    sys_net = Path("/sys/class/net")
+    if not sys_net.is_dir():
+        return None
+    candidates: list[tuple[int, str]] = []
+    for iface_dir in sorted(sys_net.iterdir(), key=lambda p: p.name):
+        name = iface_dir.name
+        if name == "lo" or name.startswith(("docker", "veth", "br-", "virbr")):
+            continue
+        addr_file = iface_dir / "address"
+        if not addr_file.is_file():
+            continue
+        with suppress(OSError):
+            raw = addr_file.read_text(encoding="utf-8", errors="ignore").strip().upper()
+            if len(raw) != 17 or raw == "00:00:00:00:00:00":
+                continue
+            state_file = iface_dir / "operstate"
+            is_up = False
+            if state_file.is_file():
+                operstate = state_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                is_up = operstate == "up"
+            priority = 0 if (is_up and name.startswith(("en", "eth"))) else (1 if is_up else 2)
+            candidates.append((priority, raw))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0])
+    return candidates[0][1]
+
+
 class EdgeSyncWorker:
     """Outbox-first cold-boot and fiber-recovery synchronizer for afs-edge-agent."""
 
@@ -123,13 +171,98 @@ class EdgeSyncWorker:
         settings: EdgeSettings,
         store: EdgeStore,
         http_client: httpx.AsyncClient | None = None,
+        adb_ba_adapter: WorkstationAdbBreathalyzerAdapter | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._http_client = http_client
+        self._adb_ba_adapter = adb_ba_adapter
+        self._armed_ba_active = False
+        self._core_recent_punches: list[RecentFrtPunchItem] = []
         self._cycle_lock = asyncio.Lock()
         self._bg_task: asyncio.Task[None] | None = None
         self._stop_event = asyncio.Event()
+        self._local_mac = self._settings.WORKSTATION_MAC_ADDRESS or (
+            _detect_local_mac_address() if http_client is None else None
+        )
+        self._active_software_version = self._load_persisted_software_version()
+
+    def set_armed_ba_session(self, active: bool) -> None:
+        """Track whether SC806 currently holds an active user-armed BA session."""
+        self._armed_ba_active = active
+
+    async def get_merged_recent_punches(self, *, limit: int = 15) -> list[RecentFrtPunchItem]:
+        """Merge local Island punches with ML110 Core FRT punches sorted newest first."""
+        local_items = await self._store.list_recent_local_punches(limit=limit)
+        combined = [*local_items, *self._core_recent_punches]
+        combined.sort(key=lambda item: item.event_time, reverse=True)
+        deduped: list[RecentFrtPunchItem] = []
+        seen: set[str] = set()
+        for item in combined:
+            key = str(item.identity_id or item.device_pin or item.employee_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            deduped.append(item)
+            if len(deduped) >= limit:
+                break
+        return deduped
+
+    async def _pull_recent_punches(self, client: httpx.AsyncClient) -> None:
+        with suppress(Exception):
+            resp = await client.get(
+                "/api/v1/edge-sync/recent-punches",
+                headers=self._auth_headers(),
+                params={"limit": 15},
+            )
+            if resp.status_code == 200:
+                parsed = RecentFrtPunchesResponse.model_validate(resp.json())
+                self._core_recent_punches = list(parsed.items)
+
+    async def _sync_ba_usb_roster(
+        self,
+        adb_health: AdbBreathalyzerStatusResponse | None,
+    ) -> None:
+        if (
+            self._adb_ba_adapter is None
+            or adb_health is None
+            or adb_health.device_serial is None
+            or adb_health.state.value != "CONNECTED_READY"
+        ):
+            return
+        punches = await self.get_merged_recent_punches(limit=10)
+        roster_items: list[dict[str, Any]] = []
+        for p in punches:
+            label = f"{p.rank_or_title} {p.full_name}".strip() if p.rank_or_title else p.full_name
+            roster_items.append(
+                {
+                    "employee_id": p.employee_id,
+                    "employee_name": label,
+                    "gate_id": p.gate_id,
+                    "tx_id": int(p.tx_id.int % 2_000_000_000) or 1,
+                    "time_short": p.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
+                }
+            )
+        await self._adb_ba_adapter.sync_roster_to_device(
+            adb_health.device_serial,
+            roster_items=roster_items,
+            has_armed_session=self._armed_ba_active,
+        )
+
+    @property
+    def active_software_version(self) -> str:
+        """Return currently active verified workstation software version."""
+        return self._active_software_version
+
+    def _load_persisted_software_version(self) -> str:
+        marker = Path(self._settings.EDGE_RELEASE_STAGING_DIR) / "current_release.json"
+        if marker.is_file():
+            with suppress(Exception):
+                payload = json.loads(marker.read_text(encoding="utf-8"))
+                version = str(payload.get("version") or "").strip()
+                if version:
+                    return version
+        return self._settings.SOFTWARE_VERSION
 
     @property
     def http_client(self) -> httpx.AsyncClient | None:
@@ -141,7 +274,10 @@ class EdgeSyncWorker:
         self._http_client = client
 
     def _auth_headers(self) -> dict[str, str]:
-        return {"Authorization": f"Bearer {self._settings.EDGE_NODE_TOKEN}"}
+        headers = {"Authorization": f"Bearer {self._settings.EDGE_NODE_TOKEN}"}
+        if self._local_mac:
+            headers["X-Workstation-MAC"] = self._local_mac
+        return headers
 
     async def _flush_outbox_first(self, client: httpx.AsyncClient) -> int:
         total_flushed = 0
@@ -284,6 +420,76 @@ class EdgeSyncWorker:
         )
         return (snapshot.id, mirrored_now, True)
 
+    async def _sync_lan_software_release(self, client: httpx.AsyncClient) -> str | None:
+        """Poll ML110 for signed .afspkg upgrades, verify Ed25519 locally, and stage."""
+        resp = await client.get(
+            "/api/v1/system-updates/edge/target-release",
+            headers=self._auth_headers(),
+            params={"current_version": self._active_software_version},
+        )
+        if resp.status_code == 404:
+            return None
+        resp.raise_for_status()
+        target = EdgeTargetReleaseResponse.model_validate(resp.json())
+        if not target.update_available or not target.download_path:
+            return None
+
+        dl_resp = await client.get(target.download_path, headers=self._auth_headers())
+        dl_resp.raise_for_status()
+        package_bytes = dl_resp.content
+        if (
+            target.package_sha256 is not None
+            and hashlib.sha256(package_bytes).hexdigest() != target.package_sha256
+        ):
+            _logger.warning("edge_release_sha256_mismatch", target_version=target.target_version)
+            return None
+
+        verifier = Ed25519ReleaseVerifier.from_configured_key(
+            self._settings.RELEASE_ED25519_PUBKEY_B64
+        )
+        try:
+            verified = verifier.verify_afspkg_bytes(package_bytes)
+        except ReleaseCryptoError as exc:
+            _logger.warning("edge_release_ed25519_rejected", error=str(exc))
+            return None
+
+        if compare_semver(verified.manifest.version, self._active_software_version) <= 0:
+            return None
+
+        staging_dir = Path(self._settings.EDGE_RELEASE_STAGING_DIR)
+        version_dir = staging_dir / verified.manifest.version
+        extract_dir = version_dir / "extracted"
+
+        def _stage_atomic() -> None:
+            version_dir.mkdir(parents=True, exist_ok=True)
+            bundle_tmp = version_dir / "bundle.afspkg.tmp"
+            bundle_dst = version_dir / f"afs-sulur-{verified.manifest.version}.afspkg"
+            bundle_tmp.write_bytes(package_bytes)
+            os.replace(bundle_tmp, bundle_dst)
+
+            if extract_dir.exists():
+                shutil.rmtree(extract_dir)
+            safe_extract_payload_tar(verified.payload_tar_bytes, extract_dir)
+
+            marker_tmp = staging_dir / "current_release.json.tmp"
+            marker_dst = staging_dir / "current_release.json"
+            marker_tmp.write_text(
+                json.dumps(
+                    {
+                        "version": verified.manifest.version,
+                        "package_sha256": verified.package_sha256,
+                        "activated_at": datetime.now(UTC).isoformat(),
+                    },
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+            os.replace(marker_tmp, marker_dst)
+
+        await asyncio.to_thread(_stage_atomic)
+        self._active_software_version = verified.manifest.version
+        return verified.manifest.version
+
     async def _post_heartbeat(
         self,
         client: httpx.AsyncClient,
@@ -292,6 +498,7 @@ class EdgeSyncWorker:
         pending_count: int,
         last_mirrored_backup_id: UUID | None,
         last_mirrored_at: datetime | None,
+        adb_health: AdbBreathalyzerStatusResponse | None = None,
     ) -> None:
         ssd_path = self._settings.STORAGE_SSD_PATH or str(Path(self._settings.LOCAL_DB_PATH).parent)
         hdd_path = self._settings.STORAGE_HDD_PATH or self._settings.HDD_BACKUP_MIRROR_DIR
@@ -303,7 +510,18 @@ class EdgeSyncWorker:
             hdd_free_gb=_measure_free_gb(hdd_path),
             last_mirrored_backup_id=last_mirrored_backup_id,
             last_mirrored_at=last_mirrored_at,
-            software_version=self._settings.APP_VERSION,
+            software_version=self._active_software_version,
+            adb_ba_enabled=(
+                adb_health.enabled if adb_health is not None else self._settings.ENABLE_LOCAL_ADB_BA
+            ),
+            adb_ba_state=adb_health.state if adb_health is not None else None,
+            adb_ba_serial=adb_health.device_serial if adb_health is not None else None,
+            adb_ba_model=adb_health.device_model if adb_health is not None else None,
+            adb_ba_battery_level=adb_health.battery_level if adb_health is not None else None,
+            adb_ba_usb_powered=adb_health.usb_powered if adb_health is not None else None,
+            adb_ba_detail=adb_health.detail if adb_health is not None else None,
+            qr_reader_enabled=self._settings.ENABLE_LOCAL_QR_READER,
+            anpr_enabled=self._settings.ENABLE_LOCAL_ANPR,
         )
         resp = await client.post(
             "/api/v1/edge-sync/heartbeat",
@@ -320,6 +538,11 @@ class EdgeSyncWorker:
         async with self._cycle_lock:
             now_utc = datetime.now(UTC)
             prev_state = await self._store.get_sync_state()
+            adb_health = (
+                await self._adb_ba_adapter.probe_device_health()
+                if self._adb_ba_adapter is not None
+                else None
+            )
 
             owns_client = client is None and self._http_client is None
             active_client = client or self._http_client
@@ -335,11 +558,14 @@ class EdgeSyncWorker:
                     active_client,
                     initial_watermark=prev_state.last_synced_watermark,
                 )
+                await self._pull_recent_punches(active_client)
+                await self._sync_ba_usb_roster(adb_health)
                 mirrored_id, mirrored_at, mirror_updated = await self._sync_hdd_backup_mirror(
                     active_client,
                     prev_mirrored_id=prev_state.last_mirrored_backup_id,
                     prev_mirrored_at=prev_state.last_mirrored_at,
                 )
+                upgraded_version = await self._sync_lan_software_release(active_client)
                 pending_after = await self._store.count_pending_outbox()
                 await self._post_heartbeat(
                     active_client,
@@ -347,6 +573,7 @@ class EdgeSyncWorker:
                     pending_count=pending_after,
                     last_mirrored_backup_id=mirrored_id,
                     last_mirrored_at=mirrored_at,
+                    adb_health=adb_health,
                 )
                 await self._store.update_sync_state(
                     operating_mode=EdgeOperatingMode.ONLINE_SYNCED,
@@ -368,9 +595,11 @@ class EdgeSyncWorker:
                     outbox_pending_count=pending_after,
                     last_synced_watermark=next_watermark,
                     mirrored_backup_id=mirrored_id,
+                    upgraded_to_version=upgraded_version,
                     error_detail=None,
                 )
             except (httpx.RequestError, httpx.HTTPStatusError) as exc:
+                await self._sync_ba_usb_roster(adb_health)
                 is_server_or_transport = isinstance(exc, httpx.RequestError) or (
                     isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
                 )

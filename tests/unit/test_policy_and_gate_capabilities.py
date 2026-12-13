@@ -228,6 +228,11 @@ def test_alembic_0008_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                 "backup_snapshots",
                 "operator_biometric_credentials",
                 "identity_documents",
+                "software_releases",
+                "pending_adms_devices",
+                "dynamic_form_templates",
+                "dynamic_form_template_versions",
+                "form_field_attachments",
             }
         ).issubset(tables_at_head)
 

@@ -10,6 +10,7 @@ from core_server.config import Settings
 from core_server.db import get_db_session
 from core_server.models.device import DeviceRecord
 from core_server.models.operator import SystemOperator
+from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.security.approver_stamp import (
     ApproverBiometricError,
     ApproverTicketManager,
@@ -24,13 +25,16 @@ from core_server.security.auth_rbac import (
     require_roles,
     verify_password,
 )
+from core_server.services.adms_ingestion_service import extract_client_ip
 from core_server.services.audit_service import AuditService
 from core_server.services.policy_governance_service import PolicyGovernanceService
-from shared_contracts.enums import RoleCapabilityKey, SystemRole
+from shared_contracts.enums import BiometricCredentialKind, RoleCapabilityKey, SystemRole
 from shared_contracts.schemas import (
     APPROVER_ACTION_DEVICE_MODE,
     APPROVER_ACTION_PASS,
     APPROVER_ACTION_POLICY_GOVERNANCE,
+    ApproverBiometricStatusResponse,
+    ApproverBootstrapPasswordRequest,
     ApproverStampRecord,
     ApproverTicketRequest,
     ApproverTicketResponse,
@@ -95,14 +99,166 @@ async def _consume_kiosk_approver_ticket(
     )
 
 
+_ENROLLED_BIO_KINDS = (
+    BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+    BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+    BiometricCredentialKind.FINGERPRINT_TMP,
+)
+
+
+async def _list_enrolled_approver_service_nos(session: AsyncSession) -> list[str]:
+    stmt = (
+        select(SystemOperator.service_no)
+        .join(
+            OperatorBiometricCredential,
+            OperatorBiometricCredential.operator_id == SystemOperator.id,
+        )
+        .where(
+            SystemOperator.is_active.is_(True),
+            SystemOperator.can_approve_passes.is_(True),
+            SystemOperator.role.in_([SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER]),
+            OperatorBiometricCredential.credential_kind.in_(_ENROLLED_BIO_KINDS),
+        )
+        .distinct()
+        .order_by(SystemOperator.service_no.asc())
+    )
+    return list((await session.execute(stmt)).scalars().all())
+
+
+@router.get("/approver-biometric-status", response_model=ApproverBiometricStatusResponse)
+async def get_approver_biometric_status(
+    _principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> ApproverBiometricStatusResponse:
+    """Report whether any approving Admin/Verifier has enrolled FRT Face or Fingerprint."""
+    enrolled = await _list_enrolled_approver_service_nos(session)
+    return ApproverBiometricStatusResponse(
+        enrolled_officer_count=len(enrolled),
+        enrolled_service_nos=enrolled,
+        bootstrap_password_allowed=(len(enrolled) == 0),
+    )
+
+
+@router.post("/approver-tickets/bootstrap-password", response_model=ApproverTicketResponse)
+async def mint_bootstrap_password_approver_ticket(
+    request: Request,
+    payload: ApproverBootstrapPasswordRequest,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    settings: Annotated[Settings, Depends(_get_settings)],
+) -> ApproverTicketResponse:
+    """Verify Admin/Verifier ID+password for pass approval only before FRT biometrics exist."""
+    enrolled = await _list_enrolled_approver_service_nos(session)
+    if enrolled:
+        await audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="APPROVER_BOOTSTRAP_PASSWORD_BLOCKED",
+            target_type="approver_tickets",
+            target_id=payload.service_no,
+            after_state={
+                "reason": "APPROVER_BIOMETRIC_ALREADY_ENROLLED",
+                "enrolled_service_nos": enrolled,
+                "action": payload.action,
+            },
+        )
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=(
+                "An Admin or Verifying Officer already has FRT biometrics enrolled. "
+                "Verify face or fingerprint on the FRT desk terminal instead of ID/password."
+            ),
+        )
+
+    stmt = select(SystemOperator).where(SystemOperator.service_no == payload.service_no).limit(1)
+    approver = (await session.execute(stmt)).scalar_one_or_none()
+    if (
+        approver is None
+        or not approver.is_active
+        or not verify_password(payload.password, approver.password_hash)
+    ):
+        await audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="APPROVER_BOOTSTRAP_PASSWORD_FAILED",
+            target_type="system_operators",
+            target_id=payload.service_no,
+            after_state={
+                "reason": (
+                    "UNKNOWN_SERVICE_NO"
+                    if approver is None
+                    else ("INACTIVE_OPERATOR" if not approver.is_active else "INVALID_PASSWORD")
+                ),
+                "action": payload.action,
+            },
+        )
+        await session.commit()
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Invalid Admin or Verifying Officer service number or password",
+        )
+
+    try:
+        ticket, stamp, expires_at = await approver_manager.mint_bootstrap_password_ticket(
+            approver_id=approver.id,
+            approver_service_no=approver.service_no,
+            approver_rank=approver.rank,
+            approver_full_name=approver.full_name,
+            role=approver.role,
+            can_approve_passes=approver.can_approve_passes,
+            action=payload.action,
+        )
+    except ApproverBiometricError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+    client_ip = extract_client_ip(
+        request.headers,
+        request.client.host if request.client else None,
+    )
+    await audit_service.record_event(
+        session,
+        actor_id=principal.id,
+        actor_service_no=principal.service_no,
+        actor_role=principal.role.value,
+        action_type="APPROVER_BOOTSTRAP_PASSWORD_TICKET_MINTED",
+        target_type="approver_tickets",
+        target_id=approver.service_no,
+        approver_stamp=stamp,
+        after_state={
+            "action": payload.action,
+            "client_ip": client_ip,
+        },
+    )
+    await session.commit()
+    return ApproverTicketResponse(
+        ticket=ticket,
+        expires_at=expires_at,
+        ttl_sec=settings.APPROVER_TICKET_TTL_SEC,
+        action=payload.action,
+        approver_stamp=stamp,
+    )
+
+
 @router.post("/login", response_model=OperatorLoginResponse)
 async def operator_login(
+    request: Request,
     payload: OperatorLoginRequest,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     token_service: Annotated[TokenService, Depends(get_token_service)],
     audit_service: Annotated[AuditService, Depends(_get_audit_service)],
 ) -> OperatorLoginResponse:
     """Authenticate an operator via Argon2id and issue a signed bearer session."""
+    client_ip = extract_client_ip(
+        request.headers,
+        request.client.host if request.client else None,
+    )
     stmt = select(SystemOperator).where(SystemOperator.service_no == payload.service_no).limit(1)
     operator = (await session.execute(stmt)).scalar_one_or_none()
     if (
@@ -110,6 +266,25 @@ async def operator_login(
         or not operator.is_active
         or not verify_password(payload.password, operator.password_hash)
     ):
+        reason = (
+            "UNKNOWN_SERVICE_NO"
+            if operator is None
+            else ("INACTIVE_OPERATOR" if not operator.is_active else "INVALID_PASSWORD")
+        )
+        await audit_service.record_event(
+            session,
+            actor_id=operator.id if operator is not None else None,
+            actor_service_no=payload.service_no,
+            actor_role=operator.role.value if operator is not None else "ANONYMOUS",
+            action_type="OPERATOR_LOGIN_FAILED",
+            target_type="system_operators",
+            target_id=payload.service_no,
+            after_state={
+                "reason": reason,
+                "client_ip": client_ip,
+            },
+        )
+        await session.commit()
         raise HTTPException(
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid service number or password",
@@ -135,6 +310,7 @@ async def operator_login(
         after_state={
             "role": operator.role.value,
             "can_approve_passes": operator.can_approve_passes,
+            "client_ip": client_ip,
         },
     )
     await session.commit()

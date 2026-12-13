@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
@@ -26,12 +26,14 @@ import {
 } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
   edgeHardwareRequest,
   fetchEdgeHardwareCapabilities,
   formatIstTimestamp,
+  formatValidityWindow24h,
   type EdgeHardwareEndpoint,
 } from "../api/client";
 import {
@@ -40,6 +42,7 @@ import {
   type ApproverStampRecord,
   type ComplianceAlertTier,
   type EdgeAnprIngestResponse,
+  type FormTemplateResponse,
   type OperatorMeResponse,
   type PlateFormat,
   type VehicleCategory,
@@ -47,7 +50,12 @@ import {
   type VehicleDocKind,
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import {
+  DynamicCustomSections,
+  SchemaAdaptableField,
+} from "../components/DynamicFormFields";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import { RefreshIcon, ShieldIcon, VehicleIcon } from "../components/Icons";
 import { IdentityPickerField } from "../components/IdentityPickerField";
@@ -56,14 +64,26 @@ import {
   PLATE_FORMAT_LABELS,
   PUNCH_DECISION_LABELS,
   toIsoDateString,
+  toIsoTimeString,
   VEHICLE_CATEGORY_LABELS,
   VEHICLE_DOC_LABELS,
   VEHICLE_STATUS_LABELS,
 } from "../utils/humanLabels";
+import { computeMinVehiclePermitDate } from "../utils/vehicleValidity";
+import {
+  collectDefaultCustomValues,
+  getBuiltinFieldLabel,
+  getBuiltinFieldPlaceholder,
+  isBuiltinFieldRequired,
+  isBuiltinFieldVisible,
+  sanitizeCustomMetadataForSubmit,
+  validateSchemaCustomFields,
+} from "../utils/formTemplates";
 
 interface VehicleComplianceTabProps {
   me: OperatorMeResponse;
   token: string;
+  formTemplates?: FormTemplateResponse[];
   refreshSignal?: number;
   onInspectEntity?: (entity: InspectedEntity) => void;
 }
@@ -94,10 +114,14 @@ function tierBadgeVariant(tier: ComplianceAlertTier): "green" | "yellow" | "red"
 export function VehicleComplianceTab({
   me,
   token,
+  formTemplates,
   refreshSignal = 0,
   onInspectEntity,
 }: VehicleComplianceTabProps) {
   const [viewMode, setViewMode] = useState<VehicleWorkspaceView>("REGISTRY");
+  const [fetchedFormTemplates, setFetchedFormTemplates] = useState<FormTemplateResponse[]>([]);
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState<string>("VEHICLE_ENROLLMENT");
+  const [customValues, setCustomValues] = useState<Record<string, unknown>>({});
 
   const [plateSearch, setPlateSearch] = useState("");
   const [tierFilter, setTierFilter] = useState<string>("");
@@ -110,6 +134,9 @@ export function VehicleComplianceTab({
   const [renewInsExpiry, setRenewInsExpiry] = useState("");
   const [renewPucExpiry, setRenewPucExpiry] = useState("");
   const [renewPermitUntil, setRenewPermitUntil] = useState("");
+  const [renewPermitManual, setRenewPermitManual] = useState(false);
+  const [renewPermitFromTime, setRenewPermitFromTime] = useState("00:00");
+  const [renewPermitUntilTime, setRenewPermitUntilTime] = useState("23:59");
   const [blacklistReason, setBlacklistReason] = useState(
     "Security compliance halt"
   );
@@ -135,7 +162,10 @@ export function VehicleComplianceTab({
   const [exemptPuc, setExemptPuc] = useState(false);
   const [exemptInsurance, setExemptInsurance] = useState(false);
   const [permitFrom, setPermitFrom] = useState(() => todayIso());
-  const [permitUntil, setPermitUntil] = useState(() => addDaysIso(365));
+  const [permitFromTime, setPermitFromTime] = useState("00:00");
+  const [permitUntil, setPermitUntil] = useState(() => addDaysIso(180));
+  const [permitUntilTime, setPermitUntilTime] = useState("23:59");
+  const [permitUntilManual, setPermitUntilManual] = useState(false);
 
   const [anprPlateText, setAnprPlateText] = useState("");
   const [anprGateId, setAnprGateId] = useState("G2_MAIN");
@@ -172,9 +202,124 @@ export function VehicleComplianceTab({
     }
   }, [token, plateSearch, tierFilter]);
 
+  const effectiveTemplates = useMemo(
+    () => (formTemplates !== undefined ? formTemplates : fetchedFormTemplates),
+    [formTemplates, fetchedFormTemplates]
+  );
+
+  const vehicleTemplates = useMemo(
+    () =>
+      effectiveTemplates.filter(
+        (t) => t.is_active && t.base_target === "VEHICLE_ENROLLMENT"
+      ),
+    [effectiveTemplates]
+  );
+
+  const activeVehicleTemplate = useMemo<FormTemplateResponse | null>(() => {
+    if (vehicleTemplates.length === 0) return null;
+    return (
+      vehicleTemplates.find((t) => t.template_key === selectedTemplateKey) ??
+      vehicleTemplates[0] ??
+      null
+    );
+  }, [vehicleTemplates, selectedTemplateKey]);
+
+  const activeSchema = activeVehicleTemplate?.schema_payload ?? null;
+
+  const computedMinPermit = useMemo(
+    () =>
+      computeMinVehiclePermitDate({
+        rcExpiry,
+        dlExpiry,
+        insuranceExpiry: insExpiry,
+        pucExpiry,
+        exemptInsurance:
+          vehicleCategory === "MILITARY_SERVICE_VEHICLE" && exemptInsurance,
+        exemptPuc: vehicleCategory === "MILITARY_SERVICE_VEHICLE" && exemptPuc,
+        fallbackBaseDate: permitFrom,
+      }),
+    [
+      rcExpiry,
+      dlExpiry,
+      insExpiry,
+      pucExpiry,
+      exemptInsurance,
+      exemptPuc,
+      vehicleCategory,
+      permitFrom,
+    ]
+  );
+
+  useEffect(() => {
+    if (!permitUntilManual) {
+      setPermitUntil(computedMinPermit.date);
+    }
+  }, [computedMinPermit.date, permitUntilManual]);
+
   useEffect(() => {
     void loadVehicles();
   }, [loadVehicles, refreshSignal]);
+
+  useEffect(() => {
+    if (formTemplates !== undefined) return;
+    let active = true;
+    apiRequest<FormTemplateResponse[]>("/api/v1/forms/templates", {
+      token,
+      params: { active_only: true },
+    })
+      .then((rows) => {
+        if (active && Array.isArray(rows)) {
+          setFetchedFormTemplates(rows);
+        }
+      })
+      .catch(() => {
+        // Standalone test fallback
+      });
+    return () => {
+      active = false;
+    };
+  }, [formTemplates, token, refreshSignal]);
+
+  useEffect(() => {
+    if (!activeSchema) return;
+    setCustomValues((prev) => collectDefaultCustomValues(activeSchema, prev));
+  }, [activeSchema]);
+
+  function handleRequestEnrollVehicle() {
+    setErrorMsg(null);
+    if (!ownerIdentityId.trim() || !plateNumber.trim()) {
+      setErrorMsg("Owner / Sponsor Identity UUID and Registration Plate Number are required.");
+      return;
+    }
+    const textChecks: { key: string; val: string; fallbackReq?: boolean }[] = [
+      { key: "make_model", val: makeModel, fallbackReq: true },
+      { key: "color", val: color, fallbackReq: true },
+      { key: "rfid_tag_uid", val: rfidTagUid },
+      { key: "rc_number", val: rcNumber },
+      { key: "dl_number", val: dlNumber },
+      { key: "dl_holder_name", val: dlHolderName },
+      { key: "insurance_policy_no", val: insPolicyNo },
+      { key: "insurance_provider", val: insProvider },
+      { key: "puc_number", val: pucNumber },
+    ];
+    for (const chk of textChecks) {
+      if (
+        isBuiltinFieldRequired(activeSchema, chk.key, chk.fallbackReq ?? false) &&
+        !chk.val.trim()
+      ) {
+        setErrorMsg(
+          `Form field "${getBuiltinFieldLabel(activeSchema, chk.key, chk.key)}" is mandatory.`
+        );
+        return;
+      }
+    }
+    const customErr = validateSchemaCustomFields(activeSchema, customValues);
+    if (customErr) {
+      setErrorMsg(customErr);
+      return;
+    }
+    setBioAction({ kind: "ENROLL_VEHICLE" });
+  }
 
   function openRenewEditor(v: VehicleDetailResponse) {
     setRenewTarget(v);
@@ -183,6 +328,9 @@ export function VehicleComplianceTab({
     setRenewInsExpiry(v.insurance_expiry ?? "");
     setRenewPucExpiry(v.puc_expiry ?? "");
     setRenewPermitUntil(v.permit_valid_until);
+    setRenewPermitManual(false);
+    setRenewPermitFromTime(v.permit_valid_from_time ?? "00:00");
+    setRenewPermitUntilTime(v.permit_valid_until_time ?? "23:59");
   }
 
   function handleCategoryChange(cat: VehicleCategory) {
@@ -211,6 +359,7 @@ export function VehicleComplianceTab({
           if (exemptPuc) exemptDocs.push("PUC");
           if (exemptInsurance) exemptDocs.push("INSURANCE");
         }
+        const cleanedCustom = sanitizeCustomMetadataForSubmit(activeSchema, customValues);
         const created = await apiRequest<VehicleDetailResponse>("/api/v1/vehicles", {
           method: "POST",
           token,
@@ -220,23 +369,39 @@ export function VehicleComplianceTab({
             plate_number: plateNumber.trim(),
             plate_format: plateFormat,
             vehicle_category: vehicleCategory,
-            make_model: makeModel.trim(),
-            color: color.trim(),
+            make_model: makeModel.trim() || "Unspecified",
+            color: color.trim() || "Unspecified",
             rfid_tag_uid: rfidTagUid.trim() || null,
             rc_number: rcNumber.trim() || null,
-            rc_expiry: rcExpiry || null,
+            rc_expiry: isBuiltinFieldVisible(activeSchema, "rc_expiry", true)
+              ? rcExpiry || null
+              : null,
             dl_number: dlNumber.trim() || null,
             dl_holder_name: dlHolderName.trim() || null,
-            dl_expiry: dlExpiry || null,
+            dl_expiry: isBuiltinFieldVisible(activeSchema, "dl_expiry", true)
+              ? dlExpiry || null
+              : null,
             insurance_policy_no: insPolicyNo.trim() || null,
             insurance_provider: insProvider.trim() || null,
-            insurance_expiry: insExpiry || null,
+            insurance_expiry: isBuiltinFieldVisible(
+              activeSchema,
+              "insurance_expiry",
+              true
+            )
+              ? insExpiry || null
+              : null,
             puc_number: pucNumber.trim() || null,
-            puc_expiry: pucExpiry || null,
+            puc_expiry: isBuiltinFieldVisible(activeSchema, "puc_expiry", true)
+              ? pucExpiry || null
+              : null,
             exempt_documents:
               vehicleCategory === "MILITARY_SERVICE_VEHICLE" ? exemptDocs : [],
             permit_valid_from: permitFrom,
+            permit_valid_from_time: permitFromTime || "00:00",
             permit_valid_until: permitUntil,
+            permit_valid_until_time: permitUntilTime || "23:59",
+            form_template_key: activeVehicleTemplate?.template_key ?? null,
+            custom_metadata: cleanedCustom,
           },
         });
         setStatusMsg(
@@ -246,6 +411,7 @@ export function VehicleComplianceTab({
         setPlateNumber("");
         setMakeModel("");
         setColor("");
+        setCustomValues({});
         setViewMode("REGISTRY");
         void loadVehicles();
         return;
@@ -258,6 +424,8 @@ export function VehicleComplianceTab({
         if (renewInsExpiry) body.insurance_expiry = renewInsExpiry;
         if (renewPucExpiry) body.puc_expiry = renewPucExpiry;
         if (renewPermitUntil) body.permit_valid_until = renewPermitUntil;
+        if (renewPermitFromTime) body.permit_valid_from_time = renewPermitFromTime;
+        if (renewPermitUntilTime) body.permit_valid_until_time = renewPermitUntilTime;
         const updated = await apiRequest<VehicleDetailResponse>(
           `/api/v1/vehicles/${bioAction.vehicleId}/documents`,
           {
@@ -403,6 +571,12 @@ export function VehicleComplianceTab({
             label="Refresh"
             isLoading={loadingList}
             onClick={() => void loadVehicles()}
+          />
+          <ExcelTemplateToolbar
+            templateKey={activeVehicleTemplate?.template_key ?? "VEHICLE_ENROLLMENT"}
+            templateTitle={activeVehicleTemplate?.title ?? "Vehicle Registration"}
+            token={token}
+            onImportCompleted={loadVehicles}
           />
         </HStack>
       </HStack>
@@ -558,23 +732,34 @@ export function VehicleComplianceTab({
                           </VStack>
                         </TableCell>
                         <TableCell>
-                          <HStack gap={1} wrap="wrap">
-                            {veh.compliance_report.certificate_statuses.map((cert) => (
-                              <Badge
-                                key={cert.doc_kind}
-                                label={
-                                  cert.is_exempt
-                                    ? `${cert.doc_kind}:EXEMPT`
-                                    : `${cert.doc_kind}:${cert.days_remaining ?? "?"}d`
-                                }
-                                variant={
-                                  cert.is_exempt
-                                    ? "blue"
-                                    : tierBadgeVariant(cert.tier)
-                                }
-                              />
-                            ))}
-                          </HStack>
+                          <VStack gap={0.5}>
+                            <HStack gap={1} wrap="wrap">
+                              {veh.compliance_report.certificate_statuses.map((cert) => (
+                                <Badge
+                                  key={cert.doc_kind}
+                                  label={
+                                    cert.is_exempt
+                                      ? `${cert.doc_kind}:EXEMPT`
+                                      : `${cert.doc_kind}:${cert.days_remaining ?? "?"}d`
+                                  }
+                                  variant={
+                                    cert.is_exempt
+                                      ? "blue"
+                                      : tierBadgeVariant(cert.tier)
+                                  }
+                                />
+                              ))}
+                            </HStack>
+                            <Text type="code" size="xsm" color="secondary">
+                              Permit (24H):{" "}
+                              {formatValidityWindow24h(
+                                veh.permit_valid_from,
+                                veh.permit_valid_from_time,
+                                veh.permit_valid_until,
+                                veh.permit_valid_until_time
+                              )}
+                            </Text>
+                          </VStack>
                         </TableCell>
                         <TableCell>
                           <Badge
@@ -635,41 +820,124 @@ export function VehicleComplianceTab({
                     onClick={() => setRenewTarget(null)}
                   />
                 </HStack>
-                <Grid columns={{ minWidth: 165, max: 5 }} gap={2}>
+                <Grid columns={{ minWidth: 165, max: 4 }} gap={2}>
                   <DateInput
                     label="RC Expiry"
                     value={toIsoDateString(renewRcExpiry)}
-                    onChange={(v) => v && setRenewRcExpiry(v)}
+                    onChange={(v) => {
+                      const next = v ?? "";
+                      setRenewRcExpiry(next);
+                      if (!renewPermitManual) {
+                        const m = computeMinVehiclePermitDate({
+                          rcExpiry: next || renewTarget.rc_expiry,
+                          dlExpiry: renewDlExpiry || renewTarget.dl_expiry,
+                          insuranceExpiry:
+                            renewInsExpiry || renewTarget.insurance_expiry,
+                          pucExpiry: renewPucExpiry || renewTarget.puc_expiry,
+                          exemptInsurance:
+                            renewTarget.exempt_documents.includes("INSURANCE"),
+                          exemptPuc: renewTarget.exempt_documents.includes("PUC"),
+                        });
+                        if (m.sourceLabel) setRenewPermitUntil(m.date);
+                      }
+                    }}
                     format="system_date"
                     presentation="native"
                   />
                   <DateInput
                     label="DL Expiry"
                     value={toIsoDateString(renewDlExpiry)}
-                    onChange={(v) => v && setRenewDlExpiry(v)}
+                    onChange={(v) => {
+                      const next = v ?? "";
+                      setRenewDlExpiry(next);
+                      if (!renewPermitManual) {
+                        const m = computeMinVehiclePermitDate({
+                          rcExpiry: renewRcExpiry || renewTarget.rc_expiry,
+                          dlExpiry: next || renewTarget.dl_expiry,
+                          insuranceExpiry:
+                            renewInsExpiry || renewTarget.insurance_expiry,
+                          pucExpiry: renewPucExpiry || renewTarget.puc_expiry,
+                          exemptInsurance:
+                            renewTarget.exempt_documents.includes("INSURANCE"),
+                          exemptPuc: renewTarget.exempt_documents.includes("PUC"),
+                        });
+                        if (m.sourceLabel) setRenewPermitUntil(m.date);
+                      }
+                    }}
                     format="system_date"
                     presentation="native"
                   />
                   <DateInput
                     label="Insurance Expiry"
                     value={toIsoDateString(renewInsExpiry)}
-                    onChange={(v) => v && setRenewInsExpiry(v)}
+                    onChange={(v) => {
+                      const next = v ?? "";
+                      setRenewInsExpiry(next);
+                      if (!renewPermitManual) {
+                        const m = computeMinVehiclePermitDate({
+                          rcExpiry: renewRcExpiry || renewTarget.rc_expiry,
+                          dlExpiry: renewDlExpiry || renewTarget.dl_expiry,
+                          insuranceExpiry:
+                            next || renewTarget.insurance_expiry,
+                          pucExpiry: renewPucExpiry || renewTarget.puc_expiry,
+                          exemptInsurance:
+                            renewTarget.exempt_documents.includes("INSURANCE"),
+                          exemptPuc: renewTarget.exempt_documents.includes("PUC"),
+                        });
+                        if (m.sourceLabel) setRenewPermitUntil(m.date);
+                      }
+                    }}
                     format="system_date"
                     presentation="native"
                   />
                   <DateInput
                     label="PUC Expiry"
                     value={toIsoDateString(renewPucExpiry)}
-                    onChange={(v) => v && setRenewPucExpiry(v)}
+                    onChange={(v) => {
+                      const next = v ?? "";
+                      setRenewPucExpiry(next);
+                      if (!renewPermitManual) {
+                        const m = computeMinVehiclePermitDate({
+                          rcExpiry: renewRcExpiry || renewTarget.rc_expiry,
+                          dlExpiry: renewDlExpiry || renewTarget.dl_expiry,
+                          insuranceExpiry:
+                            renewInsExpiry || renewTarget.insurance_expiry,
+                          pucExpiry: next || renewTarget.puc_expiry,
+                          exemptInsurance:
+                            renewTarget.exempt_documents.includes("INSURANCE"),
+                          exemptPuc: renewTarget.exempt_documents.includes("PUC"),
+                        });
+                        if (m.sourceLabel) setRenewPermitUntil(m.date);
+                      }
+                    }}
                     format="system_date"
                     presentation="native"
                   />
                   <DateInput
-                    label="Station Permit Until"
+                    label="Station Permit Until (Min Cert)"
                     value={toIsoDateString(renewPermitUntil)}
-                    onChange={(v) => v && setRenewPermitUntil(v)}
+                    onChange={(v) => {
+                      if (v) {
+                        setRenewPermitManual(true);
+                        setRenewPermitUntil(v);
+                      }
+                    }}
                     format="system_date"
                     presentation="native"
+                  />
+                  <TimeInput
+                    label="Permit From Time (24H)"
+                    hourFormat="24h"
+                    presentation="native"
+                    value={toIsoTimeString(renewPermitFromTime, "00:00")}
+                    onChange={(v) => setRenewPermitFromTime(v ?? "00:00")}
+                  />
+                  <TimeInput
+                    label="Permit Until Time (24H)"
+                    hourFormat="24h"
+                    presentation="native"
+                    value={toIsoTimeString(renewPermitUntilTime, "23:59")}
+                    onChange={(v) => setRenewPermitUntilTime(v ?? "23:59")}
                   />
                 </Grid>
                 <HStack hAlign="end">
@@ -694,10 +962,40 @@ export function VehicleComplianceTab({
       {viewMode === "ENROLL" && (
         <Card padding={4}>
           <VStack gap={3}>
-            <Heading level={3}>Enroll Sponsor-Linked Vehicle (.C1 / .C2)</Heading>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <VStack gap={0.5}>
+                <Heading level={3}>
+                  {activeVehicleTemplate && activeVehicleTemplate.version_no > 1
+                    ? activeVehicleTemplate.title
+                    : "Enroll Sponsor-Linked Vehicle (.C1 / .C2)"}
+                </Heading>
+                {activeVehicleTemplate && (
+                  <Text type="supporting" color="secondary">
+                    {activeVehicleTemplate.form_type_label}
+                    {activeVehicleTemplate.description ? ` — ${activeVehicleTemplate.description}` : ""}
+                  </Text>
+                )}
+              </VStack>
+              {vehicleTemplates.length > 1 && (
+                <Selector
+                  placement="below"
+                  label="Vehicle Form Variant"
+                  value={activeVehicleTemplate?.template_key ?? "VEHICLE_ENROLLMENT"}
+                  onChange={(v) => v && setSelectedTemplateKey(v)}
+                  options={vehicleTemplates.map((t) => ({
+                    label: t.title,
+                    value: t.template_key,
+                  }))}
+                />
+              )}
+            </HStack>
 
             <IdentityPickerField
-              label="Owner / Sponsor Identity UUID"
+              label={getBuiltinFieldLabel(
+                activeSchema,
+                "owner_identity_id",
+                "Owner / Sponsor Identity UUID"
+              )}
               value={ownerIdentityId}
               onChange={(v, picked) => {
                 setOwnerIdentityId(v);
@@ -711,25 +1009,43 @@ export function VehicleComplianceTab({
 
             <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
               <TextInput
-                label="Registration Plate Number"
+                label={getBuiltinFieldLabel(
+                  activeSchema,
+                  "plate_number",
+                  "Registration Plate Number"
+                )}
                 value={plateNumber}
                 onChange={setPlateNumber}
                 isRequired
-                placeholder="e.g., TN37AF1234 or ↑22D123456A"
+                placeholder={
+                  getBuiltinFieldPlaceholder(
+                    activeSchema,
+                    "plate_number",
+                    "e.g., TN37AF1234 or ↑22D123456A"
+                  ) ?? "e.g., TN37AF1234 or ↑22D123456A"
+                }
               />
+              {isBuiltinFieldVisible(activeSchema, "plate_format", true) && (
+                <Selector
+                  placement="below"
+                  label={getBuiltinFieldLabel(activeSchema, "plate_format", "Plate Format")}
+                  value={plateFormat}
+                  onChange={(v) => setPlateFormat(v as PlateFormat)}
+                  options={(Object.keys(PLATE_FORMAT_LABELS) as PlateFormat[]).map(
+                    (pf) => ({
+                      label: PLATE_FORMAT_LABELS[pf],
+                      value: pf,
+                    })
+                  )}
+                />
+              )}
               <Selector
-                label="Plate Format"
-                value={plateFormat}
-                onChange={(v) => setPlateFormat(v as PlateFormat)}
-                options={(Object.keys(PLATE_FORMAT_LABELS) as PlateFormat[]).map(
-                  (pf) => ({
-                    label: PLATE_FORMAT_LABELS[pf],
-                    value: pf,
-                  })
+                placement="below"
+                label={getBuiltinFieldLabel(
+                  activeSchema,
+                  "vehicle_category",
+                  "Vehicle Category"
                 )}
-              />
-              <Selector
-                label="Vehicle Category"
                 value={vehicleCategory}
                 onChange={(v) => handleCategoryChange(v as VehicleCategory)}
                 options={(
@@ -739,26 +1055,31 @@ export function VehicleComplianceTab({
                   value: vc,
                 }))}
               />
-              <TextInput
-                label="Make & Model"
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="make_model"
+                fallbackLabel="Make & Model"
+                fallbackPlaceholder="e.g., Maruti Brezza / Ashok Leyland Stallion"
+                fallbackRequired
                 value={makeModel}
                 onChange={setMakeModel}
-                isRequired
-                placeholder="e.g., Maruti Brezza / Ashok Leyland Stallion"
               />
-              <TextInput
-                label="Vehicle Color"
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="color"
+                fallbackLabel="Vehicle Color"
+                fallbackPlaceholder="e.g., Olive Green / Silver"
+                fallbackRequired
                 value={color}
                 onChange={setColor}
-                isRequired
-                placeholder="e.g., Olive Green / Silver"
               />
-              <TextInput
-                label="Windshield / Underbody RFID UID"
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="rfid_tag_uid"
+                fallbackLabel="Windshield / Underbody RFID UID"
+                fallbackPlaceholder="Optional UHF tag UID"
                 value={rfidTagUid}
                 onChange={setRfidTagUid}
-                isOptional
-                placeholder="Optional UHF tag UID"
               />
             </Grid>
 
@@ -773,90 +1094,198 @@ export function VehicleComplianceTab({
 
             {vehicleCategory === "MILITARY_SERVICE_VEHICLE" && (
               <HStack gap={3}>
-                <CheckboxInput
-                  label="Exempt PUC (Pollution Under Control)"
-                  value={exemptPuc}
-                  onChange={setExemptPuc}
-                />
-                <CheckboxInput
-                  label="Exempt Commercial Insurance"
-                  value={exemptInsurance}
-                  onChange={setExemptInsurance}
-                />
+                {isBuiltinFieldVisible(activeSchema, "exempt_puc", true) && (
+                  <CheckboxInput
+                    label={getBuiltinFieldLabel(
+                      activeSchema,
+                      "exempt_puc",
+                      "Exempt PUC (Pollution Under Control)"
+                    )}
+                    value={exemptPuc}
+                    onChange={setExemptPuc}
+                  />
+                )}
+                {isBuiltinFieldVisible(activeSchema, "exempt_insurance", true) && (
+                  <CheckboxInput
+                    label={getBuiltinFieldLabel(
+                      activeSchema,
+                      "exempt_insurance",
+                      "Exempt Commercial Insurance"
+                    )}
+                    value={exemptInsurance}
+                    onChange={setExemptInsurance}
+                  />
+                )}
               </HStack>
             )}
 
             <Divider />
 
             <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-              <TextInput label="RC Number" value={rcNumber} onChange={setRcNumber} isOptional />
-              <DateInput
-                label="RC Valid Until"
-                value={toIsoDateString(rcExpiry)}
-                onChange={(v) => v && setRcExpiry(v)}
-                format="system_date"
-                presentation="native"
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="rc_number"
+                fallbackLabel="RC Number"
+                value={rcNumber}
+                onChange={setRcNumber}
               />
-              <TextInput label="DL Number" value={dlNumber} onChange={setDlNumber} isOptional />
-              <TextInput
-                label="Driver / DL Holder Name"
+              {isBuiltinFieldVisible(activeSchema, "rc_expiry", true) && (
+                <DateInput
+                  label={getBuiltinFieldLabel(activeSchema, "rc_expiry", "RC Valid Until")}
+                  value={toIsoDateString(rcExpiry)}
+                  onChange={(v) => v && setRcExpiry(v)}
+                  format="system_date"
+                  presentation="native"
+                />
+              )}
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="dl_number"
+                fallbackLabel="DL Number"
+                value={dlNumber}
+                onChange={setDlNumber}
+              />
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="dl_holder_name"
+                fallbackLabel="Driver / DL Holder Name"
                 value={dlHolderName}
                 onChange={setDlHolderName}
-                isOptional
               />
-              <DateInput
-                label="DL Valid Until"
-                value={toIsoDateString(dlExpiry)}
-                onChange={(v) => v && setDlExpiry(v)}
-                format="system_date"
-                presentation="native"
-              />
-              <TextInput
-                label="Insurance Policy No"
+              {isBuiltinFieldVisible(activeSchema, "dl_expiry", true) && (
+                <DateInput
+                  label={getBuiltinFieldLabel(activeSchema, "dl_expiry", "DL Valid Until")}
+                  value={toIsoDateString(dlExpiry)}
+                  onChange={(v) => v && setDlExpiry(v)}
+                  format="system_date"
+                  presentation="native"
+                />
+              )}
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="insurance_policy_no"
+                fallbackLabel="Insurance Policy No"
                 value={insPolicyNo}
                 onChange={setInsPolicyNo}
-                isOptional
               />
-              <TextInput
-                label="Insurance Provider"
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="insurance_provider"
+                fallbackLabel="Insurance Provider"
                 value={insProvider}
                 onChange={setInsProvider}
-                isOptional
               />
-              <DateInput
-                label="Insurance Expiry"
-                value={toIsoDateString(insExpiry)}
-                onChange={(v) => v && setInsExpiry(v)}
-                format="system_date"
-                presentation="native"
-                isDisabled={exemptInsurance}
+              {isBuiltinFieldVisible(activeSchema, "insurance_expiry", true) && (
+                <DateInput
+                  label={getBuiltinFieldLabel(
+                    activeSchema,
+                    "insurance_expiry",
+                    "Insurance Expiry"
+                  )}
+                  value={toIsoDateString(insExpiry)}
+                  onChange={(v) => v && setInsExpiry(v)}
+                  format="system_date"
+                  presentation="native"
+                  isDisabled={exemptInsurance}
+                />
+              )}
+              <SchemaAdaptableField
+                schema={activeSchema}
+                fieldKey="puc_number"
+                fallbackLabel="PUC Number"
+                value={pucNumber}
+                onChange={setPucNumber}
               />
-              <TextInput label="PUC Number" value={pucNumber} onChange={setPucNumber} isOptional />
+              {isBuiltinFieldVisible(activeSchema, "puc_expiry", true) && (
+                <DateInput
+                  label={getBuiltinFieldLabel(activeSchema, "puc_expiry", "PUC Expiry")}
+                  value={toIsoDateString(pucExpiry)}
+                  onChange={(v) => v && setPucExpiry(v)}
+                  format="system_date"
+                  presentation="native"
+                  isDisabled={exemptPuc}
+                />
+              )}
               <DateInput
-                label="PUC Expiry"
-                value={toIsoDateString(pucExpiry)}
-                onChange={(v) => v && setPucExpiry(v)}
-                format="system_date"
-                presentation="native"
-                isDisabled={exemptPuc}
-              />
-              <DateInput
-                label="Station Permit From"
+                label={getBuiltinFieldLabel(
+                  activeSchema,
+                  "permit_valid_from",
+                  "Station Permit From"
+                )}
                 value={toIsoDateString(permitFrom)}
                 onChange={(v) => v && setPermitFrom(v)}
                 format="system_date"
                 presentation="native"
                 isRequired
               />
+              <TimeInput
+                label="Permit From Time (24H)"
+                hourFormat="24h"
+                presentation="native"
+                value={toIsoTimeString(permitFromTime, "00:00")}
+                onChange={(v) => setPermitFromTime(v ?? "00:00")}
+                isRequired
+              />
               <DateInput
-                label="Station Permit Until"
+                label={getBuiltinFieldLabel(
+                  activeSchema,
+                  "permit_valid_until",
+                  "Station Permit Until (Min Cert)"
+                )}
+                description={
+                  computedMinPermit.sourceLabel
+                    ? permitUntilManual
+                      ? `Manual override (Earliest cert: ${computedMinPermit.date})`
+                      : `Auto-set to earliest expiry (${computedMinPermit.sourceLabel})`
+                    : undefined
+                }
                 value={toIsoDateString(permitUntil)}
-                onChange={(v) => v && setPermitUntil(v)}
+                onChange={(v) => {
+                  if (v) {
+                    setPermitUntilManual(true);
+                    setPermitUntil(v);
+                  }
+                }}
                 format="system_date"
                 presentation="native"
                 isRequired
               />
+              <TimeInput
+                label="Permit Until Time (24H)"
+                hourFormat="24h"
+                presentation="native"
+                value={toIsoTimeString(permitUntilTime, "23:59")}
+                onChange={(v) => setPermitUntilTime(v ?? "23:59")}
+                isRequired
+              />
             </Grid>
+            {permitUntilManual && computedMinPermit.sourceLabel && (
+              <HStack gap={2} vAlign="center">
+                <Badge
+                  variant="neutral"
+                  label={`Earliest Certificate Date: ${computedMinPermit.date} (${computedMinPermit.sourceLabel})`}
+                />
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  label="Reset Permit Expiry to Earliest Certificate"
+                  onClick={() => {
+                    setPermitUntilManual(false);
+                    setPermitUntil(computedMinPermit.date);
+                  }}
+                />
+              </HStack>
+            )}
+
+            <DynamicCustomSections
+              schema={activeSchema}
+              values={customValues}
+              onChangeValue={(fieldKey, nextVal) =>
+                setCustomValues((prev) => ({ ...prev, [fieldKey]: nextVal }))
+              }
+              token={token}
+              targetScope="VEHICLE_ENROLLMENT"
+            />
 
             <HStack hAlign="end">
               <Button
@@ -866,10 +1295,11 @@ export function VehicleComplianceTab({
                 isDisabled={
                   !ownerIdentityId.trim() ||
                   !plateNumber.trim() ||
-                  !makeModel.trim() ||
-                  !color.trim()
+                  (isBuiltinFieldRequired(activeSchema, "make_model", true) &&
+                    !makeModel.trim()) ||
+                  (isBuiltinFieldRequired(activeSchema, "color", true) && !color.trim())
                 }
-                onClick={() => setBioAction({ kind: "ENROLL_VEHICLE" })}
+                onClick={handleRequestEnrollVehicle}
               />
             </HStack>
           </VStack>
@@ -881,7 +1311,7 @@ export function VehicleComplianceTab({
           <VStack gap={3}>
             <Heading level={3}>Live Sentry / Edge ANPR Verification</Heading>
             <Text type="supporting" color="secondary">
-              Evaluate any license plate (including Military Broad Arrow ↑) against station compliance tiers and push immediately to the 55" HDMI-2 Gate Smart TV.
+              Evaluate any license plate (including Military Broad Arrow ↑) against station compliance tiers before gate entry.
             </Text>
 
             <Grid columns={{ minWidth: 240, max: 3 }} gap={2}>
@@ -894,6 +1324,7 @@ export function VehicleComplianceTab({
                 hasClear
               />
               <Selector
+                placement="below"
                 label="Gate Lane"
                 value={anprGateId}
                 onChange={setAnprGateId}
@@ -905,7 +1336,7 @@ export function VehicleComplianceTab({
               <VStack vAlign="end">
                 <Button
                   variant="primary"
-                  label="Evaluate Plate & Broadcast to Wall"
+                  label="Evaluate Plate Compliance"
                   isLoading={anprBusy}
                   onClick={() => void handleEdgeAnprScan()}
                 />
@@ -985,11 +1416,7 @@ export function VehicleComplianceTab({
             ? `${bioAction.vehicle.is_blacklisted ? "Restore" : "Blacklist"} ${bioAction.vehicle.plate_number_normalized}`
             : `Enroll Vehicle ${plateNumber.trim()}`
         }
-        expectedAction={
-          bioAction?.kind === "BLACKLIST_VEHICLE"
-            ? "VEHICLE_BLACKLIST"
-            : "VEHICLE_APPROVAL"
-        }
+        expectedAction="PASS_APPROVAL"
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}

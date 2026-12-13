@@ -10,13 +10,17 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+import base64
+import hashlib
 import json
 import re
 import shutil
 import struct
 from collections.abc import Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
@@ -178,30 +182,95 @@ def _decode_biff8_rk(rk_val: int) -> float:
     return val / 100.0 if is_div_100 else val
 
 
-def _decode_biff8_unicode_string(buf: bytes, offset: int) -> tuple[str, int]:
-    if offset + 3 > len(buf):
-        return "", len(buf)
-    char_count = struct.unpack_from("<H", buf, offset)[0]
-    flags = buf[offset + 2]
-    pos = offset + 3
+def _advance_sst_chunk_if_needed(
+    chunks: list[bytes],
+    chunk_idx: int,
+    pos: int,
+) -> tuple[int, int]:
+    while chunk_idx < len(chunks) and pos >= len(chunks[chunk_idx]):
+        chunk_idx += 1
+        pos = 0
+    return chunk_idx, pos
+
+
+def _read_sst_bytes(
+    chunks: list[bytes],
+    chunk_idx: int,
+    pos: int,
+    count: int,
+) -> tuple[bytes, int, int]:
+    out = bytearray()
+    remaining = count
+    while remaining > 0:
+        chunk_idx, pos = _advance_sst_chunk_if_needed(chunks, chunk_idx, pos)
+        if chunk_idx >= len(chunks):
+            break
+        chunk = chunks[chunk_idx]
+        take = min(remaining, len(chunk) - pos)
+        out.extend(chunk[pos : pos + take])
+        pos += take
+        remaining -= take
+    return bytes(out), chunk_idx, pos
+
+
+def _decode_biff8_sst_string(
+    chunks: list[bytes],
+    chunk_idx: int,
+    pos: int,
+) -> tuple[str, int, int]:
+    hdr, chunk_idx, pos = _read_sst_bytes(chunks, chunk_idx, pos, 3)
+    if len(hdr) < 3:
+        return "", len(chunks), 0
+    char_count = struct.unpack_from("<H", hdr, 0)[0]
+    flags = hdr[2]
     is_high_byte = bool(flags & 0x01)
     has_ext = bool(flags & 0x04)
     has_rich = bool(flags & 0x08)
 
     rich_runs = 0
-    if has_rich and pos + 2 <= len(buf):
-        rich_runs = struct.unpack_from("<H", buf, pos)[0]
-        pos += 2
+    if has_rich:
+        raw_rich, chunk_idx, pos = _read_sst_bytes(chunks, chunk_idx, pos, 2)
+        if len(raw_rich) == 2:
+            rich_runs = struct.unpack_from("<H", raw_rich, 0)[0]
     ext_size = 0
-    if has_ext and pos + 4 <= len(buf):
-        ext_size = struct.unpack_from("<I", buf, pos)[0]
-        pos += 4
+    if has_ext:
+        raw_ext, chunk_idx, pos = _read_sst_bytes(chunks, chunk_idx, pos, 4)
+        if len(raw_ext) == 4:
+            ext_size = struct.unpack_from("<I", raw_ext, 0)[0]
 
-    byte_len = char_count * (2 if is_high_byte else 1)
-    raw_chars = buf[pos : pos + byte_len]
-    pos += byte_len + (rich_runs * 4) + ext_size
-    text = raw_chars.decode("utf-16-le" if is_high_byte else "latin-1", errors="replace")
-    return text, pos
+    text_parts: list[str] = []
+    chars_left = char_count
+    while chars_left > 0 and chunk_idx < len(chunks):
+        if pos >= len(chunks[chunk_idx]):
+            chunk_idx += 1
+            pos = 0
+            if chunk_idx >= len(chunks) or not chunks[chunk_idx]:
+                break
+            # BIFF8 inserts a 1-byte high-byte flag at CONTINUE boundaries mid-string.
+            is_high_byte = bool(chunks[chunk_idx][0] & 0x01)
+            pos = 1
+        chunk = chunks[chunk_idx]
+        char_width = 2 if is_high_byte else 1
+        avail_chars = (len(chunk) - pos) // char_width
+        if avail_chars <= 0:
+            pos = len(chunk)
+            continue
+        take_chars = min(chars_left, avail_chars)
+        byte_len = take_chars * char_width
+        text_parts.append(
+            chunk[pos : pos + byte_len].decode(
+                "utf-16-le" if is_high_byte else "latin-1",
+                errors="replace",
+            )
+        )
+        pos += byte_len
+        chars_left -= take_chars
+
+    trailing_bytes = (rich_runs * 4) + ext_size
+    if trailing_bytes > 0:
+        _, chunk_idx, pos = _read_sst_bytes(chunks, chunk_idx, pos, trailing_bytes)
+
+    return "".join(text_parts), chunk_idx, pos
 
 
 def _parse_sst_strings(records: list[tuple[int, bytes]]) -> list[str]:
@@ -216,18 +285,17 @@ def _parse_sst_strings(records: list[tuple[int, bytes]]) -> list[str]:
         elif in_sst:
             break
 
-    if not sst_payloads:
+    if not sst_payloads or len(sst_payloads[0]) < 8:
         return []
-    combined = b"".join(sst_payloads)
-    if len(combined) < 8:
-        return []
-    unique_count = struct.unpack_from("<I", combined, 4)[0]
+    unique_count = struct.unpack_from("<I", sst_payloads[0], 4)[0]
+    chunk_idx = 0
     pos = 8
     strings: list[str] = []
     for _ in range(unique_count):
-        if pos >= len(combined):
+        chunk_idx, pos = _advance_sst_chunk_if_needed(sst_payloads, chunk_idx, pos)
+        if chunk_idx >= len(sst_payloads):
             break
-        text, pos = _decode_biff8_unicode_string(combined, pos)
+        text, chunk_idx, pos = _decode_biff8_sst_string(sst_payloads, chunk_idx, pos)
         strings.append(text)
     return strings
 
@@ -425,6 +493,31 @@ def _parse_adb_devices_output(
     )
 
 
+def _detect_qualcomm_storage_usb_serial() -> str | None:
+    """Detect Qualcomm SC806 USB hardware when attached in Mass Storage (05c6:f000) mode."""
+    usb_root = Path("/sys/bus/usb/devices")
+    if not usb_root.is_dir():
+        return None
+    with suppress(OSError):
+        for vendor_file in usb_root.glob("*/idVendor"):
+            node_dir = vendor_file.parent
+            vid = vendor_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+            pid_file = node_dir / "idProduct"
+            pid = (
+                pid_file.read_text(encoding="utf-8", errors="ignore").strip().lower()
+                if pid_file.is_file()
+                else ""
+            )
+            if vid == "05c6" and pid == "f000":
+                serial_file = node_dir / "serial"
+                if serial_file.is_file():
+                    raw_sn = serial_file.read_text(encoding="utf-8", errors="ignore").strip()
+                    if raw_sn and _ADB_SERIAL_RE.fullmatch(raw_sn):
+                        return raw_sn
+                return "USB-05C6:F000"
+    return None
+
+
 def _parse_device_timestamp(date_str: str, time_str: str, clock_offset_sec: float) -> datetime:
     if date_str and time_str:
         normalized_date = date_str.replace("-", "/")
@@ -456,6 +549,8 @@ class WorkstationAdbBreathalyzerAdapter:
         self._runner: AdbRunnerProtocol = runner or SubprocessAdbRunner(adb_binary=adb_binary)
         self._last_reading_at: datetime | None = None
         self._last_clock_offset_sec: float = 0.0
+        self._last_roster_sha256: dict[str, str] = {}
+        self._cleaned_dummy_serials: set[str] = set()
 
     @property
     def enabled(self) -> bool:
@@ -497,6 +592,19 @@ class WorkstationAdbBreathalyzerAdapter:
             stdout_b.decode("utf-8", errors="replace"),
             preferred_serial=self._target_serial,
         )
+        if (
+            state is EdgeHardwareDeviceState.DISCONNECTED
+            and serial is None
+            and isinstance(self._runner, SubprocessAdbRunner)
+        ):
+            usb_sn = _detect_qualcomm_storage_usb_serial()
+            if usb_sn is not None:
+                serial = usb_sn
+                model = "SC806 (USB Storage Mode)"
+                detail = (
+                    f"USB cable detected ({usb_sn}, 05c6:f000) in Storage/Charge mode — "
+                    "re-enable USB Debugging / File Transfer on BA screen"
+                )
         if state is not EdgeHardwareDeviceState.CONNECTED_READY or serial is None:
             return AdbBreathalyzerStatusResponse(
                 enabled=True,
@@ -555,6 +663,145 @@ class WorkstationAdbBreathalyzerAdapter:
             detail=detail,
         )
 
+    async def ensure_reverse_tunnel(
+        self,
+        serial: str,
+        *,
+        device_port: int = 8000,
+        host_port: int = 8085,
+    ) -> bool:
+        """Ensure ADB reverse tunnel forwards SC806 localhost:<device_port> to edge agent."""
+        if not self._enabled:
+            return False
+        norm_serial = validate_adb_serial(serial)
+        target_spec = f"tcp:{device_port}"
+        host_spec = f"tcp:{host_port}"
+        try:
+            rc, out_b, _ = await self._runner.run(
+                ["-s", norm_serial, "reverse", "--list"],
+                timeout_sec=self._timeout_sec,
+            )
+            if rc == 0:
+                listing = out_b.decode("utf-8", errors="replace")
+                if target_spec in listing and host_spec in listing:
+                    return True
+            rc2, _, _ = await self._runner.run(
+                ["-s", norm_serial, "reverse", target_spec, host_spec],
+                timeout_sec=self._timeout_sec,
+            )
+            return rc2 == 0
+        except AdbCommandError:
+            return False
+
+    async def write_json_file_on_device(
+        self,
+        serial: str,
+        remote_path: str,
+        payload: Any,
+    ) -> bool:
+        """Write JSON payload to SC806 storage without shell-interpolation hazards."""
+        if not self._enabled:
+            return False
+        norm_serial = validate_adb_serial(serial)
+        encoded = base64.b64encode(
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
+        ).decode("ascii")
+        cmd = (
+            "mkdir -p /sdcard/user && "
+            f"printf '%s' '{encoded}' | base64 -d > '{remote_path}.tmp' && "
+            f"mv '{remote_path}.tmp' '{remote_path}'"
+        )
+        try:
+            rc, _, _ = await self._runner.run(
+                ["-s", norm_serial, "shell", "sh", "-c", cmd],
+                timeout_sec=self._timeout_sec,
+            )
+            return rc == 0
+        except AdbCommandError:
+            return False
+
+    async def clear_stale_session_files(
+        self,
+        serial: str,
+        *,
+        force: bool = False,
+    ) -> None:
+        """Remove old demo/dummy afs_active_session.json & bindings when BA initializes."""
+        if not self._enabled:
+            return
+        norm_serial = validate_adb_serial(serial)
+        if not force and norm_serial in self._cleaned_dummy_serials:
+            return
+        if not force:
+            try:
+                rc, out_b, _ = await self._runner.run(
+                    ["-s", norm_serial, "exec-out", "cat", "/sdcard/user/afs_active_session.json"],
+                    timeout_sec=self._timeout_sec,
+                )
+                if rc != 0 or not out_b.strip():
+                    self._cleaned_dummy_serials.add(norm_serial)
+                    return
+            except AdbCommandError:
+                return
+        try:
+            await self._runner.run(
+                [
+                    "-s",
+                    norm_serial,
+                    "shell",
+                    "rm -f /sdcard/user/afs_active_session.json "
+                    "/sdcard/user/afs_bindings.json "
+                    "/sdcard/user/afs_live_capture.json",
+                ],
+                timeout_sec=self._timeout_sec,
+            )
+            self._cleaned_dummy_serials.add(norm_serial)
+        except AdbCommandError:
+            pass
+
+    async def sync_roster_to_device(
+        self,
+        serial: str,
+        *,
+        roster_items: list[dict[str, Any]],
+        has_armed_session: bool = False,
+    ) -> None:
+        """Ensure ADB reverse tunnel, clear stale dummy JSON, and push live FRT punches."""
+        if not self._enabled:
+            return
+        norm_serial = validate_adb_serial(serial)
+        await self.ensure_reverse_tunnel(norm_serial)
+        if not has_armed_session:
+            await self.clear_stale_session_files(norm_serial, force=False)
+        body = {"items": roster_items}
+        digest = hashlib.sha256(
+            json.dumps(body, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        if self._last_roster_sha256.get(norm_serial) == digest:
+            return
+        ok = await self.write_json_file_on_device(
+            norm_serial,
+            "/sdcard/user/afs_roster.json",
+            body,
+        )
+        if ok:
+            self._last_roster_sha256[norm_serial] = digest
+
+    async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
+        """Pull and parse SC806 /sdcard/user/test_record.xls via exec-out."""
+        norm_serial = validate_adb_serial(serial)
+        rc, xls_bytes, stderr_b = await self._runner.run(
+            ["-s", norm_serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
+            timeout_sec=self._timeout_sec,
+        )
+        if rc != 0 or not xls_bytes:
+            err = stderr_b.decode("utf-8", errors="replace").strip() or f"adb exit {rc}"
+            raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {err}")
+        try:
+            return parse_sc806_biff8_xls(xls_bytes)
+        except ValueError as exc:
+            raise AdbDeviceError(f"Unreadable SC806 BIFF8 .xls stream: {exc}") from exc
+
     async def capture_ba_reading(
         self,
         *,
@@ -604,18 +851,7 @@ class WorkstationAdbBreathalyzerAdapter:
             return live_reading
 
         # 2. Fallback to BIFF8 /sdcard/user/test_record.xls over exec-out
-        rc, xls_bytes, stderr_b = await self._runner.run(
-            ["-s", serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
-            timeout_sec=self._timeout_sec,
-        )
-        if rc != 0 or not xls_bytes:
-            err = stderr_b.decode("utf-8", errors="replace").strip() or f"adb exit {rc}"
-            raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {err}")
-
-        try:
-            records = parse_sc806_biff8_xls(xls_bytes)
-        except ValueError as exc:
-            raise AdbDeviceError(f"Unreadable SC806 BIFF8 .xls stream: {exc}") from exc
+        records = await self.pull_xls_records(serial)
 
         if not records:
             raise AdbDeviceError("SC806 test_record.xls contains zero breathalyzer records")

@@ -1,0 +1,1079 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { Badge } from "@astryxdesign/core/Badge";
+import { Banner } from "@astryxdesign/core/Banner";
+import { Button } from "@astryxdesign/core/Button";
+import { Card } from "@astryxdesign/core/Card";
+import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { Grid } from "@astryxdesign/core/Grid";
+import { Heading } from "@astryxdesign/core/Heading";
+import { HStack } from "@astryxdesign/core/HStack";
+import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { NumberInput } from "@astryxdesign/core/NumberInput";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
+import { Switch } from "@astryxdesign/core/Switch";
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHeader,
+  TableHeaderCell,
+  TableRow,
+} from "@astryxdesign/core/Table";
+import { Text } from "@astryxdesign/core/Text";
+import { TextInput } from "@astryxdesign/core/TextInput";
+import { VStack } from "@astryxdesign/core/VStack";
+import {
+  apiRequest,
+  buildEdgeHardwareWsUrl,
+  edgeHardwareRequest,
+  fetchEdgeHardwareCapabilities,
+  formatIstTimestamp,
+  type EdgeHardwareEndpoint,
+} from "../api/client";
+import {
+  STATION_GATES,
+  type AdbBreathalyzerStatusResponse,
+  type BreathalyzerCheckLogItem,
+  type BreathalyzerCheckResponse,
+  type BreathalyzerRegisterResponse,
+  type BreathalyzerResult,
+  type EdgeHardwareLiveEvent,
+  type OperatorMeResponse,
+  type RecentFrtPunchItem,
+  type RecentFrtPunchesResponse,
+  type VisitorPassResponse,
+} from "../api/types";
+import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import {
+  BreathalyzerIcon,
+  RefreshIcon,
+  SearchIcon,
+  ShieldIcon,
+} from "../components/Icons";
+import { IdentityPickerField } from "../components/IdentityPickerField";
+import { adbBadgeMeta, fetchInspectedEntity } from "../utils/entityLookup";
+import { BA_RESULT_LABELS, humanGateLabel } from "../utils/humanLabels";
+
+interface BaMachineTabProps {
+  me: OperatorMeResponse;
+  token: string;
+  refreshSignal?: number;
+  onInspectEntity?: (entity: InspectedEntity) => void;
+}
+
+function resultBadgeVariant(
+  result: BreathalyzerResult
+): "green" | "yellow" | "red" {
+  if (result === "PASS_ZERO_BAC") return "green";
+  if (result === "FAIL_POSITIVE_BAC") return "red";
+  return "yellow";
+}
+
+export function BaMachineTab({
+  me,
+  token,
+  refreshSignal = 0,
+  onInspectEntity,
+}: BaMachineTabProps) {
+  const canRecordTests =
+    me.role === "MASTER_ADMIN" ||
+    me.role === "PASS_AUTHORIZER" ||
+    me.role === "GATE_SENTRY";
+
+  const [loading, setLoading] = useState(false);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [warningMsg, setWarningMsg] = useState<string | null>(null);
+  const [statusMsg, setStatusMsg] = useState<string | null>(null);
+
+  // Live USB ADB BA machine bridge & FRT recent punch queue
+  const [edgeHw, setEdgeHw] = useState<EdgeHardwareEndpoint | null>(null);
+  const [adbStatus, setAdbStatus] =
+    useState<AdbBreathalyzerStatusResponse | null>(null);
+  const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
+  const [armedLabel, setArmedLabel] = useState<string | null>(null);
+  const [recentPunches, setRecentPunches] = useState<RecentFrtPunchItem[]>([]);
+  const [activeVisitors, setActiveVisitors] = useState<VisitorPassResponse[]>([]);
+
+  // Active BA Test form state
+  const [baGateId, setBaGateId] = useState<string>("G2_MAIN");
+  const [analyzerSerial, setAnalyzerSerial] = useState("BA-ALK-SULUR-01");
+  const [baSubjectKind, setBaSubjectKind] = useState<"IDENTITY" | "VISITOR_PASS">(
+    "IDENTITY"
+  );
+  const [baIdentityId, setBaIdentityId] = useState("");
+  const [baVisitorPassId, setBaVisitorPassId] = useState("");
+  const [baBacValue, setBaBacValue] = useState<number>(0);
+  const [baNotes, setBaNotes] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const [lastBaResult, setLastBaResult] =
+    useState<BreathalyzerCheckResponse | null>(null);
+
+  // Historical BA Register filters & state
+  const [registerSearch, setRegisterSearch] = useState("");
+  const [filterGate, setFilterGate] = useState("ALL");
+  const [filterResult, setFilterResult] = useState("ALL");
+  const [autoSuspendedOnly, setAutoSuspendedOnly] = useState(false);
+  const [registerData, setRegisterData] =
+    useState<BreathalyzerRegisterResponse | null>(null);
+  const [inspectBusyId, setInspectBusyId] = useState<string | null>(null);
+
+  const loadRegisterOnly = useCallback(async () => {
+    try {
+      const reg = await apiRequest<BreathalyzerRegisterResponse>(
+        "/api/v1/visitors/ba-checks",
+        {
+          token,
+          params: {
+            gate_id: filterGate !== "ALL" ? filterGate : undefined,
+            result: filterResult !== "ALL" ? filterResult : undefined,
+            auto_suspended_only: autoSuspendedOnly ? true : undefined,
+            search: registerSearch.trim() || undefined,
+            limit: 120,
+          },
+        }
+      );
+      setRegisterData(reg);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to load BA Machine register"));
+    }
+  }, [token, filterGate, filterResult, autoSuspendedOnly, registerSearch]);
+
+  const loadAll = useCallback(async () => {
+    setLoading(true);
+    setErrorMsg(null);
+    try {
+      const [reg, hw, punchesResp, visitors] = await Promise.all([
+        apiRequest<BreathalyzerRegisterResponse>("/api/v1/visitors/ba-checks", {
+          token,
+          params: {
+            gate_id: filterGate !== "ALL" ? filterGate : undefined,
+            result: filterResult !== "ALL" ? filterResult : undefined,
+            auto_suspended_only: autoSuspendedOnly ? true : undefined,
+            search: registerSearch.trim() || undefined,
+            limit: 120,
+          },
+        }),
+        fetchEdgeHardwareCapabilities(token),
+        apiRequest<RecentFrtPunchesResponse>("/api/v1/edge-sync/recent-punches", {
+          token,
+          params: { limit: 12 },
+        }).catch(() => ({ items: [], server_time_utc: "" })),
+        apiRequest<VisitorPassResponse[]>("/api/v1/visitors/passes", {
+          token,
+          params: { limit: 100 },
+        }).catch(() => []),
+      ]);
+      setRegisterData(reg);
+      setEdgeHw(hw);
+      setRecentPunches(punchesResp.items ?? []);
+      const activeVp = visitors.filter(
+        (v) =>
+          v.status === "CHECKED_IN_ACTIVE" || v.status === "OVERSTAY_ALERT"
+      );
+      setActiveVisitors(activeVp);
+      if (activeVp.length > 0 && !baVisitorPassId) {
+        setBaVisitorPassId(activeVp[0]!.id);
+      }
+
+      if (hw?.capabilities.adb_ba_enabled) {
+        try {
+          const baStatus =
+            await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
+              hw.baseUrl,
+              "/api/v1/edge/hardware/ba/status",
+              { token }
+            );
+          setAdbStatus(baStatus);
+        } catch {
+          setAdbStatus({
+            enabled: true,
+            state: hw.capabilities.adb_ba_status,
+            device_serial: hw.capabilities.adb_device_serial,
+            device_model: hw.capabilities.adb_device_model,
+            battery_level: null,
+            usb_powered: null,
+            ac_powered: null,
+            clock_offset_sec: null,
+            last_reading_at: null,
+            detail: "Workstation USB bridge active",
+          });
+        }
+      } else {
+        setAdbStatus(null);
+      }
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to refresh BA machine workspace"));
+    } finally {
+      setLoading(false);
+    }
+  }, [
+    token,
+    filterGate,
+    filterResult,
+    autoSuspendedOnly,
+    registerSearch,
+    baVisitorPassId,
+  ]);
+
+  useEffect(() => {
+    void loadAll();
+  }, [loadAll, refreshSignal]);
+
+  // Live hardware events pushed from workstation ADB bridge WebSocket
+  useEffect(() => {
+    if (!edgeHw || typeof WebSocket === "undefined") {
+      return;
+    }
+    let ws: WebSocket | null = null;
+    try {
+      ws = new WebSocket(buildEdgeHardwareWsUrl(edgeHw.baseUrl, token));
+      ws.onmessage = (msgEvent) => {
+        try {
+          const parsedEvt = JSON.parse(
+            String(msgEvent.data)
+          ) as EdgeHardwareLiveEvent;
+          if (
+            parsedEvt.event_kind === "ADB_BA_STATUS_CHANGED" &&
+            parsedEvt.adb_ba_status
+          ) {
+            setAdbStatus(parsedEvt.adb_ba_status);
+          } else if (
+            parsedEvt.event_kind === "ADB_BA_CHECK_CAPTURED" &&
+            parsedEvt.ba_check_result
+          ) {
+            setLastBaResult(parsedEvt.ba_check_result);
+            void loadRegisterOnly();
+          }
+        } catch {
+          // Ignore malformed WS payloads
+        }
+      };
+    } catch {
+      return;
+    }
+    return () => {
+      ws?.close();
+    };
+  }, [edgeHw, token, loadRegisterOnly]);
+
+  async function handleProbeUsbBridge() {
+    if (!edgeHw?.capabilities.adb_ba_enabled) return;
+    setErrorMsg(null);
+    try {
+      const nextStatus =
+        await edgeHardwareRequest<AdbBreathalyzerStatusResponse>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/status",
+          { token }
+        );
+      setAdbStatus(nextStatus);
+      setStatusMsg(
+        `USB BA bridge Telemetry updated: ${adbBadgeMeta(nextStatus.state, nextStatus.device_serial).label}`
+      );
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Unable to probe local USB ADB Breathalyzer")
+      );
+    }
+  }
+
+  async function handleSelectPunchAndArm(punch: RecentFrtPunchItem) {
+    if (!punch.identity_id) {
+      setErrorMsg("Selected FRT scan does not map to a pass holder record.");
+      return;
+    }
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setBaSubjectKind("IDENTITY");
+    setBaIdentityId(punch.identity_id);
+    if (STATION_GATES.includes(punch.gate_id as (typeof STATION_GATES)[number])) {
+      setBaGateId(punch.gate_id);
+    }
+
+    const displayName = punch.rank_or_title
+      ? `${punch.rank_or_title} ${punch.full_name}`
+      : punch.full_name;
+
+    if (edgeHw?.capabilities.adb_ba_enabled) {
+      try {
+        const armResp = await edgeHardwareRequest<{ speech_text: string }>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/arm",
+          {
+            method: "POST",
+            token,
+            body: {
+              identity_id: punch.identity_id,
+              employee_id: punch.employee_id,
+              employee_name: displayName,
+              gate_id: punch.gate_id,
+            },
+          }
+        );
+        setArmedLabel(`${displayName} (${punch.display_pass_code})`);
+        setStatusMsg(armResp.speech_text);
+        return;
+      } catch {
+        // Fallback to local selection without aborting
+      }
+    }
+    setArmedLabel(`${displayName} (${punch.display_pass_code})`);
+    setStatusMsg(
+      `Selected FRT scan ${displayName} (${punch.display_pass_code}) for BA test.`
+    );
+  }
+
+  async function handleCaptureAdbBa() {
+    if (!edgeHw?.capabilities.adb_ba_enabled) return;
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setStatusMsg(null);
+    if (baSubjectKind === "IDENTITY" && !baIdentityId.trim()) {
+      setErrorMsg(
+        "Select a Subject Pass Holder before fetching live ADB Breathalyzer measurement."
+      );
+      return;
+    }
+    if (baSubjectKind === "VISITOR_PASS" && !baVisitorPassId.trim()) {
+      setErrorMsg(
+        "Select an Active Visitor Pass before fetching live ADB Breathalyzer measurement."
+      );
+      return;
+    }
+
+    setAdbCaptureBusy(true);
+    try {
+      const res = await edgeHardwareRequest<BreathalyzerCheckResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/capture-and-submit",
+        {
+          method: "POST",
+          token,
+          body: {
+            gate_id: baGateId,
+            subject_identity_id:
+              baSubjectKind === "IDENTITY" ? baIdentityId.trim() : null,
+            subject_visitor_pass_id:
+              baSubjectKind === "VISITOR_PASS" ? baVisitorPassId.trim() : null,
+            analyzer_serial_no: analyzerSerial.trim() || null,
+            notes: baNotes.trim() || null,
+          },
+        }
+      );
+      setBaBacValue(res.bac_mg_per_100ml);
+      setLastBaResult(res);
+      if (res.auto_suspended_access) {
+        setWarningMsg(
+          `USB ADB BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Access auto-SUSPENDED and pushed to gates!`
+        );
+      } else {
+        setStatusMsg(
+          `USB ADB BA Check cleared at ${humanGateLabel(res.gate_id)}: ${res.bac_mg_per_100ml} mg/100mL PASS.`
+        );
+      }
+      await loadRegisterOnly();
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, "Failed to capture reading from USB ADB BA machine")
+      );
+    } finally {
+      setAdbCaptureBusy(false);
+    }
+  }
+
+  async function handleSubmitManualBa(result: BreathalyzerResult) {
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setStatusMsg(null);
+    if (baSubjectKind === "IDENTITY" && !baIdentityId.trim()) {
+      setErrorMsg("Select a Station Pass Holder before logging a BA check.");
+      return;
+    }
+    if (baSubjectKind === "VISITOR_PASS" && !baVisitorPassId.trim()) {
+      setErrorMsg("Select an Active Visitor Pass before logging a BA check.");
+      return;
+    }
+
+    const bacVal =
+      result === "PASS_ZERO_BAC" ? 0 : baBacValue > 0 ? baBacValue : 0.05;
+
+    setSubmitting(true);
+    try {
+      const res = await apiRequest<BreathalyzerCheckResponse>(
+        "/api/v1/visitors/ba-checks",
+        {
+          method: "POST",
+          token,
+          body: {
+            gate_id: baGateId,
+            analyzer_serial_no: analyzerSerial.trim() || "BA-ALK-SULUR-01",
+            subject_identity_id:
+              baSubjectKind === "IDENTITY" ? baIdentityId.trim() : null,
+            subject_visitor_pass_id:
+              baSubjectKind === "VISITOR_PASS" ? baVisitorPassId.trim() : null,
+            bac_mg_per_100ml: bacVal,
+            result,
+            notes: baNotes.trim() || null,
+          },
+        }
+      );
+      setLastBaResult(res);
+      setBaBacValue(res.bac_mg_per_100ml);
+      if (res.auto_suspended_access) {
+        setWarningMsg(
+          `BA Check ${BA_RESULT_LABELS[res.result]} (${res.bac_mg_per_100ml} mg/100mL): Subject auto-SUSPENDED and gate access revoked.`
+        );
+      } else {
+        setStatusMsg(
+          `BA Check cleared at ${humanGateLabel(res.gate_id)}: 0.00 mg/100mL PASS.`
+        );
+      }
+      setBaNotes("");
+      await loadRegisterOnly();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to record Breathalyzer check"));
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  async function handleInspectRowSubject(row: BreathalyzerCheckLogItem) {
+    if (!onInspectEntity) return;
+    const targetId =
+      row.subject_kind === "IDENTITY"
+        ? row.subject_identity_id
+        : row.subject_visitor_pass_id;
+    if (!targetId) return;
+    setInspectBusyId(row.id);
+    try {
+      const inspected = await fetchInspectedEntity(
+        token,
+        row.subject_kind,
+        targetId
+      );
+      onInspectEntity(inspected);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to inspect BA subject record"));
+    } finally {
+      setInspectBusyId(null);
+    }
+  }
+
+  const passRate = useMemo(() => {
+    if (!registerData || registerData.total_count === 0) return "100%";
+    return `${Math.round((registerData.pass_count / registerData.total_count) * 100)}%`;
+  }, [registerData]);
+
+  const bridgeBadge = edgeHw?.capabilities.adb_ba_enabled
+    ? adbBadgeMeta(
+        adbStatus?.state ?? edgeHw.capabilities.adb_ba_status,
+        adbStatus?.device_serial ?? edgeHw.capabilities.adb_device_serial
+      )
+    : { label: "Server Direct Mode (No Local USB BA Bridge)", variant: "neutral" as const };
+
+  return (
+    <VStack gap={4}>
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
+        <VStack gap={0.5}>
+          <Heading level={2}>
+            Breathalyzer (BA) Machine Control &amp; Register
+          </Heading>
+          <Text type="supporting" color="secondary">
+            Live SC806 / ABA-2380A USB ADB breathalyzer bridge, FRT subject arming, 0.00 mg zero-tolerance logging &amp; station-wide BA register
+          </Text>
+        </VStack>
+        <HStack gap={2} wrap="wrap" vAlign="center">
+          <Badge variant={bridgeBadge.variant} label={bridgeBadge.label} />
+          {edgeHw?.capabilities.adb_ba_enabled && (
+            <Button
+              size="sm"
+              variant="secondary"
+              label="Probe USB BA"
+              onClick={() => void handleProbeUsbBridge()}
+            />
+          )}
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<RefreshIcon width={14} height={14} />}
+            label="Refresh All"
+            isLoading={loading}
+            onClick={() => void loadAll()}
+          />
+        </HStack>
+      </HStack>
+
+      <FeedbackBanner
+        errorMsg={errorMsg}
+        warningMsg={warningMsg}
+        statusMsg={statusMsg}
+        onDismissError={() => setErrorMsg(null)}
+        onDismissWarning={() => setWarningMsg(null)}
+        onDismissStatus={() => setStatusMsg(null)}
+      />
+
+      {/* KPI Command Strip */}
+      <Grid columns={{ minWidth: 210, max: 4 }} gap={3}>
+        <Card padding={3}>
+          <VStack gap={0.5}>
+            <Text type="supporting" color="secondary">
+              Total BA Tests (Filtered)
+            </Text>
+            <Heading level={3}>{registerData?.total_count ?? 0}</Heading>
+            <Text type="supporting" color="secondary">
+              {registerData?.known_analyzer_serials.length ?? 0} alcometer unit(s)
+            </Text>
+          </VStack>
+        </Card>
+        <Card padding={3} variant="muted">
+          <VStack gap={0.5}>
+            <Text type="supporting" color="secondary">
+              0.00 mg Cleared (PASS)
+            </Text>
+            <Heading level={3}>{registerData?.pass_count ?? 0}</Heading>
+            <Badge variant="green" label={`Clearance Rate ${passRate}`} />
+          </VStack>
+        </Card>
+        <Card padding={3} variant="muted">
+          <VStack gap={0.5}>
+            <Text type="supporting" color="secondary">
+              Positive BAC / Refused
+            </Text>
+            <Heading level={3}>
+              {(registerData?.fail_positive_count ?? 0) +
+                (registerData?.refused_count ?? 0)}
+            </Heading>
+            <Text type="supporting" color="secondary">
+              {registerData?.fail_positive_count ?? 0} positive ·{" "}
+              {registerData?.refused_count ?? 0} refused
+            </Text>
+          </VStack>
+        </Card>
+        <Card padding={3} variant="muted">
+          <VStack gap={0.5}>
+            <Text type="supporting" color="secondary">
+              Auto-Suspended / Peak BAC
+            </Text>
+            <Heading level={3}>{registerData?.auto_suspended_count ?? 0}</Heading>
+            <Badge
+              variant={
+                (registerData?.highest_bac_observed ?? 0) > 0 ? "red" : "green"
+              }
+              label={`Peak ${(registerData?.highest_bac_observed ?? 0).toFixed(2)} mg/100mL`}
+            />
+          </VStack>
+        </Card>
+      </Grid>
+
+      {!canRecordTests && (
+        <Banner
+          status="info"
+          collapsible={false}
+          title="Read-Only Command Audit View"
+          description="Only Gate Sentries, Pass Authorizers, and Master Admins can capture live BA readings or log manual breathalyzer outcomes."
+        />
+      )}
+
+      {/* Testing Workstation + Gate Summary */}
+      <Grid columns={{ minWidth: 380, max: 2 }} gap={4}>
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <HStack gap={2} vAlign="center">
+                <BreathalyzerIcon width={18} height={18} />
+                <Heading level={3}>Live BA Machine Console</Heading>
+              </HStack>
+              {armedLabel && (
+                <Badge variant="blue" label={`Armed: ${armedLabel}`} />
+              )}
+            </HStack>
+
+            {edgeHw?.capabilities.adb_ba_enabled && (
+              <Card padding={3} variant="blue">
+                <VStack gap={2}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">
+                        SC806 / ABA-2380A USB ADB Telemetry
+                      </Text>
+                      <Text type="supporting" color="secondary">
+                        {adbStatus?.device_model
+                          ? `${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})`
+                          : "Connected Workstation USB Bridge"}
+                        {adbStatus?.battery_level !== null &&
+                        adbStatus?.battery_level !== undefined
+                          ? ` · Battery ${adbStatus.battery_level}%`
+                          : ""}
+                        {adbStatus?.usb_powered ? " · USB Power" : ""}
+                      </Text>
+                    </VStack>
+                    {canRecordTests && (
+                      <Button
+                        variant="primary"
+                        label="Fetch Live BA Reading via USB (ADB)"
+                        isLoading={adbCaptureBusy}
+                        isDisabled={adbCaptureBusy}
+                        onClick={() => void handleCaptureAdbBa()}
+                      />
+                    )}
+                  </HStack>
+                </VStack>
+              </Card>
+            )}
+
+            <Card padding={3} variant="muted">
+              <VStack gap={2}>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <Text weight="semibold">
+                    Recent FRT Gate Punches — Click to Select &amp; Arm SC806 ({recentPunches.length})
+                  </Text>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    label="Reload Queue"
+                    onClick={() => void loadAll()}
+                  />
+                </HStack>
+                {recentPunches.length === 0 ? (
+                  <Text type="supporting" color="secondary">
+                    No recent FRT punches queued yet. Pick a subject below or scan at an FRT gate terminal.
+                  </Text>
+                ) : (
+                  <HStack gap={1.5} wrap="wrap">
+                    {recentPunches.slice(0, 8).map((punch) => {
+                      const isSel =
+                        baSubjectKind === "IDENTITY" &&
+                        baIdentityId === punch.identity_id;
+                      const label = punch.rank_or_title
+                        ? `${punch.rank_or_title} ${punch.full_name}`
+                        : punch.full_name;
+                      return (
+                        <Button
+                          key={punch.tx_id}
+                          size="sm"
+                          variant={isSel ? "primary" : "secondary"}
+                          label={`${label} (${punch.display_pass_code} · ${humanGateLabel(punch.gate_id)})`}
+                          onClick={() => void handleSelectPunchAndArm(punch)}
+                        />
+                      );
+                    })}
+                  </HStack>
+                )}
+              </VStack>
+            </Card>
+
+            <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+              <Selector
+                placement="below"
+                label="Gate Location"
+                value={baGateId}
+                onChange={setBaGateId}
+                options={STATION_GATES.map((g) => ({
+                  label: humanGateLabel(g),
+                  value: g,
+                }))}
+              />
+              <TextInput
+                label="Alcometer Serial No"
+                value={analyzerSerial}
+                onChange={setAnalyzerSerial}
+                placeholder="BA-ALK-SULUR-01"
+              />
+            </Grid>
+
+            {(registerData?.known_analyzer_serials.length ?? 0) > 0 && (
+              <HStack gap={1.5} wrap="wrap" vAlign="center">
+                <Text type="supporting" color="secondary">
+                  Known Analyzers:
+                </Text>
+                {registerData!.known_analyzer_serials.map((sn) => (
+                  <Button
+                    key={sn}
+                    size="sm"
+                    variant={analyzerSerial === sn ? "primary" : "ghost"}
+                    label={sn}
+                    onClick={() => setAnalyzerSerial(sn)}
+                  />
+                ))}
+              </HStack>
+            )}
+
+            <SegmentedControl
+              label="BA Subject Category"
+              value={baSubjectKind}
+              onChange={(v) =>
+                setBaSubjectKind(v as "IDENTITY" | "VISITOR_PASS")
+              }
+            >
+              <SegmentedControlItem
+                value="IDENTITY"
+                label="Station Pass Holder"
+              />
+              <SegmentedControlItem
+                value="VISITOR_PASS"
+                label="Active Visitor Pass"
+              />
+            </SegmentedControl>
+
+            {baSubjectKind === "IDENTITY" ? (
+              <IdentityPickerField
+                label="Subject Pass Holder"
+                value={baIdentityId}
+                onChange={setBaIdentityId}
+                token={token}
+                searchFirstMode
+                isRequired
+              />
+            ) : (
+              <Selector
+                placement="below"
+                label="Active Visitor Pass"
+                value={baVisitorPassId}
+                onChange={setBaVisitorPassId}
+                options={
+                  activeVisitors.length > 0
+                    ? activeVisitors.map((vp) => ({
+                        label: `${vp.pass_number} · ${vp.visitor_full_name}`,
+                        value: vp.id,
+                      }))
+                    : [{ label: "No active visitor passes", value: "" }]
+                }
+              />
+            )}
+
+            <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+              <NumberInput
+                label="Measured BAC (mg / 100 mL)"
+                value={baBacValue}
+                onChange={setBaBacValue}
+                min={0}
+                max={500}
+                step={0.01}
+                isDisabled={!canRecordTests}
+              />
+              <TextInput
+                label="Sentry Duty Remarks"
+                value={baNotes}
+                onChange={setBaNotes}
+                isOptional
+                isDisabled={!canRecordTests}
+                placeholder="Shift / lane / breathalyzer strip note"
+              />
+            </Grid>
+
+            {canRecordTests && (
+              <HStack gap={2} wrap="wrap">
+                <Button
+                  variant="primary"
+                  label="Log 0.00 PASS (Clear)"
+                  isLoading={submitting}
+                  isDisabled={submitting}
+                  onClick={() => void handleSubmitManualBa("PASS_ZERO_BAC")}
+                />
+                <Button
+                  variant="destructive"
+                  label="Log POSITIVE FAIL (Auto-Suspend)"
+                  isLoading={submitting}
+                  isDisabled={submitting}
+                  onClick={() => void handleSubmitManualBa("FAIL_POSITIVE_BAC")}
+                />
+                <Button
+                  variant="secondary"
+                  label="Log TEST REFUSED (Auto-Suspend)"
+                  isLoading={submitting}
+                  isDisabled={submitting}
+                  onClick={() => void handleSubmitManualBa("REFUSED_TEST")}
+                />
+              </HStack>
+            )}
+
+            {lastBaResult && (
+              <Card padding={3} variant="muted">
+                <VStack gap={2}>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text weight="semibold">Most Recent Recorded Reading</Text>
+                    <Badge
+                      variant={resultBadgeVariant(lastBaResult.result)}
+                      label={BA_RESULT_LABELS[lastBaResult.result]}
+                    />
+                  </HStack>
+                  <MetadataList columns={2}>
+                    <MetadataListItem label="BAC Reading">
+                      {lastBaResult.bac_mg_per_100ml.toFixed(2)} mg/100mL
+                    </MetadataListItem>
+                    <MetadataListItem label="Auto-Suspended">
+                      {lastBaResult.auto_suspended_access ? "YES — LOCKED" : "NO"}
+                    </MetadataListItem>
+                    <MetadataListItem label="Alcometer / Gate">
+                      {lastBaResult.analyzer_serial_no} ·{" "}
+                      {humanGateLabel(lastBaResult.gate_id)}
+                    </MetadataListItem>
+                    <MetadataListItem label="Recorded At (IST)">
+                      {formatIstTimestamp(lastBaResult.checked_at)}
+                    </MetadataListItem>
+                  </MetadataList>
+                </VStack>
+              </Card>
+            )}
+          </VStack>
+        </Card>
+
+        {/* Right column: Gate-by-Gate Breakdown & Station Enforcement SOP */}
+        <VStack gap={4}>
+          <Card padding={4}>
+            <VStack gap={3}>
+              <HStack gap={2} vAlign="center">
+                <ShieldIcon width={18} height={18} />
+                <Heading level={3}>Gate-Wise Breathalyzer Telemetry</Heading>
+              </HStack>
+              <Table
+                hasHover
+                density="compact"
+                emptyState={
+                  <EmptyState
+                    isCompact
+                    title="No BA Checks Recorded Yet"
+                    description="Per-gate totals appear as soon as sentries log tests."
+                  />
+                }
+              >
+                <TableHeader>
+                  <TableRow>
+                    <TableHeaderCell>Gate</TableHeaderCell>
+                    <TableHeaderCell>Total</TableHeaderCell>
+                    <TableHeaderCell>0.00 PASS</TableHeaderCell>
+                    <TableHeaderCell>Positive BAC</TableHeaderCell>
+                    <TableHeaderCell>Refused</TableHeaderCell>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {(registerData?.by_gate ?? []).map((g) => (
+                    <TableRow key={g.gate_id}>
+                      <TableCell>
+                        <Text weight="semibold">
+                          {humanGateLabel(g.gate_id)}
+                        </Text>
+                      </TableCell>
+                      <TableCell>
+                        <Text type="code" hasTabularNumbers>
+                          {g.total_checks}
+                        </Text>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="green" label={String(g.pass_count)} />
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={g.fail_positive_count > 0 ? "red" : "neutral"}
+                          label={String(g.fail_positive_count)}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={g.refused_count > 0 ? "yellow" : "neutral"}
+                          label={String(g.refused_count)}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </VStack>
+          </Card>
+
+          <Card padding={4} variant="muted">
+            <VStack gap={2}>
+              <Heading level={3}>
+                Air Force Station Sulur Zero-Tolerance BA Protocol
+              </Heading>
+              <MetadataList columns={1}>
+                <MetadataListItem label="Permitted BAC Limit">
+                  Strictly 0.00 mg/100mL for entry / driving inside station
+                  perimeter
+                </MetadataListItem>
+                <MetadataListItem label="Automatic Access Suspension">
+                  Any BAC &gt; 0.00 or Test Refusal immediately suspends pass
+                  holder access, cascades suspension to owned vehicles, reclaims
+                  visitor RFID badges, and queues ADMS terminal delete sync
+                </MetadataListItem>
+                <MetadataListItem label="USB Hardware Integration">
+                  SC806 Android bridge pushes live blow readings directly over
+                  adb-reverse into Core Server with forensic audit sealing
+                </MetadataListItem>
+              </MetadataList>
+            </VStack>
+          </Card>
+        </VStack>
+      </Grid>
+
+      {/* Complete Searchable Breathalyzer Register */}
+      <Card padding={4}>
+        <VStack gap={3}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={3}>
+                Station Breathalyzer Register ({registerData?.total_count ?? 0})
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Click any subject to open their full pass/visitor profile, vehicle cascade, and reinstatement controls
+              </Text>
+            </VStack>
+            <Button
+              size="sm"
+              variant="secondary"
+              label="Clear Register Filters"
+              onClick={() => {
+                setRegisterSearch("");
+                setFilterGate("ALL");
+                setFilterResult("ALL");
+                setAutoSuspendedOnly(false);
+              }}
+            />
+          </HStack>
+
+          <Grid columns={{ minWidth: 200, max: 4 }} gap={2}>
+            <TextInput
+              label="Filter BA Register"
+              value={registerSearch}
+              onChange={setRegisterSearch}
+              startIcon={<SearchIcon width={14} height={14} />}
+              placeholder="Name, Pass Code, Analyzer Serial, Sentry..."
+            />
+            <Selector
+              placement="below"
+              label="Gate Filter"
+              value={filterGate}
+              onChange={setFilterGate}
+              options={[
+                { label: "All Station Gates", value: "ALL" },
+                ...STATION_GATES.map((g) => ({
+                  label: humanGateLabel(g),
+                  value: g,
+                })),
+              ]}
+            />
+            <Selector
+              placement="below"
+              label="Outcome Filter"
+              value={filterResult}
+              onChange={setFilterResult}
+              options={[
+                { label: "All Outcomes", value: "ALL" },
+                { label: "0.00 PASS (Cleared)", value: "PASS_ZERO_BAC" },
+                { label: "POSITIVE FAIL (BAC > 0)", value: "FAIL_POSITIVE_BAC" },
+                { label: "TEST REFUSED", value: "REFUSED_TEST" },
+              ]}
+            />
+            <VStack gap={1} vAlign="end">
+              <Switch
+                label="Auto-Suspended Cases Only"
+                value={autoSuspendedOnly}
+                onChange={setAutoSuspendedOnly}
+              />
+            </VStack>
+          </Grid>
+
+          <Table
+            hasHover
+            density="compact"
+            emptyState={
+              <EmptyState
+                isCompact
+                title="No Matching Breathalyzer Records"
+                description="No breathalyzer tests match the selected filters."
+              />
+            }
+          >
+            <TableHeader>
+              <TableRow>
+                <TableHeaderCell>Tested At (IST)</TableHeaderCell>
+                <TableHeaderCell>Subject</TableHeaderCell>
+                <TableHeaderCell>Gate &amp; Analyzer</TableHeaderCell>
+                <TableHeaderCell>BAC (mg/100mL)</TableHeaderCell>
+                <TableHeaderCell>Outcome</TableHeaderCell>
+                <TableHeaderCell>Access Effect</TableHeaderCell>
+                <TableHeaderCell>Conducted By</TableHeaderCell>
+                <TableHeaderCell>Remarks</TableHeaderCell>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {(registerData?.items ?? []).map((row) => (
+                <TableRow key={row.id}>
+                  <TableCell>
+                    <Text type="code" size="sm">
+                      {formatIstTimestamp(row.checked_at)}
+                    </Text>
+                  </TableCell>
+                  <TableCell>
+                    <VStack gap={0.5}>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        isLoading={inspectBusyId === row.id}
+                        label={`${row.subject_rank_or_title ? `${row.subject_rank_or_title} ` : ""}${row.subject_name} (${row.subject_code})`}
+                        onClick={() => void handleInspectRowSubject(row)}
+                      />
+                      <Text type="supporting" color="secondary">
+                        {row.subject_kind === "IDENTITY"
+                          ? "Pass Holder"
+                          : "Visitor Pass"}{" "}
+                        · {row.subject_category_or_zone}
+                      </Text>
+                    </VStack>
+                  </TableCell>
+                  <TableCell>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">
+                        {humanGateLabel(row.gate_id)}
+                      </Text>
+                      <Text type="code" size="sm" color="secondary">
+                        {row.analyzer_serial_no}
+                      </Text>
+                    </VStack>
+                  </TableCell>
+                  <TableCell>
+                    <Badge
+                      variant={row.bac_mg_per_100ml > 0 ? "red" : "green"}
+                      label={row.bac_mg_per_100ml.toFixed(2)}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    <Badge
+                      variant={resultBadgeVariant(row.result)}
+                      label={BA_RESULT_LABELS[row.result]}
+                    />
+                  </TableCell>
+                  <TableCell>
+                    {row.auto_suspended_access ? (
+                      <Badge
+                        variant="red"
+                        label={`SUSPENDED (${row.subject_current_status ?? "REVOKED"})`}
+                      />
+                    ) : (
+                      <Badge variant="neutral" label="No Lockout" />
+                    )}
+                  </TableCell>
+                  <TableCell>
+                    <Text type="code" size="sm">
+                      {row.conducted_by_service_no}
+                    </Text>
+                  </TableCell>
+                  <TableCell>
+                    <Text type="supporting" color="secondary">
+                      {row.notes ?? "—"}
+                    </Text>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </VStack>
+      </Card>
+    </VStack>
+  );
+}

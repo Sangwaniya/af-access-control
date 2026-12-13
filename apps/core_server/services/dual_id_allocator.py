@@ -144,6 +144,114 @@ class DualIdAllocator:
         norm = _normalize_token(echs_or_ppo_no)
         return norm if norm.startswith("ESM-") else f"ESM-{norm}"
 
+    async def allocate_prefixed_non_serving_code(
+        self,
+        session: AsyncSession,
+        *,
+        category: object,
+        org_prefix: str | None = None,
+    ) -> str:
+        """Auto-generate a collision-free alphabetic-prefixed pass ID (e.g. MES-0001).
+
+        Only serving IAF/Defence/Allied/DSC personnel supply their own service number; all
+        other categories receive an auto-assigned ``<ALPHA>-NNNN`` code checked under
+        ``_pin_lock`` against ``IdentityProfile`` and ``SystemOperator`` so collisions are
+        impossible.
+        """
+        import re as _re
+
+        from core_server.models.operator import SystemOperator
+        from shared_contracts.enums import StationCategory
+
+        prefix_map: dict[StationCategory, str] = {
+            StationCategory.MES_WORKER: "MES",
+            StationCategory.PARTNER_AGENCY: "AGN",
+            StationCategory.COMMERCIAL_SHOP_MESS: "SHP",
+            StationCategory.EX_SERVICEMAN: "ESM",
+            StationCategory.SCHOOL_GUARDIAN_STUDENT: "SCH",
+            StationCategory.DOMESTIC_SERVANT: "DOM",
+            StationCategory.QUARTER_GUEST: "GST",
+            StationCategory.FAMILY_DEPENDENT: "DEP",
+        }
+        default_prefix = (
+            prefix_map.get(category, "NSP") if isinstance(category, StationCategory) else "NSP"
+        )
+        prefix = default_prefix
+        if org_prefix:
+            cleaned = _re.sub(r"[^A-Z0-9]", "", _normalize_token(org_prefix))
+            if cleaned and cleaned[0].isalpha() and len(cleaned) >= 2:
+                prefix = cleaned[:8]
+            elif cleaned:
+                prefix = f"{default_prefix}{cleaned}"[:8]
+
+        seq_pattern = _re.compile(rf"^{_re.escape(prefix)}-(\d+)(?:$|\.)")
+        async with self._pin_lock:
+            existing_rows = (
+                await session.execute(
+                    select(
+                        IdentityProfile.display_pass_code,
+                        IdentityProfile.service_or_emp_no,
+                    ).where(
+                        (IdentityProfile.display_pass_code.like(f"{prefix}-%"))
+                        | (IdentityProfile.service_or_emp_no.like(f"{prefix}-%"))
+                    )
+                )
+            ).all()
+            op_rows = (
+                (
+                    await session.execute(
+                        select(SystemOperator.service_no).where(
+                            SystemOperator.service_no.like(f"{prefix}-%")
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+            used_codes: set[str] = set()
+            max_seq = 0
+            for pass_code, emp_no in existing_rows:
+                for token in (pass_code, emp_no):
+                    if not token:
+                        continue
+                    upper = token.upper()
+                    used_codes.add(upper)
+                    match = seq_pattern.match(upper)
+                    if match:
+                        max_seq = max(max_seq, int(match.group(1)))
+            for op_no in op_rows:
+                upper = op_no.upper()
+                used_codes.add(upper)
+                match = seq_pattern.match(upper)
+                if match:
+                    max_seq = max(max_seq, int(match.group(1)))
+
+            seq = max_seq + 1
+            while True:
+                candidate = f"{prefix}-{seq:04d}"
+                if candidate not in used_codes:
+                    exists_identity = (
+                        await session.execute(
+                            select(IdentityProfile.id)
+                            .where(
+                                (IdentityProfile.display_pass_code == candidate)
+                                | (IdentityProfile.service_or_emp_no == candidate)
+                            )
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    exists_op = (
+                        await session.execute(
+                            select(SystemOperator.id)
+                            .where(SystemOperator.service_no == candidate)
+                            .limit(1)
+                        )
+                    ).scalar_one_or_none()
+                    if exists_identity is None and exists_op is None:
+                        return candidate
+                seq += 1
+
     def build_school_student_pass_code(self, school_code: str, student_roll: str) -> str:
         """Build dormant school student display_pass_code SCH-{school_code}-{student_roll}."""
         return f"SCH-{_normalize_token(school_code)}-{_normalize_token(student_roll)}"

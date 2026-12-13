@@ -12,7 +12,11 @@ from core_server.security.auth_rbac import OperatorPrincipal, require_roles
 from core_server.services.audit_service import AuditService
 from core_server.services.transaction_logger import TransactionLogger
 from shared_contracts.enums import PunchDecision, SystemRole
-from shared_contracts.schemas import AuditChainVerifyResponse, GateTransactionResponse
+from shared_contracts.schemas import (
+    AuditChainVerifyResponse,
+    AuditLedgerPageResponse,
+    GateTransactionResponse,
+)
 
 router = APIRouter(prefix="/api/v1/audit", tags=["audit"])
 
@@ -89,3 +93,34 @@ async def list_gate_transactions(
         offset=offset,
     )
     return [GateTransactionResponse.model_validate(row) for row in rows]
+
+
+@router.get("/ledger", response_model=AuditLedgerPageResponse)
+async def list_audit_ledger(
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    category: str | None = None,
+    action_type: str | None = None,
+    actor_service_no: str | None = None,
+    target_type: str | None = None,
+    search: str | None = None,
+    start_time: datetime | None = None,
+    end_time: datetime | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+    offset: Annotated[int, Query(ge=0)] = 0,
+) -> AuditLedgerPageResponse:
+    """Query decrypted meaningful security/admin audit logs (MASTER_ADMIN only)."""
+    del principal
+    return await audit_service.query_ledger(
+        session,
+        category=category,
+        action_type=action_type,
+        actor_service_no=actor_service_no,
+        target_type=target_type,
+        search=search,
+        start_time=start_time,
+        end_time=end_time,
+        limit=limit,
+        offset=offset,
+    )

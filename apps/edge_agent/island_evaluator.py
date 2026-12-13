@@ -504,19 +504,6 @@ class IslandEvaluator:
             )
         )
 
-        if device.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING:
-            if not perms:
-                return PunchDecision.DENIED_GATE_UNAUTHORIZED
-            if bypass_time_window:
-                return None
-            for perm in perms:
-                win = windows_by_code.get(perm.window_code) if perm.window_code else None
-                if perm.window_code is not None and win is None:
-                    continue
-                if _window_permits_punch(win, punch_ist):
-                    return None
-            return PunchDecision.DENIED_TIME_WINDOW
-
         gate_perm = next((p for p in perms if p.gate_id == device.gate_id), None)
         if gate_perm is None:
             is_scramble = (

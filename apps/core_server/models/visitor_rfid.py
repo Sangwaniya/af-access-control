@@ -127,6 +127,12 @@ class VisitorPass(Base):
         nullable=False,
     )
     created_approver_stamp: Mapped[dict[str, Any]] = mapped_column(PortableJSON, nullable=False)
+    form_template_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    custom_metadata: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON,
+        default=dict,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

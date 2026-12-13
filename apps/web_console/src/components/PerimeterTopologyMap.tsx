@@ -9,7 +9,7 @@ import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList"
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
 import type { GateLiveTelemetryItem, LivePresenceSummaryResponse } from "../api/types";
-import { RadarIcon, TvIcon } from "./Icons";
+import { RadarIcon } from "./Icons";
 
 export type MapNodeId =
   | "G1_TRICHY"
@@ -137,14 +137,12 @@ interface PerimeterTopologyMapProps {
   summary: LivePresenceSummaryResponse | null;
   selectedGateFilter: string;
   onSelectGateFilter: (gateId: string) => void;
-  onOpenWall: (gateId: string) => void;
 }
 
 export function PerimeterTopologyMap({
   summary,
   selectedGateFilter,
   onSelectGateFilter,
-  onOpenWall,
 }: PerimeterTopologyMapProps) {
   const [selectedNode, setSelectedNode] = useState<MapNodeId>("G2_MAIN");
   const meta = NODE_META[selectedNode];
@@ -557,15 +555,6 @@ export function PerimeterTopologyMap({
                 onSelectGateFilter(selectedGateFilter === selectedNode ? "" : selectedNode)
               }
             />
-            {meta.isPerimeterGate && selectedNode !== "G1_TRICHY" && (
-              <Button
-                size="sm"
-                variant="secondary"
-                icon={<TvIcon width={14} height={14} />}
-                label="Open 55&quot; Smart TV Wall"
-                onClick={() => onOpenWall(selectedNode)}
-              />
-            )}
           </HStack>
         </VStack>
       </Card>

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal
 from urllib.parse import parse_qsl
 from uuid import UUID, uuid4
@@ -35,6 +35,7 @@ from shared_contracts.schemas import (
     BiometricCredentialSummary,
     CancelRemoteEnrollRequest,
     CancelRemoteEnrollResponse,
+    DeviceQueueLogEntryResponse,
     EdgeDeviceSyncDirective,
     RemoteEnrollStatusResponse,
     TriggerRemoteEnrollRequest,
@@ -45,7 +46,34 @@ _IST_TZ = ZoneInfo("Asia/Kolkata")
 _MAX_ADMS_CMD_ID = 2_147_483_647
 _LARGE_PHOTO_ISOLATION_BYTES = 128_000
 _DEFAULT_MAX_BATCH_BYTES = 1_800_000
-_TERMINAL_FATAL_RETURN_CODES = frozenset({-1, -2, -1004})
+_TERMINAL_FATAL_RETURN_CODES = frozenset({-1, -2, -3, -9, -18, -30, -1001, -1002, -1003, -1004})
+_ADMS_RETURN_CODE_HINTS: dict[int, str] = {
+    -1: "Rejected or cancelled by terminal",
+    -2: "Malformed or unsupported ADMS command",
+    -3: "Terminal storage error or screen busy in device menu",
+    -9: "User PIN or biometric template slot invalid",
+    -18: "Terminal biometric capacity full",
+    -30: "Invalid ADMS command parameter",
+    -1001: "Terminal feature unavailable",
+    -1002: "Not supported by terminal firmware",
+    -1003: "Access control setting disabled on device",
+    -1004: "Command table not supported on this firmware",
+    -15106: "Payload exceeded terminal size limit",
+}
+
+
+def describe_adms_return_code(ret_code: int | None) -> str:
+    """Return a concise operator-friendly description for an ADMS Return code."""
+    if ret_code is None:
+        return "No terminal return code recorded"
+    if ret_code == 0:
+        return "Executed OK (Return=0)"
+    hint = _ADMS_RETURN_CODE_HINTS.get(ret_code)
+    if hint:
+        return f"Return={ret_code} ({hint})"
+    return f"Return={ret_code}"
+
+
 _BIOMETRIC_UPSERT_VERBS = frozenset(
     {
         AdmsCommandVerb.BIODATA_UPSERT,
@@ -274,6 +302,151 @@ class AdmsSyncOrchestrator:
             .values(status=DeviceCommandStatus.SUPERSEDED)
         )
 
+    async def _supersede_pending_enroll_commands(
+        self,
+        session: AsyncSession,
+        *,
+        device_serial: str,
+    ) -> None:
+        await session.execute(
+            update(DeviceCommandQueue)
+            .where(
+                DeviceCommandQueue.device_serial == device_serial.strip().upper(),
+                DeviceCommandQueue.command_verb == AdmsCommandVerb.ENROLL_BIO,
+                DeviceCommandQueue.status.in_(
+                    [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                ),
+            )
+            .values(status=DeviceCommandStatus.SUPERSEDED)
+        )
+
+    async def _extract_operator_biometric_raw_commands(
+        self,
+        session: AsyncSession,
+        operator_id: UUID,
+    ) -> list[tuple[AdmsCommandVerb, str]]:
+        full_cmds = await self._biometric_vault_service.build_operator_adms_commands(
+            session,
+            operator_id,
+            starting_cmd_id=1,
+        )
+        raw_commands: list[tuple[AdmsCommandVerb, str]] = []
+        for full_cmd in full_cmds:
+            raw_body = _strip_cmd_prefix(full_cmd)
+            raw_commands.append((_classify_command_verb(raw_body), raw_body))
+        return raw_commands
+
+    async def _enqueue_operators_for_desk_device(
+        self,
+        session: AsyncSession,
+        *,
+        device_serial: str,
+        now_utc: datetime | None = None,
+    ) -> int:
+        approving_ops = (
+            (
+                await session.execute(
+                    select(SystemOperator).where(
+                        SystemOperator.is_active.is_(True),
+                        SystemOperator.can_approve_passes.is_(True),
+                        SystemOperator.device_pin.is_not(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        queued = 0
+        for op in approving_ops:
+            await self.enqueue_command(
+                session,
+                device_serial=device_serial,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+                raw_body=_format_operator_userinfo_command(op),
+                now_utc=now_utc,
+            )
+            queued += 1
+            for bio_verb, bio_body in await self._extract_operator_biometric_raw_commands(
+                session, op.id
+            ):
+                await self.enqueue_command(
+                    session,
+                    device_serial=device_serial,
+                    identity_id=None,
+                    command_verb=bio_verb,
+                    raw_body=bio_body,
+                    now_utc=now_utc,
+                )
+                queued += 1
+        return queued
+
+    async def sync_operator_to_desk_devices(
+        self,
+        session: AsyncSession,
+        operator_id: UUID,
+        *,
+        exclude_serial: str | None = None,
+    ) -> int:
+        """Push Verifying Officer USERINFO and biometric templates to enabled desk FRTs."""
+        operator = (
+            await session.execute(
+                select(SystemOperator).where(SystemOperator.id == operator_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if (
+            operator is None
+            or not operator.is_active
+            or not operator.can_approve_passes
+            or operator.device_pin is None
+        ):
+            return 0
+
+        desk_devices = (
+            (
+                await session.execute(
+                    select(DeviceRecord).where(
+                        DeviceRecord.is_enabled.is_(True),
+                        DeviceRecord.operational_mode.in_(
+                            [
+                                DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                                DeviceOperationalMode.ENROLLMENT_DESK,
+                            ]
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not desk_devices:
+            return 0
+
+        bio_commands = await self._extract_operator_biometric_raw_commands(session, operator.id)
+        exclude_norm = exclude_serial.strip().upper() if exclude_serial else None
+        queued = 0
+        for dev in desk_devices:
+            if exclude_norm and dev.serial_number == exclude_norm:
+                continue
+            await self.enqueue_command(
+                session,
+                device_serial=dev.serial_number,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+                raw_body=_format_operator_userinfo_command(operator),
+            )
+            queued += 1
+            for bio_verb, bio_body in bio_commands:
+                await self.enqueue_command(
+                    session,
+                    device_serial=dev.serial_number,
+                    identity_id=None,
+                    command_verb=bio_verb,
+                    raw_body=bio_body,
+                )
+                queued += 1
+        return queued
+
     async def _extract_biometric_raw_commands(
         self,
         session: AsyncSession,
@@ -346,13 +519,7 @@ class AdmsSyncOrchestrator:
             .order_by(DeviceRecord.gate_id.asc(), DeviceRecord.serial_number.asc())
         )
         devices = list((await session.execute(stmt)).scalars().all())
-        handhelds = [
-            d for d in devices if d.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING
-        ]
-        gate_devices = [
-            d for d in devices if d.operational_mode is not DeviceOperationalMode.HANDHELD_ROAMING
-        ]
-        return (gate_devices, handhelds)
+        return (devices, [])
 
     async def _gates_with_active_prior_userinfo(
         self,
@@ -364,7 +531,11 @@ class AdmsSyncOrchestrator:
         bidir_serials = [
             d.serial_number
             for d in gate_devices
-            if d.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
+            if d.operational_mode
+            in {
+                DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                DeviceOperationalMode.HANDHELD_ROAMING,
+            }
         ]
         if not bidir_serials:
             return set()
@@ -644,10 +815,7 @@ class AdmsSyncOrchestrator:
             )
             .order_by(IdentityProfile.device_pin.asc())
         )
-        if (
-            not include_all_active_station_users
-            and device.operational_mode is not DeviceOperationalMode.HANDHELD_ROAMING
-        ):
+        if not include_all_active_station_users:
             stmt = stmt.where(IdentityGatePermission.gate_id == device.gate_id)
 
         raw_identities = (await session.execute(stmt)).scalars().all()
@@ -669,6 +837,15 @@ class AdmsSyncOrchestrator:
             )
             queued_count += len(rows)
 
+        if device.operational_mode in {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            queued_count += await self._enqueue_operators_for_desk_device(
+                session,
+                device_serial=device.serial_number,
+            )
+
         await self._audit_service.record_event(
             session,
             actor_id=actor.id,
@@ -688,6 +865,191 @@ class AdmsSyncOrchestrator:
         )
         await session.flush()
         return queued_count
+
+    async def sync_device_for_gate_or_role_change(
+        self,
+        session: AsyncSession,
+        device: DeviceRecord,
+        *,
+        previous_gate_id: str | None,
+        previous_mode: DeviceOperationalMode | None,
+        actor: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord | None = None,
+        mark_sync_barrier: bool = True,
+    ) -> int:
+        """Purge unauthorized users and queue authorized users when a terminal changes gate/role."""
+        norm_serial = device.serial_number.strip().upper()
+        now_utc = datetime.now(UTC)
+
+        await session.execute(
+            update(DeviceCommandQueue)
+            .where(
+                DeviceCommandQueue.device_serial == norm_serial,
+                DeviceCommandQueue.status == DeviceCommandStatus.PENDING,
+                DeviceCommandQueue.command_verb.in_(_ALL_IDENTITY_SYNC_VERBS),
+            )
+            .values(status=DeviceCommandStatus.SUPERSEDED)
+        )
+
+        desired_identities: list[IdentityProfile] = []
+        if device.is_enabled and device.operational_mode not in {
+            DeviceOperationalMode.DORMANT_STANDBY,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }:
+            today_ist = now_utc.astimezone(_IST_TZ).date()
+            stmt = (
+                select(IdentityProfile)
+                .join(
+                    IdentityGatePermission,
+                    IdentityGatePermission.identity_id == IdentityProfile.id,
+                )
+                .where(
+                    IdentityProfile.status == IdentityStatus.ACTIVE,
+                    IdentityProfile.valid_until >= today_ist,
+                    IdentityProfile.device_pin.is_not(None),
+                    IdentityGatePermission.is_allowed.is_(True),
+                    IdentityGatePermission.gate_id == device.gate_id,
+                )
+                .order_by(IdentityProfile.device_pin.asc())
+            )
+            seen_ids: set[UUID] = set()
+            for row in (await session.execute(stmt)).scalars().all():
+                if row.id not in seen_ids:
+                    seen_ids.add(row.id)
+                    desired_identities.append(row)
+
+        desired_ids = {identity.id for identity in desired_identities}
+
+        prior_queued_ids = set(
+            (
+                await session.execute(
+                    select(DeviceCommandQueue.identity_id).where(
+                        DeviceCommandQueue.device_serial == norm_serial,
+                        DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_UPSERT,
+                        DeviceCommandQueue.status != DeviceCommandStatus.SUPERSEDED,
+                        DeviceCommandQueue.identity_id.is_not(None),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        old_gate_ids: set[UUID] = set()
+        if previous_gate_id is not None and previous_gate_id != device.gate_id:
+            old_gate_ids = set(
+                (
+                    await session.execute(
+                        select(IdentityGatePermission.identity_id).where(
+                            IdentityGatePermission.gate_id == previous_gate_id,
+                            IdentityGatePermission.is_allowed.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+
+        delete_target_ids = {
+            uid
+            for uid in (*prior_queued_ids, *old_gate_ids)
+            if uid is not None and uid not in desired_ids
+        }
+        queued_deletes = 0
+        if delete_target_ids:
+            to_delete = (
+                (
+                    await session.execute(
+                        select(IdentityProfile)
+                        .where(
+                            IdentityProfile.id.in_(delete_target_ids),
+                            IdentityProfile.device_pin.is_not(None),
+                        )
+                        .order_by(IdentityProfile.device_pin.asc())
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for identity in to_delete:
+                delete_body = _strip_cmd_prefix(identity.to_adms_delete_userinfo_command(1))
+                await self.enqueue_command(
+                    session,
+                    device_serial=norm_serial,
+                    identity_id=identity.id,
+                    command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                    raw_body=delete_body,
+                    now_utc=now_utc,
+                )
+                queued_deletes += 1
+
+        desk_modes = {
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        }
+        if previous_mode in desk_modes and device.operational_mode not in desk_modes:
+            ops = (
+                (
+                    await session.execute(
+                        select(SystemOperator).where(SystemOperator.device_pin.is_not(None))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for op in ops:
+                await self.enqueue_command(
+                    session,
+                    device_serial=norm_serial,
+                    identity_id=None,
+                    command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                    raw_body=f"DATA DELETE USERINFO\tPIN={op.device_pin}",
+                    now_utc=now_utc,
+                )
+                queued_deletes += 1
+
+        queued_upserts = 0
+        for identity in desired_identities:
+            bio_commands = await self._extract_biometric_raw_commands(session, identity.id)
+            rows = await self._enqueue_identity_upsert_for_device(
+                session,
+                device_serial=norm_serial,
+                identity=identity,
+                bio_commands=bio_commands,
+            )
+            queued_upserts += len(rows)
+
+        if device.is_enabled and device.operational_mode in desk_modes:
+            queued_upserts += await self._enqueue_operators_for_desk_device(
+                session,
+                device_serial=norm_serial,
+                now_utc=now_utc,
+            )
+
+        total_queued = queued_deletes + queued_upserts
+        device.sync_pending_gate_purge = bool(mark_sync_barrier and total_queued > 0)
+        device.sync_updated_at = now_utc
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="ADMS_DEVICE_GATE_ROLE_RESYNC",
+            target_type="devices",
+            target_id=norm_serial,
+            after_state={
+                "previous_gate_id": previous_gate_id,
+                "new_gate_id": device.gate_id,
+                "previous_mode": previous_mode.value if previous_mode is not None else None,
+                "new_mode": device.operational_mode.value,
+                "queued_deletes": queued_deletes,
+                "queued_upserts": queued_upserts,
+                "sync_pending_gate_purge": device.sync_pending_gate_purge,
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.flush()
+        return total_queued
 
     async def purge_all_users_from_device(
         self,
@@ -825,6 +1187,10 @@ class AdmsSyncOrchestrator:
                 f"{identity.display_pass_code}"
             )
 
+        await self._supersede_pending_enroll_commands(
+            session,
+            device_serial=device.serial_number,
+        )
         userinfo_row = await self.enqueue_command(
             session,
             device_serial=device.serial_number,
@@ -847,6 +1213,7 @@ class AdmsSyncOrchestrator:
             identity_id=identity.id,
             command_verb=AdmsCommandVerb.ENROLL_BIO,
             raw_body=enroll_body,
+            max_attempts=1,
         )
 
         await self._audit_service.record_event(
@@ -913,6 +1280,10 @@ class AdmsSyncOrchestrator:
                 f"Operator {operator.service_no} has no allocated desk FRT PIN"
             )
 
+        await self._supersede_pending_enroll_commands(
+            session,
+            device_serial=device.serial_number,
+        )
         userinfo_row = await self.enqueue_command(
             session,
             device_serial=device.serial_number,
@@ -935,6 +1306,7 @@ class AdmsSyncOrchestrator:
             identity_id=None,
             command_verb=AdmsCommandVerb.ENROLL_BIO,
             raw_body=enroll_body,
+            max_attempts=1,
         )
         await self._audit_service.record_event(
             session,
@@ -1086,6 +1458,7 @@ class AdmsSyncOrchestrator:
                 identity_id=request.identity_id,
                 command_verb=AdmsCommandVerb.RAW_ADMIN,
                 raw_body=f"CANCEL_ENROLL\tPIN={target_pin}",
+                max_attempts=1,
             )
             cancel_cmd_id = cancel_row.cmd_id
 
@@ -1230,12 +1603,40 @@ class AdmsSyncOrchestrator:
             q_stmt = q_stmt.where(DeviceCommandQueue.identity_id == q_identity_filter)
         else:
             q_stmt = q_stmt.where(DeviceCommandQueue.identity_id.is_(None))
+        if since_utc is not None:
+            q_stmt = q_stmt.where(
+                DeviceCommandQueue.queued_at >= (since_utc - timedelta(seconds=5))
+            )
         latest_cmd = (
             await session.execute(q_stmt.order_by(DeviceCommandQueue.cmd_id.desc()).limit(1))
         ).scalar_one_or_none()
         last_error: str | None = None
-        if latest_cmd is not None and latest_cmd.status is DeviceCommandStatus.FAILED_TERMINAL:
-            last_error = f"Terminal returned code {latest_cmd.last_return_code}"
+        if latest_cmd is not None and (
+            latest_cmd.status is DeviceCommandStatus.FAILED_TERMINAL
+            or (latest_cmd.last_return_code is not None and latest_cmd.last_return_code < 0)
+        ):
+            code_desc = describe_adms_return_code(latest_cmd.last_return_code)
+            is_face_enroll = False
+            try:
+                body = self._vault.decrypt_str(
+                    latest_cmd.payload_encrypted,
+                    aad_context=build_adms_queue_aad_context(
+                        latest_cmd.device_serial,
+                        latest_cmd.command_uid,
+                    ),
+                )
+                is_face_enroll = "TYPE=9" in body.upper()
+            except Exception:
+                is_face_enroll = False
+            if is_face_enroll and device_pin is not None:
+                last_error = (
+                    f"{code_desc} — FRT firmware rejected remote Face trigger. "
+                    f"Enroll Face directly on the FRT touchscreen "
+                    f"(M/OK → User Mgt → PIN {device_pin} → Face); "
+                    "captured templates sync here automatically."
+                )
+            else:
+                last_error = f"Terminal rejected enrollment: {code_desc}"
 
         return RemoteEnrollStatusResponse(
             serial_number=device.serial_number,
@@ -1426,4 +1827,115 @@ class AdmsSyncOrchestrator:
             processed += 1
 
         await session.flush()
+
+        if processed > 0:
+            remaining_sync = (
+                await session.execute(
+                    select(DeviceCommandQueue.cmd_id)
+                    .where(
+                        DeviceCommandQueue.device_serial == norm_serial,
+                        DeviceCommandQueue.command_verb.in_(_ALL_IDENTITY_SYNC_VERBS),
+                        DeviceCommandQueue.status.in_(
+                            [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                        ),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if remaining_sync is None:
+                device = (
+                    await session.execute(
+                        select(DeviceRecord)
+                        .where(DeviceRecord.serial_number == norm_serial)
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if device is not None and device.sync_pending_gate_purge:
+                    device.sync_pending_gate_purge = False
+                    device.sync_updated_at = effective_now
+                    await session.flush()
+
         return processed
+
+    async def get_device_queue_logs(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        *,
+        limit: int = 25,
+    ) -> list[DeviceQueueLogEntryResponse]:
+        """Return sanitized recent ADMS command queue entries for a hardware terminal."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord.serial_number)
+                .where(DeviceRecord.serial_number == norm_serial)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+
+        rows = (
+            (
+                await session.execute(
+                    select(DeviceCommandQueue)
+                    .where(DeviceCommandQueue.device_serial == norm_serial)
+                    .order_by(DeviceCommandQueue.cmd_id.desc())
+                    .limit(limit)
+                )
+            )
+            .scalars()
+            .all()
+        )
+        entries: list[DeviceQueueLogEntryResponse] = []
+        for row in rows:
+            error_detail: str | None = None
+            if row.status is DeviceCommandStatus.FAILED_TERMINAL or (
+                row.last_return_code is not None and row.last_return_code < 0
+            ):
+                error_detail = describe_adms_return_code(row.last_return_code)
+            entries.append(
+                DeviceQueueLogEntryResponse(
+                    cmd_id=row.cmd_id,
+                    device_serial=row.device_serial,
+                    command_verb=row.command_verb.value,
+                    status=row.status.value,
+                    attempt_count=row.attempt_count,
+                    max_attempts=row.max_attempts,
+                    last_return_code=row.last_return_code,
+                    error_detail=error_detail,
+                    queued_at=_ensure_aware_utc(row.queued_at),
+                    sent_at=_ensure_aware_utc_opt(row.sent_at),
+                    acked_at=_ensure_aware_utc_opt(row.acked_at),
+                )
+            )
+        return entries
+
+    async def clear_failed_device_queue(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+    ) -> int:
+        """Mark terminal FAILED_TERMINAL queue rows SUPERSEDED after operator review."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord.serial_number)
+                .where(DeviceRecord.serial_number == norm_serial)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+
+        res = await session.execute(
+            update(DeviceCommandQueue)
+            .where(
+                DeviceCommandQueue.device_serial == norm_serial,
+                DeviceCommandQueue.status == DeviceCommandStatus.FAILED_TERMINAL,
+            )
+            .values(status=DeviceCommandStatus.SUPERSEDED)
+        )
+        await session.flush()
+        return int(getattr(res, "rowcount", 0) or 0)

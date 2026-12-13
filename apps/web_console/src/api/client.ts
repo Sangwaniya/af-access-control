@@ -285,17 +285,55 @@ export function formatIstTimestamp(isoStr: string | null | undefined): string {
     return isoStr;
   }
   try {
-    return new Intl.DateTimeFormat("en-IN", {
-      timeZone: "Asia/Kolkata",
-      year: "numeric",
-      month: "short",
-      day: "2-digit",
-      hour: "2-digit",
-      minute: "2-digit",
-      second: "2-digit",
-      hour12: false,
-    }).format(date) + " IST";
+    return (
+      new Intl.DateTimeFormat("en-IN", {
+        timeZone: "Asia/Kolkata",
+        year: "numeric",
+        month: "short",
+        day: "2-digit",
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: false,
+        hourCycle: "h23",
+      }).format(date) + " IST"
+    );
   } catch {
     return date.toISOString();
   }
+}
+
+export function formatValidityWindow24h(
+  validFrom: string,
+  validFromTime: string | null | undefined,
+  validUntil: string,
+  validUntilTime: string | null | undefined
+): string {
+  const fromTime = (validFromTime ?? "00:00").slice(0, 5);
+  const untilTime = (validUntilTime ?? "23:59").slice(0, 5);
+  return `${validFrom} ${fromTime} → ${validUntil} ${untilTime}`;
+}
+
+export async function fileToBase64(file: File): Promise<string> {
+  const buf = await file.arrayBuffer();
+  const bytes = new Uint8Array(buf);
+  let binary = "";
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+export function triggerJsonDownload(filename: string, payload: unknown): void {
+  const jsonText = JSON.stringify(payload, null, 2);
+  const blob = new Blob([jsonText], { type: "application/json" });
+  const objectUrl = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = objectUrl;
+  link.download = filename;
+  document.body.appendChild(link);
+  link.click();
+  document.body.removeChild(link);
+  URL.revokeObjectURL(objectUrl);
 }

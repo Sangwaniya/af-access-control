@@ -7,16 +7,20 @@ import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
 from core_server.models.audit_ledger import GENESIS_PREV_HASH, ForensicAuditLedger
 from core_server.security.crypto_vault import CryptoVault, VaultIntegrityError
-from shared_contracts.schemas import ApproverStampRecord
+from shared_contracts.schemas import (
+    ApproverStampRecord,
+    AuditLedgerEntryResponse,
+    AuditLedgerPageResponse,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -259,4 +263,176 @@ class AuditService:
             checked_count=checked_count,
             corrupted_seq_no=None,
             latest_entry_hash=latest_hash,
+        )
+
+    def _decrypt_state_dict(
+        self,
+        ciphertext: str | None,
+        *,
+        aad_context: str,
+    ) -> dict[str, Any] | None:
+        if ciphertext is None:
+            return None
+        try:
+            raw_json = self._vault.decrypt_str(ciphertext, aad_context=aad_context)
+            parsed = json.loads(raw_json)
+            if isinstance(parsed, dict):
+                return cast("dict[str, Any]", scrub_value(parsed))
+            return cast("dict[str, Any]", scrub_value({"value": parsed}))
+        except (VaultIntegrityError, ValueError):
+            return {"_decrypt_error": "UNABLE_TO_DECRYPT"}
+
+    async def query_ledger(
+        self,
+        session: AsyncSession,
+        *,
+        category: str | None = None,
+        action_type: str | None = None,
+        actor_service_no: str | None = None,
+        target_type: str | None = None,
+        search: str | None = None,
+        start_time: datetime | None = None,
+        end_time: datetime | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> AuditLedgerPageResponse:
+        """Query forensic_audit_ledger with filters and decrypt before/after state safely."""
+        filters: list[Any] = []
+        if action_type and action_type.strip():
+            filters.append(ForensicAuditLedger.action_type == action_type.strip().upper())
+        if actor_service_no and actor_service_no.strip():
+            filters.append(
+                ForensicAuditLedger.actor_service_no.ilike(f"%{actor_service_no.strip()}%")
+            )
+        if target_type and target_type.strip():
+            filters.append(ForensicAuditLedger.target_type == target_type.strip().lower())
+        if start_time is not None:
+            ts_start = (
+                start_time.replace(tzinfo=UTC)
+                if start_time.tzinfo is None
+                else start_time.astimezone(UTC)
+            )
+            filters.append(ForensicAuditLedger.recorded_at >= ts_start)
+        if end_time is not None:
+            ts_end = (
+                end_time.replace(tzinfo=UTC)
+                if end_time.tzinfo is None
+                else end_time.astimezone(UTC)
+            )
+            filters.append(ForensicAuditLedger.recorded_at <= ts_end)
+
+        if category and category.strip().upper() != "ALL":
+            cat = category.strip().upper()
+            if cat == "AUTH":
+                filters.append(
+                    or_(
+                        ForensicAuditLedger.action_type.like("OPERATOR_%"),
+                        ForensicAuditLedger.action_type.like("%LOGIN%"),
+                        ForensicAuditLedger.action_type.like("%TICKET%"),
+                    )
+                )
+            elif cat == "DEVICES":
+                filters.append(
+                    or_(
+                        ForensicAuditLedger.target_type.in_(
+                            ["devices", "pending_adms_devices", "workstation_nodes"]
+                        ),
+                        ForensicAuditLedger.action_type.like("DEVICE_%"),
+                        ForensicAuditLedger.action_type.like("WORKSTATION_%"),
+                        ForensicAuditLedger.action_type.like("ADMS_DEVICE_%"),
+                        ForensicAuditLedger.action_type.like("HARDWARE_%"),
+                    )
+                )
+            elif cat == "SECURITY_POLICY":
+                filters.append(
+                    or_(
+                        ForensicAuditLedger.action_type.like("%SPOOF%"),
+                        ForensicAuditLedger.action_type.like("%POLICY%"),
+                        ForensicAuditLedger.action_type.like("%RULE%"),
+                        ForensicAuditLedger.action_type.like("%RELEASE%"),
+                        ForensicAuditLedger.action_type.like("%BACKUP%"),
+                        ForensicAuditLedger.action_type.like("%TARANG%"),
+                        ForensicAuditLedger.action_type.like("%ALERT%"),
+                    )
+                )
+            elif cat == "IDENTITIES":
+                filters.append(
+                    or_(
+                        ForensicAuditLedger.target_type.like("identit%"),
+                        ForensicAuditLedger.target_type.like("vehicle%"),
+                        ForensicAuditLedger.target_type.like("visitor%"),
+                        ForensicAuditLedger.target_type.like("breathalyzer%"),
+                    )
+                )
+
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            filters.append(
+                or_(
+                    ForensicAuditLedger.action_type.ilike(term),
+                    ForensicAuditLedger.actor_service_no.ilike(term),
+                    ForensicAuditLedger.actor_role.ilike(term),
+                    ForensicAuditLedger.target_type.ilike(term),
+                    ForensicAuditLedger.target_id.ilike(term),
+                )
+            )
+
+        count_stmt = select(func.count(ForensicAuditLedger.seq_no))
+        data_stmt = select(ForensicAuditLedger)
+        if filters:
+            count_stmt = count_stmt.where(*filters)
+            data_stmt = data_stmt.where(*filters)
+
+        total_count = int((await session.execute(count_stmt)).scalar_one() or 0)
+        rows = (
+            (
+                await session.execute(
+                    data_stmt.order_by(ForensicAuditLedger.seq_no.desc())
+                    .limit(limit)
+                    .offset(offset)
+                )
+            )
+            .scalars()
+            .all()
+        )
+
+        entries: list[AuditLedgerEntryResponse] = []
+        for row in rows:
+            recorded_utc = (
+                row.recorded_at.replace(tzinfo=UTC)
+                if row.recorded_at.tzinfo is None
+                else row.recorded_at.astimezone(UTC)
+            )
+            entries.append(
+                AuditLedgerEntryResponse(
+                    id=row.audit_id,
+                    seq_no=row.seq_no,
+                    created_at=recorded_utc,
+                    actor_type=row.actor_role,
+                    actor_id=row.actor_service_no,
+                    action_type=row.action_type,
+                    target_type=row.target_type,
+                    target_id=row.target_id,
+                    before_state=self._decrypt_state_dict(
+                        row.before_encrypted,
+                        aad_context=f"audit:{row.target_type}:{row.target_id}:before",
+                    ),
+                    after_state=self._decrypt_state_dict(
+                        row.after_encrypted,
+                        aad_context=f"audit:{row.target_type}:{row.target_id}:after",
+                    ),
+                    approver_stamp=(
+                        cast("dict[str, Any]", scrub_value(row.approver_stamp_json))
+                        if isinstance(row.approver_stamp_json, dict)
+                        else None
+                    ),
+                    entry_hash=row.entry_hash,
+                )
+            )
+
+        return AuditLedgerPageResponse(
+            items=entries,
+            total_count=total_count,
+            limit=limit,
+            offset=offset,
         )

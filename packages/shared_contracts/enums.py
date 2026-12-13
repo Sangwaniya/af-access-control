@@ -357,6 +357,44 @@ class CustomFieldType(StrEnum):
     SELECT_ENUM = "SELECT_ENUM"
 
 
+class FormTargetScope(StrEnum):
+    """Base application forms customizable by the Super Admin Form Builder Studio."""
+
+    PASS_MASTER_PERSONNEL = "PASS_MASTER_PERSONNEL"  # noqa: S105
+    PASS_DEPENDENT_FAMILY = "PASS_DEPENDENT_FAMILY"  # noqa: S105
+    PASS_DOMESTIC_AND_GUEST = "PASS_DOMESTIC_AND_GUEST"  # noqa: S105
+    PASS_CONTRACTOR_INSTITUTIONAL = "PASS_CONTRACTOR_INSTITUTIONAL"  # noqa: S105
+    PASS_SCHOOL_AND_VETERAN = "PASS_SCHOOL_AND_VETERAN"  # noqa: S105
+    VEHICLE_ENROLLMENT = "VEHICLE_ENROLLMENT"
+    VISITOR_PASS = "VISITOR_PASS"  # noqa: S105
+    OPERATOR_REGISTRATION = "OPERATOR_REGISTRATION"
+
+
+class FormFieldInputType(StrEnum):
+    """Supported field input types in the Super Admin dynamic Form Builder."""
+
+    TEXT = "TEXT"
+    ALPHABETIC = "ALPHABETIC"
+    ALPHANUMERIC = "ALPHANUMERIC"
+    NUMBER_INT = "NUMBER_INT"
+    NUMBER_DECIMAL = "NUMBER_DECIMAL"
+    DATE = "DATE"
+    TIME = "TIME"
+    DATETIME = "DATETIME"
+    PHONE = "PHONE"
+    BOOLEAN = "BOOLEAN"
+    DROPDOWN = "DROPDOWN"
+    FILE_UPLOAD = "FILE_UPLOAD"
+    CAMERA_CAPTURE = "CAMERA_CAPTURE"
+
+
+class FormFieldSource(StrEnum):
+    """Origin of a form field inside a customizable template."""
+
+    BUILTIN = "BUILTIN"
+    CUSTOM = "CUSTOM"
+
+
 class RuleTargetScope(StrEnum):
     """Gate enforcement pipeline targeted by a no-code CustomAccessRule."""
 
@@ -438,6 +476,39 @@ class EdgeHardwareEventKind(StrEnum):
     ADB_BA_CHECK_CAPTURED = "ADB_BA_CHECK_CAPTURED"
     EDGE_ANPR_DETECTED = "EDGE_ANPR_DETECTED"
     HEARTBEAT = "HEARTBEAT"
+
+
+class ReleaseRolloutStatus(StrEnum):
+    """Lifecycle states of a cryptographically signed .afspkg station release."""
+
+    STAGED_VERIFIED = "STAGED_VERIFIED"
+    ACTIVE_LIVE = "ACTIVE_LIVE"
+    ROLLED_BACK = "ROLLED_BACK"
+    FAILED_SMOKE_GATE = "FAILED_SMOKE_GATE"
+    SUPERSEDED_PREVIOUS = "SUPERSEDED_PREVIOUS"
+
+
+class WorkstationRole(StrEnum):
+    """Operational role assigned to a registered Ubuntu gate/counter workstation."""
+
+    PASS_SECTION_WORKSTATION = "PASS_SECTION_WORKSTATION"  # noqa: S105
+    MAIN_GATE_WORKSTATION = "MAIN_GATE_WORKSTATION"
+    TECH_GATE_WORKSTATION = "TECH_GATE_WORKSTATION"
+    DATA_FEEDING_WORKSTATION = "DATA_FEEDING_WORKSTATION"
+
+
+class UniversalSearchCategory(StrEnum):
+    """Searchable domain scopes across station records, form schemas, hardware, and logs."""
+
+    IDENTITY = "IDENTITY"
+    VEHICLE = "VEHICLE"
+    VISITOR_PASS = "VISITOR_PASS"  # noqa: S105
+    FORM_TEMPLATE = "FORM_TEMPLATE"
+    FORM_FIELD = "FORM_FIELD"
+    BA_CHECK = "BA_CHECK"
+    DEVICE = "DEVICE"
+    OPERATOR = "OPERATOR"
+    AUDIT_EVENT = "AUDIT_EVENT"
 
 
 MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategory]]] = {

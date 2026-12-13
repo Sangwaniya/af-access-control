@@ -84,7 +84,6 @@ STATION_GATES: tuple[str, ...] = (
     "G5_TECH",
     "G6_WELFARE",
     "G7_TARANG",
-    "QRT_HANDHELD",
 )
 
 _DEFAULT_ROLE_ALLOWED: dict[SystemRole, frozenset[RoleCapabilityKey]] = {

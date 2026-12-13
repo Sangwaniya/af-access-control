@@ -17,6 +17,13 @@ http://:80 {
 	}
 }
 
+http://:88 {
+	@adms_iclock_88 path /iclock/*
+	handle @adms_iclock_88 {
+		reverse_proxy afs-core:8000
+	}
+}
+
 https://:443 {
 	tls internal {
 		protocols tls1.3

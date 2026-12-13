@@ -171,10 +171,18 @@ _STATION_BLUEPRINT: tuple[_TopologySlot, ...] = (
         LaneType.FOUR_WHEELER,
         DeviceOperationalMode.DORMANT_STANDBY,
     ),
-    # QRT_HANDHELD (12 units)
+    # Gate-Assigned QRT Roaming Handhelds (12 units distributed across G1-G7 perimeter gates)
     *(
         (
-            "QRT_HANDHELD",
+            (
+                "G5_TECH",
+                "G2_MAIN",
+                "G1_TRICHY",
+                "G3_KADAMPADI",
+                "G4_KV_SCHOOL",
+                "G6_WELFARE",
+                "G7_TARANG",
+            )[(idx - 1) % 7],
             f"DSC QRT Handheld {idx:02d}",
             LaneType.QRT_MOBILE,
             DeviceOperationalMode.HANDHELD_ROAMING,

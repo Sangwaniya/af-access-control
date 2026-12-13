@@ -1,6 +1,6 @@
 """360-degree identity enrollment, Pass Gate auto-IN, lineage, and gate-access endpoints."""
 
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
@@ -33,6 +33,13 @@ from core_server.services.policy_governance_service import (
     PolicyGovernanceService,
     capability_for_enrollment_module,
 )
+from core_server.services.vehicle_service import (
+    InvalidPlateFormatError,
+    VehicleConflictError,
+    VehicleNotFoundError,
+    VehicleService,
+    VehicleValidationError,
+)
 from shared_contracts.enums import (
     EnrollmentModule,
     IdentityStatus,
@@ -53,8 +60,11 @@ from shared_contracts.schemas import (
     IdentityDocumentUploadRequest,
     IdentityEnrollRequest,
     IdentityRenewRequest,
+    IdentityUpdateRequest,
+    LinkSpouseRequest,
     SchoolEnrollRequest,
     SchoolEnrollResponse,
+    VehicleEnrollRequest,
 )
 
 router = APIRouter(prefix="/api/v1/identities", tags=["identities"])
@@ -80,6 +90,13 @@ def _get_policy_service(request: Request) -> PolicyGovernanceService | None:
     return cast(
         PolicyGovernanceService | None,
         getattr(request.app.state, "policy_governance_service", None),
+    )
+
+
+def _get_vehicle_service(request: Request) -> VehicleService | None:
+    return cast(
+        VehicleService | None,
+        getattr(request.app.state, "vehicle_service", None),
     )
 
 
@@ -131,6 +148,12 @@ def _translate_identity_error(exc: Exception) -> HTTPException:
         return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
     if isinstance(exc, IdentityValidationError):
         return HTTPException(status_code=422, detail=str(exc))
+    if isinstance(exc, VehicleNotFoundError):
+        return HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail=str(exc))
+    if isinstance(exc, VehicleConflictError):
+        return HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc))
+    if isinstance(exc, (InvalidPlateFormatError, VehicleValidationError)):
+        return HTTPException(status_code=422, detail=str(exc))
     raise exc
 
 
@@ -152,32 +175,67 @@ async def enroll_identity(
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
     adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
     policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
+    vehicle_service: Annotated[VehicleService | None, Depends(_get_vehicle_service)],
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
-    """Enroll an identity across any of the 5 consolidated modules under biometric approval."""
+    """Enroll an identity and any attached vehicles atomically under biometric approval."""
     await _assert_capability_or_403(
         session,
         policy_service,
         principal=principal,
         capability_key=capability_for_enrollment_module(payload.enrollment_module),
     )
+    if payload.attached_vehicles:
+        await _assert_capability_or_403(
+            session,
+            policy_service,
+            principal=principal,
+            capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
+        )
+        if vehicle_service is None:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail="Vehicle service is unavailable for combined pass + vehicle enrollment",
+            )
     approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    has_attached = bool(payload.attached_vehicles)
     try:
         result = await identity_service.enroll_identity(
             session,
             payload=payload,
             principal=principal,
             approver_stamp=approver_stamp,
+            commit=not has_attached,
         )
+        if has_attached and vehicle_service is not None:
+            for attached in payload.attached_vehicles:
+                veh_req = VehicleEnrollRequest(
+                    owner_identity_id=result.id,
+                    **attached.model_dump(),
+                )
+                await vehicle_service.enroll_vehicle(
+                    session,
+                    payload=veh_req,
+                    principal=principal,
+                    approver_stamp=approver_stamp,
+                    commit=False,
+                )
     except (
         PermissionError,
         IdentityNotFoundError,
         IdentityConflictError,
         IdentityValidationError,
+        VehicleNotFoundError,
+        VehicleConflictError,
+        InvalidPlateFormatError,
+        VehicleValidationError,
     ) as exc:
+        if has_attached:
+            await session.rollback()
         raise _translate_identity_error(exc) from exc
     if result.device_pin is not None:
         await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
+    if result.device_pin is not None or has_attached:
         await session.commit()
     return result
 
@@ -302,6 +360,7 @@ async def search_identities(
     status_filter: Annotated[IdentityStatus | None, Query(alias="status")] = None,
     presence_state: PresenceState | None = None,
     enrollment_module: EnrollmentModule | None = None,
+    sort_by: Literal["recent_added", "recent_updated", "pass_code", "expiry_soon"] = "recent_added",
     limit: Annotated[int, Query(ge=1, le=500)] = 50,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[IdentityDetailResponse]:
@@ -317,6 +376,7 @@ async def search_identities(
         status=status_filter,
         presence_state=presence_state,
         enrollment_module=enrollment_module,
+        sort_by=sort_by,
         limit=limit,
         offset=offset,
     )
@@ -459,6 +519,94 @@ async def add_servant_sponsor(
         return await identity_service.add_servant_sponsor(
             session,
             servant_id=servant_id,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
+        raise _translate_identity_error(exc) from exc
+
+
+@router.patch("/{identity_id}", response_model=IdentityDetailResponse)
+async def update_identity_profile(
+    identity_id: UUID,
+    payload: IdentityUpdateRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Update mutable identity profile fields under biometric approver verification."""
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        result = await identity_service.update_identity_profile(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            principal=principal,
+            approver_stamp=approver_stamp,
+        )
+    except (
+        PermissionError,
+        IdentityNotFoundError,
+        IdentityConflictError,
+        IdentityValidationError,
+    ) as exc:
+        raise _translate_identity_error(exc) from exc
+    if result.device_pin is not None:
+        await adms_orchestrator.sync_identity_to_authorized_devices(session, result.id)
+        await session.commit()
+    return result
+
+
+@router.post("/{identity_id}/link-spouse", response_model=IdentityDetailResponse)
+async def link_mutual_spouses(
+    identity_id: UUID,
+    payload: LinkSpouseRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    approver_manager: Annotated[ApproverTicketManager, Depends(_get_approver_manager)],
+    identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    policy_service: Annotated[PolicyGovernanceService | None, Depends(_get_policy_service)],
+    approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
+) -> IdentityDetailResponse:
+    """Link two active identities as mutual spouses under biometric approval."""
+    await _assert_capability_or_403(
+        session,
+        policy_service,
+        principal=principal,
+        capability_key=RoleCapabilityKey.ENROLL_DEPENDENT_AND_DOMESTIC,
+    )
+    approver_stamp = await _consume_pass_approver_ticket(approver_manager, approver_ticket)
+    try:
+        return await identity_service.link_mutual_spouses(
+            session,
+            primary_identity_id=identity_id,
             payload=payload,
             principal=principal,
             approver_stamp=approver_stamp,

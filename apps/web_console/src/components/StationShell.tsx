@@ -30,12 +30,15 @@ import { humanCategoryLabel, ROLE_META } from "../utils/humanLabels";
 import type { InspectedEntity } from "./EntityInspectorDrawer";
 import type { ColorMode } from "./ConsoleProviders";
 import {
+  BreathalyzerIcon,
   CpuTerminalIcon,
+  FormBuilderIcon,
   IdBadgeIcon,
   LogOutIcon,
   MoonIcon,
   RadarIcon,
   SearchIcon,
+  ServerStackIcon,
   ShieldIcon,
   SlidersIcon,
   SunIcon,
@@ -82,6 +85,7 @@ function formatIstClock(): string {
         minute: "2-digit",
         second: "2-digit",
         hour12: false,
+        hourCycle: "h23",
       }).format(new Date()) + " IST"
     );
   } catch {
@@ -97,12 +101,24 @@ function navIconForTab(id: AppTabId) {
       return <IdBadgeIcon width={16} height={16} />;
     case "visitors":
       return <VisitorPassIcon width={16} height={16} />;
+    case "ba_machine":
+      return <BreathalyzerIcon width={16} height={16} />;
     case "vehicles":
       return <VehicleIcon width={16} height={16} />;
+    case "search":
+      return <SearchIcon width={16} height={16} />;
     case "devices":
       return <CpuTerminalIcon width={16} height={16} />;
+    case "users":
+      return <IdBadgeIcon width={16} height={16} />;
     case "policy":
       return <SlidersIcon width={16} height={16} />;
+    case "forms":
+      return <FormBuilderIcon width={16} height={16} />;
+    case "audit":
+      return <ShieldIcon width={16} height={16} />;
+    case "system":
+      return <ServerStackIcon width={16} height={16} />;
   }
 }
 

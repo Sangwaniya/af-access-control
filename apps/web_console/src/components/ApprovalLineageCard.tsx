@@ -156,6 +156,36 @@ export function ApprovalLineageCard({
                   Self-Sponsored / Master Station Account
                 </Text>
               )}
+
+              {lineage.linked_dependents && lineage.linked_dependents.length > 0 && (
+                <>
+                  <Divider />
+                  <Text type="supporting" weight="bold">
+                    LINKED SPOUSE / DEPENDENTS / BRANCH STAFF
+                  </Text>
+                  <VStack gap={1.5}>
+                    {lineage.linked_dependents.map((dep) => (
+                      <VStack key={dep.link_id} gap={0.5}>
+                        <Text weight="semibold">
+                          {dep.sponsor_rank_or_title
+                            ? `${dep.sponsor_rank_or_title} `
+                            : ""}
+                          {dep.sponsor_full_name}{" "}
+                          <Text type="code" color="secondary">
+                            ({dep.sponsor_display_pass_code})
+                          </Text>
+                        </Text>
+                        <HStack gap={1} wrap="wrap">
+                          <Badge variant="blue" label={dep.relationship_label} />
+                          {dep.quarter_no && (
+                            <Badge variant="cyan" label={`Qtr: ${dep.quarter_no}`} />
+                          )}
+                        </HStack>
+                      </VStack>
+                    ))}
+                  </VStack>
+                </>
+              )}
             </VStack>
           </Card>
         </Grid>

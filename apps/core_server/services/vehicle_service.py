@@ -5,7 +5,7 @@ from __future__ import annotations
 import calendar
 import re
 from collections.abc import Sequence
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any, Protocol
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -20,6 +20,10 @@ from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.form_template_service import (
+    FormTemplateService,
+    FormTemplateValidationError,
+)
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.policy_governance_service import (
     PolicyGovernanceService,
@@ -29,6 +33,7 @@ from core_server.services.policy_governance_service import (
 from shared_contracts.enums import (
     AlertStatus,
     ComplianceAlertTier,
+    FormTargetScope,
     GatePostureLevel,
     IdentityStatus,
     ManualCheckoutSubjectKind,
@@ -56,6 +61,9 @@ from shared_contracts.schemas import (
     VehicleDocumentsUpdateRequest,
     VehicleEnrollRequest,
     evaluate_bidirectional_direction,
+    normalize_time_24h,
+    parse_time_24h_to_time,
+    resolve_default_vehicle_permit_until,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -183,12 +191,17 @@ class OwnerComplianceSubject(Protocol):
     def valid_until(self) -> date: ...
 
 
+def _format_vehicle_time_24h(value: time | str | None, *, default: str) -> str:
+    return normalize_time_24h(value, "permit_time") or default
+
+
 def evaluate_vehicle_compliance(
     vehicle: VehicleComplianceSubject | None,
     owner: OwnerComplianceSubject | None,
     as_of_date: date,
     yellow_warning_days: int = 30,
     include_current_month_end: bool = True,
+    as_of_time: time | None = None,
 ) -> VehicleComplianceReport:
     """Evaluate RC, DL, Insurance, PUC, and Station Permit into GREEN/YELLOW/RED matrix."""
     if yellow_warning_days < 0:
@@ -225,18 +238,24 @@ def evaluate_vehicle_compliance(
     )
 
     items: list[CertificateComplianceItem] = []
+    permit_from_time = getattr(vehicle, "permit_valid_from_time", None) or time(0, 0)
+    permit_until_time = getattr(vehicle, "permit_valid_until_time", None) or time(23, 59)
     for doc_kind, doc_no, expiry_date in doc_specs:
         is_exempt = doc_kind.value in exempt_set
         days_remaining = (expiry_date - as_of_date).days if expiry_date is not None else None
+        permit_outside_window = False
+        if doc_kind is VehicleDocKind.STATION_PERMIT:
+            if as_of_date < vehicle.permit_valid_from or as_of_date > vehicle.permit_valid_until:
+                permit_outside_window = True
+            elif as_of_time is not None:
+                if as_of_date == vehicle.permit_valid_from and as_of_time < permit_from_time:
+                    permit_outside_window = True
+                elif as_of_date == vehicle.permit_valid_until and as_of_time > permit_until_time:
+                    permit_outside_window = True
+
         if is_exempt:
             tier = ComplianceAlertTier.GREEN
-        elif (
-            expiry_date is None
-            or expiry_date < as_of_date
-            or (
-                doc_kind is VehicleDocKind.STATION_PERMIT and as_of_date < vehicle.permit_valid_from
-            )
-        ):
+        elif expiry_date is None or expiry_date < as_of_date or permit_outside_window:
             tier = ComplianceAlertTier.RED
         elif expiry_date <= horizon_date:
             tier = ComplianceAlertTier.YELLOW
@@ -254,7 +273,13 @@ def evaluate_vehicle_compliance(
             )
         )
 
-    red_reason = _resolve_red_reason(vehicle, owner, as_of_date, items)
+    red_reason = _resolve_red_reason(
+        vehicle,
+        owner,
+        as_of_date,
+        items,
+        as_of_time=as_of_time,
+    )
     if red_reason is not None:
         return VehicleComplianceReport(
             as_of_date=as_of_date,
@@ -291,6 +316,8 @@ def _resolve_red_reason(
     owner: OwnerComplianceSubject | None,
     as_of_date: date,
     items: Sequence[CertificateComplianceItem],
+    *,
+    as_of_time: time | None = None,
 ) -> str | None:
     if vehicle.is_blacklisted or vehicle.status is VehicleStatus.BLACKLISTED:
         return "VEHICLE_BLACKLISTED"
@@ -300,12 +327,26 @@ def _resolve_red_reason(
         return "OWNER_NOT_FOUND"
     if owner.status is not IdentityStatus.ACTIVE:
         return f"OWNER_{owner.status.value}"
-    if owner.valid_until < as_of_date:
+    owner_until_time = getattr(owner, "valid_until_time", None) or time(23, 59)
+    if owner.valid_until < as_of_date or (
+        as_of_time is not None and owner.valid_until == as_of_date and as_of_time > owner_until_time
+    ):
         return "OWNER_PASS_EXPIRED"
-    if as_of_date < vehicle.permit_valid_from:
+    permit_from_time = getattr(vehicle, "permit_valid_from_time", None) or time(0, 0)
+    if as_of_date < vehicle.permit_valid_from or (
+        as_of_time is not None
+        and as_of_date == vehicle.permit_valid_from
+        and as_of_time < permit_from_time
+    ):
         return "PERMIT_NOT_YET_VALID"
     for item in items:
         if not item.is_exempt and item.tier is ComplianceAlertTier.RED:
+            if (
+                item.doc_kind is VehicleDocKind.STATION_PERMIT
+                and item.expiry_date is not None
+                and item.expiry_date == as_of_date
+            ):
+                return "STATION_PERMIT_EXPIRED"
             suffix = "MISSING" if item.expiry_date is None else "EXPIRED"
             return f"{item.doc_kind.value}_{suffix}"
     return None
@@ -342,7 +383,13 @@ def _vehicle_snapshot(vehicle: VehicleRecord) -> dict[str, Any]:
         "puc_expiry": vehicle.puc_expiry.isoformat() if vehicle.puc_expiry else None,
         "exempt_documents": list(vehicle.exempt_documents),
         "permit_valid_from": vehicle.permit_valid_from.isoformat(),
+        "permit_valid_from_time": _format_vehicle_time_24h(
+            getattr(vehicle, "permit_valid_from_time", None), default="00:00"
+        ),
         "permit_valid_until": vehicle.permit_valid_until.isoformat(),
+        "permit_valid_until_time": _format_vehicle_time_24h(
+            getattr(vehicle, "permit_valid_until_time", None), default="23:59"
+        ),
         "status": vehicle.status.value,
         "status_reason": vehicle.status_reason,
         "is_blacklisted": vehicle.is_blacklisted,
@@ -499,11 +546,13 @@ class VehicleService:
         audit_service: AuditService,
         live_event_bus: LiveEventBus | None = None,
         policy_service: PolicyGovernanceService | None = None,
+        form_service: FormTemplateService | None = None,
     ) -> None:
         self._allocator = allocator
         self._audit_service = audit_service
         self._live_event_bus = live_event_bus
         self._policy_service = policy_service
+        self._form_service = form_service
 
     async def _yellow_horizon_params(self, session: AsyncSession) -> tuple[int, bool]:
         if self._policy_service is None:
@@ -623,7 +672,13 @@ class VehicleService:
             puc_expiry=vehicle.puc_expiry,
             exempt_documents=list(vehicle.exempt_documents),
             permit_valid_from=vehicle.permit_valid_from,
+            permit_valid_from_time=_format_vehicle_time_24h(
+                getattr(vehicle, "permit_valid_from_time", None), default="00:00"
+            ),
             permit_valid_until=vehicle.permit_valid_until,
+            permit_valid_until_time=_format_vehicle_time_24h(
+                getattr(vehicle, "permit_valid_until_time", None), default="23:59"
+            ),
             status=vehicle.status,
             status_reason=vehicle.status_reason,
             is_blacklisted=vehicle.is_blacklisted,
@@ -633,6 +688,8 @@ class VehicleService:
             last_gate_id=vehicle.last_gate_id,
             approval_lineage=approval_lineage,
             compliance_report=report,
+            form_template_key=vehicle.form_template_key,
+            custom_metadata=dict(vehicle.custom_metadata or {}),
             created_at=_db_dt_to_utc(vehicle.created_at),
             updated_at=_db_dt_to_utc(vehicle.updated_at),
         )
@@ -644,6 +701,8 @@ class VehicleService:
         payload: VehicleEnrollRequest,
         principal: OperatorPrincipal,
         approver_stamp: ApproverStampRecord,
+        skip_binary_custom_fields: bool = False,
+        commit: bool = True,
     ) -> VehicleDetailResponse:
         """Enroll a vehicle (.C1/.C2) under an ACTIVE owner with biometric ApprovalLineage."""
         if self._policy_service is not None:
@@ -652,16 +711,35 @@ class VehicleService:
                 actor=principal,
                 capability_key=RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
             )
-        today_ist = datetime.now(_IST_TZ).date()
+        now_ist = datetime.now(_IST_TZ)
+        today_ist = now_ist.date()
+        now_time_ist = now_ist.time().replace(second=0, microsecond=0)
         owner = await self._get_owner_or_404(session, payload.owner_identity_id)
         if owner.status is not IdentityStatus.ACTIVE:
             raise VehicleConflictError(
                 f"Owner {owner.display_pass_code} is {owner.status.value}, not ACTIVE"
             )
-        if owner.valid_until < today_ist:
+        owner_until_time = getattr(owner, "valid_until_time", None) or time(23, 59)
+        if owner.valid_until < today_ist or (
+            owner.valid_until == today_ist and now_time_ist > owner_until_time
+        ):
             raise VehicleConflictError(
-                f"Owner {owner.display_pass_code} pass expired on {owner.valid_until.isoformat()}"
+                f"Owner {owner.display_pass_code} pass expired on {owner.valid_until.isoformat()} "
+                f"{owner_until_time.strftime('%H:%M')}"
             )
+
+        effective_permit_until: date = (
+            payload.permit_valid_until
+            if payload.permit_valid_until is not None
+            else resolve_default_vehicle_permit_until(
+                permit_valid_from=payload.permit_valid_from,
+                rc_expiry=payload.rc_expiry,
+                dl_expiry=payload.dl_expiry,
+                insurance_expiry=payload.insurance_expiry,
+                puc_expiry=payload.puc_expiry,
+                exempt_documents=payload.exempt_documents,
+            )
+        )
 
         allow_special = payload.plate_format is PlateFormat.SPECIAL_INSTITUTIONAL
         plate_norm, detected_format = normalize_indian_and_military_plate(
@@ -685,6 +763,59 @@ class VehicleService:
             session,
             owner_code=owner.display_pass_code,
         )
+        form_template_key: str | None = payload.form_template_key
+        validated_meta = dict(payload.custom_metadata or {})
+        attachment_ids_to_bind: list[UUID] = []
+        if self._form_service is not None:
+            exempt_list = [doc.value for doc in (payload.exempt_documents or [])]
+            builtin_values: dict[str, Any] = {
+                "owner_identity_id": str(owner.id),
+                "plate_number": plate_norm,
+                "plate_format": (
+                    payload.plate_format.value
+                    if payload.plate_format is not None
+                    else detected_format.value
+                ),
+                "vehicle_category": payload.vehicle_category.value,
+                "make_model": payload.make_model,
+                "color": payload.color,
+                "rfid_tag_uid": payload.rfid_tag_uid,
+                "rc_number": payload.rc_number,
+                "rc_expiry": payload.rc_expiry.isoformat() if payload.rc_expiry else None,
+                "dl_number": payload.dl_number,
+                "dl_holder_name": payload.dl_holder_name,
+                "dl_expiry": payload.dl_expiry.isoformat() if payload.dl_expiry else None,
+                "insurance_policy_no": payload.insurance_policy_no,
+                "insurance_provider": payload.insurance_provider,
+                "insurance_expiry": (
+                    payload.insurance_expiry.isoformat() if payload.insurance_expiry else None
+                ),
+                "puc_number": payload.puc_number,
+                "puc_expiry": payload.puc_expiry.isoformat() if payload.puc_expiry else None,
+                "exempt_puc": VehicleDocKind.PUC.value in exempt_list,
+                "exempt_insurance": VehicleDocKind.INSURANCE.value in exempt_list,
+                "permit_valid_from": payload.permit_valid_from.isoformat(),
+                "permit_valid_from_time": payload.permit_valid_from_time,
+                "permit_valid_until": effective_permit_until.isoformat(),
+                "permit_valid_until_time": payload.permit_valid_until_time,
+            }
+            try:
+                (
+                    tpl,
+                    validated_meta,
+                    attachment_ids_to_bind,
+                ) = await self._form_service.validate_submission(
+                    session,
+                    base_target=FormTargetScope.VEHICLE_ENROLLMENT,
+                    template_key=payload.form_template_key,
+                    builtin_values=builtin_values,
+                    custom_metadata=validated_meta,
+                    skip_binary_custom_fields=skip_binary_custom_fields,
+                )
+            except FormTemplateValidationError as exc:
+                raise VehicleValidationError(str(exc)) from exc
+            form_template_key = tpl.template_key
+
         now_utc = datetime.now(UTC)
         stamp_dict = scrub_value(approver_stamp.model_dump(mode="json"))
 
@@ -694,8 +825,8 @@ class VehicleService:
             plate_format=detected_format,
             owner_identity_id=owner.id,
             vehicle_category=payload.vehicle_category,
-            make_model=payload.make_model,
-            color=payload.color,
+            make_model=payload.make_model or "Unspecified",
+            color=payload.color or "Unspecified",
             station_permit_no=payload.station_permit_no,
             rfid_tag_uid=payload.rfid_tag_uid,
             rc_number=payload.rc_number,
@@ -710,15 +841,31 @@ class VehicleService:
             puc_expiry=payload.puc_expiry,
             exempt_documents=[doc.value for doc in (payload.exempt_documents or [])],
             permit_valid_from=payload.permit_valid_from,
-            permit_valid_until=payload.permit_valid_until,
+            permit_valid_from_time=parse_time_24h_to_time(
+                payload.permit_valid_from_time, default=time(0, 0)
+            ),
+            permit_valid_until=effective_permit_until,
+            permit_valid_until_time=parse_time_24h_to_time(
+                payload.permit_valid_until_time, default=time(23, 59)
+            ),
             status=VehicleStatus.ACTIVE,
             presence_state=PresenceState.OUTSIDE,
             created_approver_stamp=stamp_dict,
+            form_template_key=form_template_key,
+            custom_metadata=scrub_value(validated_meta),
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(vehicle)
         await session.flush()
+
+        if self._form_service is not None and attachment_ids_to_bind:
+            await self._form_service.bind_attachments_to_entity(
+                session,
+                attachment_ids=attachment_ids_to_bind,
+                target_scope=FormTargetScope.VEHICLE_ENROLLMENT,
+                entity_id=vehicle.id,
+            )
 
         await self._audit_service.record_event(
             session,
@@ -731,7 +878,10 @@ class VehicleService:
             after_state=_vehicle_snapshot(vehicle),
             approver_stamp=approver_stamp,
         )
-        await session.commit()
+        if commit:
+            await session.commit()
+        else:
+            await session.flush()
         yellow_days, include_month_end = await self._yellow_horizon_params(session)
         return self._build_detail_response(
             vehicle,
@@ -892,8 +1042,20 @@ class VehicleService:
 
         new_valid_from = payload.permit_valid_from or vehicle.permit_valid_from
         new_valid_until = payload.permit_valid_until or vehicle.permit_valid_until
+        new_from_time = parse_time_24h_to_time(
+            payload.permit_valid_from_time,
+            default=getattr(vehicle, "permit_valid_from_time", None) or time(0, 0),
+        )
+        new_until_time = parse_time_24h_to_time(
+            payload.permit_valid_until_time,
+            default=getattr(vehicle, "permit_valid_until_time", None) or time(23, 59),
+        )
         if new_valid_until < new_valid_from:
             raise VehicleValidationError("permit_valid_until must be on or after permit_valid_from")
+        if new_valid_from == new_valid_until and new_until_time < new_from_time:
+            raise VehicleValidationError(
+                "permit_valid_until_time must be on or after permit_valid_from_time"
+            )
         if (new_valid_until - new_valid_from).days > _MAX_PERMIT_SPAN_DAYS:
             raise VehicleValidationError(
                 f"Permit validity span cannot exceed {_MAX_PERMIT_SPAN_DAYS} days (5 years)"
@@ -937,12 +1099,22 @@ class VehicleService:
 
         if payload.exempt_documents is not None:
             vehicle.exempt_documents = [doc.value for doc in payload.exempt_documents]
+        vehicle.permit_valid_from_time = new_from_time
+        vehicle.permit_valid_until_time = new_until_time
 
-        today_ist = datetime.now(_IST_TZ).date()
+        now_ist = datetime.now(_IST_TZ)
+        today_ist = now_ist.date()
+        now_time_ist = now_ist.time().replace(second=0, microsecond=0)
         if (
             vehicle.status is VehicleStatus.EXPIRED
             and not vehicle.is_blacklisted
-            and vehicle.permit_valid_until >= today_ist
+            and (
+                vehicle.permit_valid_until > today_ist
+                or (
+                    vehicle.permit_valid_until == today_ist
+                    and now_time_ist <= vehicle.permit_valid_until_time
+                )
+            )
         ):
             vehicle.status = VehicleStatus.ACTIVE
             vehicle.status_reason = "DOCUMENTS_RENEWED"
@@ -1000,10 +1172,16 @@ class VehicleService:
             vehicle.status_reason = "MANUAL_VEHICLE_SUSPENSION"
             action_type = "VEHICLE_MANUALLY_SUSPENDED"
         else:
-            if vehicle.permit_valid_until < today_ist:
+            now_ist = datetime.now(_IST_TZ)
+            today_check = now_ist.date()
+            time_check = now_ist.time().replace(second=0, microsecond=0)
+            until_time = getattr(vehicle, "permit_valid_until_time", None) or time(23, 59)
+            if vehicle.permit_valid_until < today_check or (
+                vehicle.permit_valid_until == today_check and time_check > until_time
+            ):
                 raise VehicleConflictError(
                     f"Cannot activate vehicle {vehicle.vehicle_pass_code}: permit expired on "
-                    f"{vehicle.permit_valid_until.isoformat()}"
+                    f"{vehicle.permit_valid_until.isoformat()} {until_time.strftime('%H:%M')}"
                 )
             vehicle.is_blacklisted = False
             vehicle.blacklist_reason = None
@@ -1040,7 +1218,9 @@ class VehicleService:
             if payload.scanned_at is not None
             else datetime.now(UTC)
         )
-        as_of_date = scanned_utc.astimezone(_IST_TZ).date()
+        scanned_ist = scanned_utc.astimezone(_IST_TZ)
+        as_of_date = scanned_ist.date()
+        as_of_time = scanned_ist.time().replace(second=0, microsecond=0)
 
         vehicle: VehicleRecord | None = None
         try:
@@ -1094,6 +1274,7 @@ class VehicleService:
             as_of_date,
             yellow_warning_days=yellow_days,
             include_current_month_end=include_month_end,
+            as_of_time=as_of_time,
         )
 
         gate_profile = (

@@ -4,10 +4,11 @@ from typing import Annotated, Literal, cast
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
-from sqlalchemy import select
+from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.db import get_db_session
+from core_server.logging_guard import scrub_value
 from core_server.models.device import DeviceRecord
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
@@ -27,11 +28,16 @@ from core_server.services.adms_sync_orchestrator import (
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.form_template_service import (
+    FormTemplateService,
+    FormTemplateValidationError,
+)
 from core_server.services.identity_service import IdentityNotFoundError, IdentityValidationError
 from shared_contracts.enums import (
     AdmsCommandVerb,
     BiometricCredentialKind,
     DeviceOperationalMode,
+    FormTargetScope,
     SystemRole,
 )
 from shared_contracts.schemas import (
@@ -40,8 +46,10 @@ from shared_contracts.schemas import (
     CancelRemoteEnrollResponse,
     OperatorBiometricCredentialSummary,
     OperatorCreateRequest,
+    OperatorDeleteResponse,
     OperatorDetailResponse,
     OperatorTriggerEnrollRequest,
+    OperatorUpdateRequest,
     TriggerRemoteEnrollResponse,
 )
 
@@ -62,6 +70,13 @@ def _get_orchestrator(request: Request) -> AdmsSyncOrchestrator:
 
 def _get_biometric_vault_service(request: Request) -> BiometricVaultService:
     return cast(BiometricVaultService, request.app.state.biometric_vault_service)
+
+
+def _get_form_service(request: Request) -> FormTemplateService | None:
+    return cast(
+        FormTemplateService | None,
+        getattr(request.app.state, "form_template_service", None),
+    )
 
 
 def _to_operator_detail(
@@ -91,6 +106,8 @@ def _to_operator_detail(
         fingerprint_enrolled=fingerprint_enrolled,
         biometric_count=len(summaries),
         credentials=summaries,
+        form_template_key=operator.form_template_key,
+        custom_metadata=dict(operator.custom_metadata or {}),
         created_at=operator.created_at,
     )
 
@@ -159,16 +176,18 @@ async def list_operators(
     return [_to_operator_detail(op, by_op.get(op.id, [])) for op in operators]
 
 
-@router.post("", response_model=OperatorDetailResponse, status_code=status.HTTP_201_CREATED)
-async def create_operator(
+async def persist_new_operator(
+    session: AsyncSession,
+    *,
     payload: OperatorCreateRequest,
-    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
-    session: Annotated[AsyncSession, Depends(get_db_session)],
-    allocator: Annotated[DualIdAllocator, Depends(_get_allocator)],
-    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
-    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+    principal: OperatorPrincipal,
+    allocator: DualIdAllocator,
+    audit_service: AuditService,
+    orchestrator: AdmsSyncOrchestrator,
+    form_service: FormTemplateService | None = None,
+    skip_binary_custom_fields: bool = False,
 ) -> OperatorDetailResponse:
-    """Create a Verifying Officer or operator account and provision Pass Desk FRT PIN."""
+    """Validate, persist, provision FRT PIN, and audit a new SystemOperator."""
     existing = (
         await session.execute(
             select(SystemOperator).where(SystemOperator.service_no == payload.service_no).limit(1)
@@ -180,50 +199,62 @@ async def create_operator(
             detail=f"Operator {payload.service_no} already exists",
         )
 
+    form_template_key: str | None = payload.form_template_key
+    validated_meta = dict(payload.custom_metadata or {})
+    attachment_ids_to_bind: list[UUID] = []
+    if form_service is not None:
+        try:
+            tpl, validated_meta, attachment_ids_to_bind = await form_service.validate_submission(
+                session,
+                base_target=FormTargetScope.OPERATOR_REGISTRATION,
+                template_key=payload.form_template_key,
+                builtin_values={
+                    "service_no": payload.service_no,
+                    "rank": payload.rank,
+                    "full_name": payload.full_name,
+                    "role": payload.role.value,
+                    "password": payload.password,
+                    "can_approve_passes": payload.can_approve_passes,
+                    "enroll_on_frt": payload.enroll_on_frt,
+                },
+                custom_metadata=validated_meta,
+                skip_binary_custom_fields=skip_binary_custom_fields,
+            )
+        except FormTemplateValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        form_template_key = tpl.template_key
+
     device_pin: int | None = None
     if payload.enroll_on_frt or payload.can_approve_passes:
         device_pin = await allocator.allocate_next_operator_pin(session)
 
     operator = SystemOperator(
         service_no=payload.service_no,
-        rank=payload.rank,
+        rank=payload.rank or "Staff",
         full_name=payload.full_name,
         role=payload.role,
         password_hash=hash_password(payload.password),
         can_approve_passes=payload.can_approve_passes,
         device_pin=device_pin,
         is_active=True,
+        form_template_key=form_template_key,
+        custom_metadata=scrub_value(validated_meta),
     )
     session.add(operator)
     await session.flush()
 
-    if operator.device_pin is not None:
-        desk_devices = (
-            (
-                await session.execute(
-                    select(DeviceRecord).where(
-                        DeviceRecord.is_enabled.is_(True),
-                        DeviceRecord.operational_mode.in_(
-                            [
-                                DeviceOperationalMode.PASS_GATE_ENROLL_IN,
-                                DeviceOperationalMode.ENROLLMENT_DESK,
-                            ]
-                        ),
-                    )
-                )
-            )
-            .scalars()
-            .all()
+    if form_service is not None and attachment_ids_to_bind:
+        await form_service.bind_attachments_to_entity(
+            session,
+            attachment_ids=attachment_ids_to_bind,
+            target_scope=FormTargetScope.OPERATOR_REGISTRATION,
+            entity_id=operator.id,
         )
-        raw_userinfo = _format_operator_userinfo_command(operator)
-        for dev in desk_devices:
-            await orchestrator.enqueue_command(
-                session,
-                device_serial=dev.serial_number,
-                identity_id=None,
-                command_verb=AdmsCommandVerb.USERINFO_UPSERT,
-                raw_body=raw_userinfo,
-            )
+
+    if operator.device_pin is not None:
+        await _enqueue_operator_userinfo_to_desks(
+            session, orchestrator=orchestrator, operator=operator
+        )
 
     await audit_service.record_event(
         session,
@@ -243,6 +274,292 @@ async def create_operator(
     )
     await session.commit()
     return _to_operator_detail(operator, [])
+
+
+@router.post("", response_model=OperatorDetailResponse, status_code=status.HTTP_201_CREATED)
+async def create_operator(
+    payload: OperatorCreateRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    allocator: Annotated[DualIdAllocator, Depends(_get_allocator)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+    form_service: Annotated[FormTemplateService | None, Depends(_get_form_service)],
+) -> OperatorDetailResponse:
+    """Create a Verifying Officer or operator account and provision Pass Desk FRT PIN."""
+    return await persist_new_operator(
+        session,
+        payload=payload,
+        principal=principal,
+        allocator=allocator,
+        audit_service=audit_service,
+        orchestrator=orchestrator,
+        form_service=form_service,
+    )
+
+
+async def _enqueue_operator_userinfo_to_desks(
+    session: AsyncSession,
+    *,
+    orchestrator: AdmsSyncOrchestrator,
+    operator: SystemOperator,
+) -> None:
+    desk_devices = (
+        (
+            await session.execute(
+                select(DeviceRecord).where(
+                    DeviceRecord.is_enabled.is_(True),
+                    DeviceRecord.operational_mode.in_(
+                        [
+                            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                            DeviceOperationalMode.ENROLLMENT_DESK,
+                        ]
+                    ),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    raw_userinfo = _format_operator_userinfo_command(operator)
+    for dev in desk_devices:
+        await orchestrator.enqueue_command(
+            session,
+            device_serial=dev.serial_number,
+            identity_id=None,
+            command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+            raw_body=raw_userinfo,
+        )
+
+
+@router.patch("/{operator_id}", response_model=OperatorDetailResponse)
+async def update_operator(
+    operator_id: UUID,
+    payload: OperatorUpdateRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    allocator: Annotated[DualIdAllocator, Depends(_get_allocator)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+) -> OperatorDetailResponse:
+    """Update an operator's rank, name, role, approval authority, active status, or password."""
+    operator = await _get_operator_or_404(session, operator_id)
+
+    next_role = payload.role if payload.role is not None else operator.role
+    next_active = payload.is_active if payload.is_active is not None else operator.is_active
+    if (
+        operator.role is SystemRole.MASTER_ADMIN
+        and operator.is_active
+        and (next_role is not SystemRole.MASTER_ADMIN or not next_active)
+    ):
+        other_admin = (
+            await session.execute(
+                select(SystemOperator.id)
+                .where(
+                    SystemOperator.id != operator.id,
+                    SystemOperator.role == SystemRole.MASTER_ADMIN,
+                    SystemOperator.is_active.is_(True),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if other_admin is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot demote or deactivate the last active MASTER_ADMIN operator",
+            )
+
+    before_state = {
+        "rank": operator.rank,
+        "full_name": operator.full_name,
+        "role": operator.role.value,
+        "can_approve_passes": operator.can_approve_passes,
+        "is_active": operator.is_active,
+        "device_pin": operator.device_pin,
+    }
+
+    sync_needed = False
+    if payload.rank is not None and payload.rank != operator.rank:
+        operator.rank = payload.rank
+        sync_needed = True
+    if payload.full_name is not None and payload.full_name != operator.full_name:
+        operator.full_name = payload.full_name
+        sync_needed = True
+    if payload.role is not None:
+        operator.role = payload.role
+    if payload.can_approve_passes is not None:
+        operator.can_approve_passes = payload.can_approve_passes
+    if payload.is_active is not None:
+        operator.is_active = payload.is_active
+    if payload.new_password is not None:
+        operator.password_hash = hash_password(payload.new_password)
+    if payload.enroll_on_frt is True and operator.device_pin is None:
+        operator.device_pin = await allocator.allocate_next_operator_pin(session)
+        sync_needed = True
+    if payload.custom_metadata is not None:
+        operator.custom_metadata = scrub_value(dict(payload.custom_metadata))
+
+    await session.flush()
+
+    if sync_needed and operator.is_active and operator.device_pin is not None:
+        await _enqueue_operator_userinfo_to_desks(
+            session, orchestrator=orchestrator, operator=operator
+        )
+
+    creds = (
+        (
+            await session.execute(
+                select(OperatorBiometricCredential)
+                .where(OperatorBiometricCredential.operator_id == operator.id)
+                .order_by(
+                    OperatorBiometricCredential.credential_kind.asc(),
+                    OperatorBiometricCredential.slot_no.asc(),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+
+    await audit_service.record_event(
+        session,
+        actor_id=principal.id,
+        actor_service_no=principal.service_no,
+        actor_role=principal.role.value,
+        action_type="OPERATOR_UPDATED",
+        target_type="system_operators",
+        target_id=operator.service_no,
+        before_state=before_state,
+        after_state={
+            "rank": operator.rank,
+            "full_name": operator.full_name,
+            "role": operator.role.value,
+            "can_approve_passes": operator.can_approve_passes,
+            "is_active": operator.is_active,
+            "device_pin": operator.device_pin,
+            "password_rotated": payload.new_password is not None,
+        },
+    )
+    await session.commit()
+    return _to_operator_detail(operator, list(creds))
+
+
+@router.delete("/{operator_id}", response_model=OperatorDeleteResponse)
+async def remove_operator(
+    operator_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+) -> OperatorDeleteResponse:
+    """Deactivate/mark an operator Removed, revoke FRT biometrics/PIN & preserve audit trail."""
+    operator = await _get_operator_or_404(session, operator_id)
+    if operator.id == principal.id:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Cannot remove your own currently signed-in account",
+        )
+    if operator.role is SystemRole.MASTER_ADMIN and operator.is_active:
+        other_admin = (
+            await session.execute(
+                select(SystemOperator.id)
+                .where(
+                    SystemOperator.id != operator.id,
+                    SystemOperator.role == SystemRole.MASTER_ADMIN,
+                    SystemOperator.is_active.is_(True),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if other_admin is None:
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Cannot remove the last active MASTER_ADMIN operator",
+            )
+
+    before_state = {
+        "service_no": operator.service_no,
+        "rank": operator.rank,
+        "full_name": operator.full_name,
+        "role": operator.role.value,
+        "can_approve_passes": operator.can_approve_passes,
+        "is_active": operator.is_active,
+        "device_pin": operator.device_pin,
+    }
+
+    existing_creds = (
+        (
+            await session.execute(
+                select(OperatorBiometricCredential).where(
+                    OperatorBiometricCredential.operator_id == operator.id
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    cleared_count = len(existing_creds)
+    if cleared_count > 0:
+        await session.execute(
+            delete(OperatorBiometricCredential).where(
+                OperatorBiometricCredential.operator_id == operator.id
+            )
+        )
+
+    queued_deletes = 0
+    old_pin = operator.device_pin
+    if old_pin is not None:
+        enabled_devices = (
+            (await session.execute(select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))))
+            .scalars()
+            .all()
+        )
+        delete_body = f"DATA DELETE USERINFO\tPIN={old_pin}"
+        for dev in enabled_devices:
+            await orchestrator.enqueue_command(
+                session,
+                device_serial=dev.serial_number,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                raw_body=delete_body,
+            )
+            queued_deletes += 1
+
+    operator.is_active = False
+    operator.can_approve_passes = False
+    operator.device_pin = None
+    await session.flush()
+
+    await audit_service.record_event(
+        session,
+        actor_id=principal.id,
+        actor_service_no=principal.service_no,
+        actor_role=principal.role.value,
+        action_type="OPERATOR_REMOVED",
+        target_type="system_operators",
+        target_id=operator.service_no,
+        before_state=before_state,
+        after_state={
+            "is_active": False,
+            "can_approve_passes": False,
+            "device_pin": None,
+            "cleared_biometrics_count": cleared_count,
+            "queued_device_deletes": queued_deletes,
+        },
+    )
+    await session.commit()
+    return OperatorDeleteResponse(
+        id=operator.id,
+        service_no=operator.service_no,
+        removed=True,
+        cleared_biometrics_count=cleared_count,
+        queued_device_deletes=queued_deletes,
+        detail=(
+            f"Operator {operator.service_no} marked Removed (audit trail retained; "
+            f"{cleared_count} biometric template(s) purged, "
+            f"{queued_deletes} FRT deletion(s) queued)."
+        ),
+    )
 
 
 @router.post("/{operator_id}/trigger-enroll", response_model=TriggerRemoteEnrollResponse)

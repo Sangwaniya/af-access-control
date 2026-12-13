@@ -54,7 +54,14 @@ from core_server.services.policy_governance_service import (
     PolicyValidationError,
     RuleEvaluationOutcome,
 )
+from core_server.services.sbom_compliance_service import SbomComplianceService
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.usb_update_service import (
+    UpdateConflictError,
+    UpdateNotFoundError,
+    UpdateVerificationError,
+    UsbUpdateService,
+)
 from core_server.services.vehicle_service import (
     InvalidPlateFormatError,
     VehicleConflictError,
@@ -109,7 +116,12 @@ __all__ = [
     "PolicyNotFoundError",
     "PolicyValidationError",
     "RuleEvaluationOutcome",
+    "SbomComplianceService",
     "TransactionLogger",
+    "UpdateConflictError",
+    "UpdateNotFoundError",
+    "UpdateVerificationError",
+    "UsbUpdateService",
     "VehicleConflictError",
     "VehicleNotFoundError",
     "VehicleService",

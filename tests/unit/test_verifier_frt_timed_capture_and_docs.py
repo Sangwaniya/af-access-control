@@ -392,7 +392,6 @@ async def test_pass_section_not_a_gate_and_auto_in_online_and_offline(
         "ZONE_A_DOMESTIC",
         "SCHOOL_AMBER",
         "ZONE_BC_TECHNICAL",
-        "QRT_PATROL",
     }
     assert summary["gate_occupancy"]["PASS_SECTION"]["inside_now"] >= 1
     assert summary["gate_occupancy"]["G2_MAIN"]["active_frts"] == 1

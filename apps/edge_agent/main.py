@@ -5,17 +5,20 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, cast
+from typing import Annotated, Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 import httpx
 from fastapi import (
+    Body,
     Depends,
     FastAPI,
     HTTPException,
+    Query,
     Request,
     Response,
     WebSocket,
@@ -42,11 +45,13 @@ from core_server.services.vehicle_service import InvalidPlateFormatError
 from edge_agent.config import EdgeSettings, get_edge_settings
 from edge_agent.edge_store import EdgeStore
 from edge_agent.hardware.adb_ba_adapter import (
+    AdbBreathalyzerReading,
     AdbCommandError,
     AdbDeviceError,
     AdbRunnerProtocol,
     AdbValidationError,
     WorkstationAdbBreathalyzerAdapter,
+    _parse_device_timestamp,
 )
 from edge_agent.hardware.anpr_edge_adapter import EdgeAnprAdapter
 from edge_agent.hardware.qr_reader_adapter import (
@@ -66,7 +71,13 @@ from edge_agent.island_evaluator import (
 )
 from edge_agent.sync_worker import EdgeSyncWorker
 from edge_agent.upstream_bridge import UpstreamBridge
-from shared_contracts.enums import EdgeHardwareEventKind, SystemRole, WallEventKind
+from shared_contracts.enums import (
+    BreathalyzerResult,
+    EdgeHardwareDeviceState,
+    EdgeHardwareEventKind,
+    SystemRole,
+    WallEventKind,
+)
 from shared_contracts.schemas import (
     AdbBreathalyzerCaptureRequest,
     AdbBreathalyzerStatusResponse,
@@ -84,10 +95,12 @@ from shared_contracts.schemas import (
     LocalQrDecodeResponse,
     ManualCheckoutRequest,
     ManualCheckoutResponse,
+    RecentFrtPunchItem,
     VisitorPassCheckoutRequest,
     VisitorPassEdgeCacheItem,
 )
 
+_IST_TZ = ZoneInfo("Asia/Kolkata")
 _BEARER_SCHEME = HTTPBearer(auto_error=False)
 _ANPR_OPERATOR_ROLES = frozenset(
     {SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER, SystemRole.GATE_SENTRY}
@@ -188,8 +201,168 @@ def _get_upstream_bridge(request: Request) -> UpstreamBridge:
     return cast(UpstreamBridge, request.app.state.upstream_bridge)
 
 
+def _get_sync_worker(request: Request) -> EdgeSyncWorker:
+    return cast(EdgeSyncWorker, request.app.state.sync_worker)
+
+
+def _get_ba_bridge_state(request: Request) -> dict[str, Any]:
+    return cast(dict[str, Any], request.app.state.ba_bridge_state)
+
+
 def _get_hw_bus(request: Request) -> EdgeHardwareEventBus:
     return cast(EdgeHardwareEventBus, request.app.state.hardware_event_bus)
+
+
+def _require_local_adb_loopback(
+    request: Request,
+    cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+) -> None:
+    if not cfg.ENABLE_LOCAL_ADB_BA:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Local ADB Breathalyzer bridge is disabled on this workstation",
+        )
+    client_host = request.client.host if request.client else ""
+    if client_host not in {"127.0.0.1", "::1", "testclient"} or request.headers.get(
+        "x-forwarded-for"
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="ADB USB BA bridge accepts only local loopback connections",
+        )
+
+
+def _format_punch_for_apk(item: RecentFrtPunchItem) -> dict[str, Any]:
+    label = (
+        f"{item.rank_or_title} {item.full_name}".strip() if item.rank_or_title else item.full_name
+    )
+    return {
+        "employee_id": item.employee_id,
+        "employee_name": label,
+        "display_pass_code": item.display_pass_code,
+        "identity_id": str(item.identity_id) if item.identity_id else None,
+        "gate_id": item.gate_id,
+        "tx_id": int(item.tx_id.int % 2_000_000_000) or 1,
+        "time_short": item.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
+        "event_time": item.event_time.isoformat(),
+    }
+
+
+def _resolve_ba_gate_id(armed_gate: str | None, default_gate: str) -> str:
+    cleaned = (armed_gate or "").strip().upper()
+    if cleaned and cleaned != "QRT_HANDHELD" and cleaned.startswith("G"):
+        return cleaned
+    return default_gate
+
+
+async def _record_and_publish_ba_result(
+    *,
+    cfg: EdgeSettings,
+    store_dep: EdgeStore,
+    evaluator: IslandEvaluator,
+    bridge: UpstreamBridge,
+    hw_bus: EdgeHardwareEventBus,
+    sync_worker: EdgeSyncWorker,
+    ba_state: dict[str, Any],
+    bac_mg_per_100ml: float,
+    captured_at: datetime,
+    analyzer_serial_no: str,
+    employee_hint: str | None,
+    identity_id_hint: UUID | None = None,
+    gate_hint: str | None = None,
+    actor_service_no: str = "BA-USB-AUTO",
+    notes: str | None = None,
+    dedup_key: str | None = None,
+) -> tuple[bool, str, BreathalyzerCheckResponse | None]:
+    saved_keys = cast(set[str], ba_state["saved_capture_keys"])
+    if dedup_key and dedup_key in saved_keys:
+        return (False, "Already synced", None)
+
+    target_identity_id = identity_id_hint
+    matched_name = "Unassigned Subject"
+    armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
+
+    if target_identity_id is None and employee_hint:
+        cached = await store_dep.get_identity_by_code_or_pin(employee_hint)
+        if cached is not None:
+            target_identity_id = cached.id
+            matched_name = (
+                f"{cached.rank_or_title} {cached.full_name}".strip()
+                if cached.rank_or_title
+                else cached.full_name
+            )
+            gate_hint = gate_hint or cached.last_gate_id
+
+    if target_identity_id is None and armed is not None:
+        armed_id_raw = armed.get("identity_id")
+        if armed_id_raw:
+            target_identity_id = UUID(str(armed_id_raw))
+        matched_name = str(armed.get("employee_name") or matched_name)
+        gate_hint = gate_hint or cast(str | None, armed.get("gate_id"))
+
+    if target_identity_id is None:
+        recent = await sync_worker.get_merged_recent_punches(limit=1)
+        if recent:
+            age = datetime.now(UTC) - recent[0].event_time
+            if age <= timedelta(minutes=30) and recent[0].identity_id is not None:
+                target_identity_id = recent[0].identity_id
+                matched_name = (
+                    f"{recent[0].rank_or_title} {recent[0].full_name}".strip()
+                    if recent[0].rank_or_title
+                    else recent[0].full_name
+                )
+                gate_hint = gate_hint or recent[0].gate_id
+
+    if target_identity_id is None:
+        return (False, matched_name, None)
+
+    if matched_name == "Unassigned Subject":
+        cached = await store_dep.get_identity_by_id(target_identity_id)
+        if cached is not None:
+            matched_name = (
+                f"{cached.rank_or_title} {cached.full_name}".strip()
+                if cached.rank_or_title
+                else cached.full_name
+            )
+
+    clamped_bac = max(0.0, min(500.0, round(float(bac_mg_per_100ml), 3)))
+    result = (
+        BreathalyzerResult.PASS_ZERO_BAC
+        if clamped_bac == 0.0
+        else BreathalyzerResult.FAIL_POSITIVE_BAC
+    )
+    ba_req = BreathalyzerCheckCreateRequest(
+        gate_id=_resolve_ba_gate_id(gate_hint, cfg.ASSIGNED_GATE_ID),
+        device_serial=cfg.WORKSTATION_CODE,
+        analyzer_serial_no=analyzer_serial_no.upper(),
+        subject_identity_id=target_identity_id,
+        subject_visitor_pass_id=None,
+        bac_mg_per_100ml=clamped_bac,
+        result=result,
+        conducted_by_service_no=actor_service_no,
+        notes=notes,
+        checked_at=captured_at,
+    )
+    response, outbox_item = await evaluator.record_breathalyzer_check_with_outbox(
+        payload=ba_req,
+        actor_service_no=actor_service_no,
+    )
+    await bridge.dispatch_event(outbox_item, already_enqueued=True)
+    if dedup_key:
+        if len(saved_keys) > 500:
+            saved_keys.clear()
+        saved_keys.add(dedup_key)
+    hw_bus.publish(
+        EdgeHardwareLiveEvent(
+            event_id=uuid4(),
+            event_kind=EdgeHardwareEventKind.ADB_BA_CHECK_CAPTURED,
+            workstation_code=cfg.WORKSTATION_CODE,
+            gate_id=ba_req.gate_id,
+            emitted_at=response.checked_at,
+            ba_check_result=response,
+        )
+    )
+    return (True, matched_name, response)
 
 
 def _require_edge_operator(
@@ -348,10 +521,18 @@ def create_edge_app(
         store=edge_store,
         live_event_bus=live_event_bus,
     )
+    adb_ba_adapter = WorkstationAdbBreathalyzerAdapter(
+        enabled=resolved_settings.ENABLE_LOCAL_ADB_BA,
+        adb_binary=resolved_settings.ADB_BINARY_PATH,
+        target_serial=resolved_settings.resolved_adb_serial,
+        command_timeout_sec=resolved_settings.ADB_COMMAND_TIMEOUT_SEC,
+        runner=adb_runner,
+    )
     sync_worker = EdgeSyncWorker(
         settings=resolved_settings,
         store=edge_store,
         http_client=sync_client,
+        adb_ba_adapter=adb_ba_adapter,
     )
     upstream_bridge = UpstreamBridge(
         settings=resolved_settings,
@@ -377,13 +558,6 @@ def create_edge_app(
         serial_device_path=resolved_settings.QR_SERIAL_DEVICE_PATH,
         serial_listener=qr_serial_listener,
         on_decoded=_publish_serial_qr,
-    )
-    adb_ba_adapter = WorkstationAdbBreathalyzerAdapter(
-        enabled=resolved_settings.ENABLE_LOCAL_ADB_BA,
-        adb_binary=resolved_settings.ADB_BINARY_PATH,
-        target_serial=resolved_settings.resolved_adb_serial,
-        command_timeout_sec=resolved_settings.ADB_COMMAND_TIMEOUT_SEC,
-        runner=adb_runner,
     )
     anpr_adapter = EdgeAnprAdapter(
         enabled=resolved_settings.ENABLE_LOCAL_ANPR,
@@ -422,6 +596,12 @@ def create_edge_app(
     application.state.qr_adapter = qr_adapter
     application.state.adb_ba_adapter = adb_ba_adapter
     application.state.anpr_adapter = anpr_adapter
+    application.state.ba_bridge_state = {
+        "armed_session": None,
+        "last_live_capture": None,
+        "saved_capture_keys": set(),
+        "last_synced_xls_serial_no": None,
+    }
 
     application.add_middleware(
         CORSMiddleware,
@@ -862,6 +1042,7 @@ def create_edge_app(
         evaluator: Annotated[IslandEvaluator, Depends(_get_evaluator)],
         bridge: Annotated[UpstreamBridge, Depends(_get_upstream_bridge)],
         hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
     ) -> BreathalyzerCheckResponse:
         """Capture BAC from local ADB Breathalyzer, enforce locally, and push upstream."""
         if not adb_dep.enabled:
@@ -869,20 +1050,47 @@ def create_edge_app(
                 status_code=status.HTTP_409_CONFLICT,
                 detail="Local ADB Breathalyzer bridge is disabled on this workstation",
             )
-        try:
-            reading = await adb_dep.capture_ba_reading(
-                analyzer_serial_override=payload.analyzer_serial_no,
-                refused_test=payload.refused_test,
-            )
-        except EdgeHardwareDisabledError as exc:
-            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
-        except AdbValidationError as exc:
-            raise HTTPException(status_code=422, detail=str(exc)) from exc
-        except (AdbDeviceError, AdbCommandError) as exc:
-            raise HTTPException(
-                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-                detail=str(exc),
-            ) from exc
+        reading: AdbBreathalyzerReading | None = None
+        live_mem = cast(dict[str, Any] | None, ba_state.get("last_live_capture"))
+        if not payload.refused_test and live_mem is not None:
+            captured_at_mem = cast(datetime | None, live_mem.get("captured_at"))
+            if captured_at_mem is not None and (datetime.now(UTC) - captured_at_mem) <= timedelta(
+                seconds=90
+            ):
+                health = await adb_dep.probe_device_health()
+                if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
+                    bac_mem = round(float(live_mem["value"]), 3)
+                    reading = AdbBreathalyzerReading(
+                        bac_mg_per_100ml=bac_mem,
+                        result=(
+                            BreathalyzerResult.PASS_ZERO_BAC
+                            if bac_mem == 0.0
+                            else BreathalyzerResult.FAIL_POSITIVE_BAC
+                        ),
+                        analyzer_serial_no=(
+                            payload.analyzer_serial_no or f"SC806-{health.device_serial}"
+                        ).upper(),
+                        device_serial=health.device_serial,
+                        test_mode=str(live_mem.get("test_mode") or "Auto"),
+                        captured_at=captured_at_mem,
+                        source_kind="LIVE_CAPTURE_MEM",
+                    )
+
+        if reading is None:
+            try:
+                reading = await adb_dep.capture_ba_reading(
+                    analyzer_serial_override=payload.analyzer_serial_no,
+                    refused_test=payload.refused_test,
+                )
+            except EdgeHardwareDisabledError as exc:
+                raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+            except AdbValidationError as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+            except (AdbDeviceError, AdbCommandError) as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                    detail=str(exc),
+                ) from exc
 
         ba_req = BreathalyzerCheckCreateRequest(
             gate_id=payload.gate_id or cfg.ASSIGNED_GATE_ID,
@@ -916,6 +1124,295 @@ def create_edge_app(
             )
         )
         return response
+
+    @application.post("/api/v1/edge/hardware/ba/arm")
+    async def edge_operator_arm_ba_subject(
+        payload: dict[str, Any],
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(
+                _require_edge_operator(
+                    SystemRole.MASTER_ADMIN,
+                    SystemRole.PASS_AUTHORIZER,
+                    SystemRole.GATE_SENTRY,
+                )
+            ),
+        ],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
+    ) -> dict[str, Any]:
+        """Arm the attached SC806 BA screen with the selected recently punched user."""
+        del principal
+        emp_hint = str(payload.get("identity_id") or payload.get("employee_id") or "").strip()
+        cached = await store_dep.get_identity_by_code_or_pin(emp_hint)
+        fallback_id = (
+            cached.display_pass_code if cached else str(payload.get("employee_id") or emp_hint)
+        )
+        emp_id = str(cached.device_pin) if cached and cached.device_pin is not None else fallback_id
+        emp_name = (
+            f"{cached.rank_or_title} {cached.full_name}".strip()
+            if cached and cached.rank_or_title
+            else (cached.full_name if cached else str(payload.get("employee_name") or emp_id))
+        )
+        gate_id = str(payload.get("gate_id") or (cached.last_gate_id if cached else "") or "")
+        session_uid = f"BS-{int(datetime.now(UTC).timestamp() * 1000)}-{emp_id}"
+        session_obj = {
+            "session_uid": session_uid,
+            "employee_id": emp_id,
+            "employee_name": emp_name,
+            "identity_id": str(cached.id) if cached else payload.get("identity_id"),
+            "gate_id": gate_id,
+            "armed_at": datetime.now(UTC).isoformat(),
+        }
+        ba_state["armed_session"] = session_obj
+        sync_dep.set_armed_ba_session(True)
+        health = await adb_dep.probe_device_health()
+        if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
+            await adb_dep.ensure_reverse_tunnel(health.device_serial)
+            await adb_dep.write_json_file_on_device(
+                health.device_serial,
+                "/sdcard/user/afs_active_session.json",
+                session_obj,
+            )
+        return {
+            "session_uid": session_uid,
+            "employee_id": emp_id,
+            "employee_name": emp_name,
+            "speech_text": f"Armed {emp_name}. Ready for blow.",
+        }
+
+    @application.get(
+        "/api/essl/recent_punches",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    async def ba_usb_recent_punches(
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        limit: Annotated[int, Query(ge=1, le=25)] = 10,
+    ) -> dict[str, Any]:
+        """Serve real recent FRT punches over USB adb-reverse for com.afs.breathcapsule."""
+        punches = await sync_dep.get_merged_recent_punches(limit=limit)
+        return {"items": [_format_punch_for_apk(item) for item in punches]}
+
+    @application.post(
+        "/api/breathalyzer/arm",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    async def ba_usb_arm_subject(
+        payload: Annotated[dict[str, Any], Body(...)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
+    ) -> dict[str, Any]:
+        """Arm a selected recently punched user when tapped in com.afs.breathcapsule."""
+        emp_raw = str(payload.get("employee_id") or "").strip()
+        cached = await store_dep.get_identity_by_code_or_pin(emp_raw) if emp_raw else None
+        punches = await sync_dep.get_merged_recent_punches(limit=15)
+        punch_match = next(
+            (p for p in punches if p.employee_id == emp_raw or p.display_pass_code == emp_raw),
+            None,
+        )
+        emp_name = (
+            (
+                f"{cached.rank_or_title} {cached.full_name}".strip()
+                if cached.rank_or_title
+                else cached.full_name
+            )
+            if cached is not None
+            else (
+                f"{punch_match.rank_or_title} {punch_match.full_name}".strip()
+                if punch_match and punch_match.rank_or_title
+                else (punch_match.full_name if punch_match else (emp_raw or "Unknown"))
+            )
+        )
+        identity_id = (
+            str(cached.id)
+            if cached is not None
+            else (str(punch_match.identity_id) if punch_match and punch_match.identity_id else None)
+        )
+        session_uid = f"BS-{int(datetime.now(UTC).timestamp() * 1000)}-{emp_raw}"
+        session_obj = {
+            "session_uid": session_uid,
+            "employee_id": emp_raw,
+            "employee_name": emp_name,
+            "identity_id": identity_id,
+            "gate_id": (punch_match.gate_id if punch_match else payload.get("source_frt_id")),
+            "armed_at": datetime.now(UTC).isoformat(),
+        }
+        ba_state["armed_session"] = session_obj
+        sync_dep.set_armed_ba_session(True)
+        health = await adb_dep.probe_device_health()
+        if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
+            await adb_dep.write_json_file_on_device(
+                health.device_serial,
+                "/sdcard/user/afs_active_session.json",
+                session_obj,
+            )
+        return {
+            "session_uid": session_uid,
+            "employee_id": emp_raw,
+            "employee_name": emp_name,
+            "speech_text": f"Armed {emp_name}. Ready for blow.",
+        }
+
+    @application.delete(
+        "/api/breathalyzer/queue",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    @application.delete(
+        "/api/breathalyzer/queue/",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    async def ba_usb_clear_queue(
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
+    ) -> dict[str, Any]:
+        """Clear active armed BA session from workstation RAM and device storage."""
+        ba_state["armed_session"] = None
+        sync_dep.set_armed_ba_session(False)
+        health = await adb_dep.probe_device_health()
+        if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
+            await adb_dep.clear_stale_session_files(health.device_serial, force=True)
+        return {"cleared": True}
+
+    @application.post(
+        "/api/breathalyzer/live_capture",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    async def ba_usb_live_capture(
+        payload: Annotated[dict[str, Any], Body(...)],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        evaluator: Annotated[IslandEvaluator, Depends(_get_evaluator)],
+        bridge: Annotated[UpstreamBridge, Depends(_get_upstream_bridge)],
+        hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
+    ) -> dict[str, Any]:
+        """Receive live BA result from SC806 ResultCaptureService and persist to Core DB."""
+        bac_val = round(float(payload.get("value") or 0.0), 3)
+        date_str = str(payload.get("date") or "").strip()
+        time_str = str(payload.get("time") or "").strip()
+        captured_at = _parse_device_timestamp(date_str, time_str, 0.0)
+        emp_hint = str(payload.get("employee_id") or "").strip() or None
+        source_frt = str(payload.get("source_frt_id") or "").strip() or None
+        test_mode = str(payload.get("test_mode") or "Auto").strip() or "Auto"
+
+        ba_state["last_live_capture"] = {
+            "value": bac_val,
+            "date": date_str,
+            "time": time_str,
+            "test_mode": test_mode,
+            "captured_at": captured_at,
+            "employee_id": emp_hint,
+        }
+        dedup_key = f"LIVE:{emp_hint or 'AUTO'}:{date_str}:{time_str}:{bac_val:.3f}"
+        saved, matched_name, _ = await _record_and_publish_ba_result(
+            cfg=cfg,
+            store_dep=store_dep,
+            evaluator=evaluator,
+            bridge=bridge,
+            hw_bus=hw_bus,
+            sync_worker=sync_dep,
+            ba_state=ba_state,
+            bac_mg_per_100ml=bac_val,
+            captured_at=captured_at,
+            analyzer_serial_no=f"SC806-{cfg.WORKSTATION_CODE}",
+            employee_hint=emp_hint,
+            gate_hint=source_frt,
+            actor_service_no="BA-USB-LIVE",
+            notes=f"SC806 Live Capture ({test_mode})",
+            dedup_key=dedup_key,
+        )
+        speech_prefix = (
+            f"Alcohol detected {bac_val:.1f} mg for {matched_name}"
+            if bac_val > 0.0
+            else f"Cleared {matched_name}"
+        )
+        return {
+            "matched_employee_name": matched_name,
+            "speak_text": speech_prefix,
+            "saved_to_db": saved,
+            "bac_mg_per_100ml": bac_val,
+        }
+
+    @application.post(
+        "/api/breathalyzer/sync",
+        dependencies=[Depends(_require_local_adb_loopback)],
+    )
+    async def ba_usb_xls_sync(
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        evaluator: Annotated[IslandEvaluator, Depends(_get_evaluator)],
+        bridge: Annotated[UpstreamBridge, Depends(_get_upstream_bridge)],
+        hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
+        force_pull: bool = True,
+        threshold: float = 0.0,
+    ) -> dict[str, Any]:
+        """Pull new SC806 test_record.xls blows and persist new records to Core DB."""
+        del force_pull, threshold
+        health = await adb_dep.probe_device_health()
+        if health.state is not EdgeHardwareDeviceState.CONNECTED_READY or not health.device_serial:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail=health.detail or "ADB Breathalyzer unavailable",
+            )
+        records = await adb_dep.pull_xls_records(health.device_serial)
+        if not records:
+            return {"newly_added": 0, "latest_serial_no": 0, "new_records": []}
+
+        sorted_recs = sorted(records, key=lambda r: r.serial_no)
+        latest_sn = sorted_recs[-1].serial_no
+        last_sn = cast(int | None, ba_state.get("last_synced_xls_serial_no"))
+        if last_sn is None:
+            # First pull sets baseline at existing history so historical logs are not re-imported.
+            ba_state["last_synced_xls_serial_no"] = latest_sn
+            target_recs = sorted_recs[-1:]
+        else:
+            target_recs = [r for r in sorted_recs if r.serial_no > last_sn]
+            ba_state["last_synced_xls_serial_no"] = latest_sn
+
+        new_records: list[dict[str, Any]] = []
+        clock_off = health.clock_offset_sec or 0.0
+        for rec in target_recs:
+            captured_at = _parse_device_timestamp(rec.date, rec.time, clock_off)
+            dedup_key = f"XLS:{health.device_serial}:{rec.serial_no}"
+            saved, matched_name, _ = await _record_and_publish_ba_result(
+                cfg=cfg,
+                store_dep=store_dep,
+                evaluator=evaluator,
+                bridge=bridge,
+                hw_bus=hw_bus,
+                sync_worker=sync_dep,
+                ba_state=ba_state,
+                bac_mg_per_100ml=rec.value,
+                captured_at=captured_at,
+                analyzer_serial_no=(rec.device_no or f"SC806-{health.device_serial}").upper(),
+                employee_hint=None,
+                actor_service_no="BA-USB-SYNC",
+                notes=f"SC806 XLS #{rec.serial_no} ({rec.test_mode})",
+                dedup_key=dedup_key,
+            )
+            if saved or last_sn is not None:
+                new_records.append(
+                    {
+                        "serial_no": rec.serial_no,
+                        "value": rec.value,
+                        "matched_employee_name": matched_name,
+                        "saved_to_db": saved,
+                    }
+                )
+        return {
+            "newly_added": len(new_records),
+            "latest_serial_no": latest_sn,
+            "new_records": new_records,
+        }
 
     @application.post(
         "/api/v1/edge/hardware/anpr/ingest",

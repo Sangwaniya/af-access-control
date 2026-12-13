@@ -51,7 +51,6 @@ import {
   RefreshIcon,
   SearchIcon,
   ShieldIcon,
-  TvIcon,
   VehicleIcon,
   VisitorPassIcon,
 } from "../components/Icons";
@@ -70,7 +69,6 @@ interface CommandDashboardTabProps {
   manualCheckoutRequiresTicket: boolean;
   refreshSignal?: number;
   onNavigateTab?: (tab: AppTabId) => void;
-  onOpenWall: (gateId: string) => void;
   onInspectEntity: (entity: InspectedEntity) => void;
 }
 
@@ -96,7 +94,6 @@ export function CommandDashboardTab({
   manualCheckoutRequiresTicket,
   refreshSignal = 0,
   onNavigateTab,
-  onOpenWall,
   onInspectEntity,
 }: CommandDashboardTabProps) {
   const [summary, setSummary] = useState<LivePresenceSummaryResponse | null>(null);
@@ -241,15 +238,11 @@ export function CommandDashboardTab({
         if (zoneRosterFilter === "SCHOOL_AMBER") {
           return g === "G4_KV_SCHOOL" || r.category_or_zone === "SCHOOL_AMBER";
         }
-        if (zoneRosterFilter === "QRT_PATROL") {
-          return g === "QRT_HANDHELD";
-        }
         return (
           g !== "G5_TECH" &&
           g !== "G6_WELFARE" &&
           g !== "G7_TARANG" &&
           g !== "G4_KV_SCHOOL" &&
-          g !== "QRT_HANDHELD" &&
           r.category_or_zone !== "TECHNICAL_RED" &&
           r.category_or_zone !== "SCHOOL_AMBER"
         );
@@ -406,7 +399,7 @@ export function CommandDashboardTab({
         <VStack gap={0.5}>
           <Heading level={2}>Station Live Command</Heading>
           <Text type="supporting" color="secondary">
-            Live base headcount, Entered-Not-Exited ledger &amp; 55&quot; Smart TV corridor links
+            Live base headcount, gate occupancy telemetry &amp; Entered-Not-Exited ledger
           </Text>
         </VStack>
         <HStack gap={2} wrap="wrap">
@@ -442,20 +435,6 @@ export function CommandDashboardTab({
               />
             </>
           )}
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={<TvIcon width={14} height={14} />}
-            label="Launch Main Gate TV"
-            onClick={() => onOpenWall("G2_MAIN")}
-          />
-          <Button
-            size="sm"
-            variant="secondary"
-            icon={<TvIcon width={14} height={14} />}
-            label="Launch Tech Gate TV"
-            onClick={() => onOpenWall("G5_TECH")}
-          />
           {canExportReports && (
             <Button
               size="sm"
@@ -619,7 +598,6 @@ export function CommandDashboardTab({
               "ZONE_A_DOMESTIC",
               "SCHOOL_AMBER",
               "ZONE_BC_TECHNICAL",
-              "QRT_PATROL",
             ]
               .map((zid) => summary.zone_occupancy?.[zid])
               .filter((z): z is NonNullable<typeof z> => Boolean(z))
@@ -692,7 +670,6 @@ export function CommandDashboardTab({
         summary={summary}
         selectedGateFilter={gateRosterFilter}
         onSelectGateFilter={(gid) => setGateRosterFilter(gid)}
-        onOpenWall={onOpenWall}
       />
 
       {/* Entered But Not Exited */}
@@ -1046,6 +1023,7 @@ export function CommandDashboardTab({
               hasClear
             />
             <Selector
+              placement="below"
               label="Gate"
               value={searchGate}
               options={[
@@ -1065,6 +1043,7 @@ export function CommandDashboardTab({
               hasClear
             />
             <Selector
+              placement="below"
               label="Decision"
               value={searchDecision}
               options={[
@@ -1158,6 +1137,7 @@ export function CommandDashboardTab({
               <LayoutContent>
                 <VStack gap={3}>
                   <Selector
+                    placement="below"
                     label="Exit Gate"
                     value={checkoutGate}
                     options={STATION_GATES.map((g) => ({

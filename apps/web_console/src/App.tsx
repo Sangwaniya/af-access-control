@@ -15,6 +15,7 @@ import {
 import type {
   ActiveGovernanceBootstrapResponse,
   DeviceResponse,
+  FormTemplateResponse,
   GateAccessWindowResponse,
   OperatorLoginResponse,
   OperatorMeResponse,
@@ -31,12 +32,18 @@ import {
 } from "./components/EntityInspectorDrawer";
 import { formatOperatorError } from "./components/FeedbackBanner";
 import { StationShell, type NavTabItem } from "./components/StationShell";
+import { AuditLogsTab } from "./pages/AuditLogsTab";
+import { BaMachineTab } from "./pages/BaMachineTab";
 import { CommandDashboardTab } from "./pages/CommandDashboardTab";
 import { DevicesAndQueuesTab } from "./pages/DevicesAndQueuesTab";
 import { EnrollmentAndQrRenewTab } from "./pages/EnrollmentAndQrRenewTab";
+import { FormBuilderTab } from "./pages/FormBuilderTab";
 import { GateTvWallScreen } from "./pages/GateTvWallScreen";
 import { LoginScreen } from "./pages/LoginScreen";
 import { PolicyAndRuleStudioTab } from "./pages/PolicyAndRuleStudioTab";
+import { SystemHaAndUpgradeTab } from "./pages/SystemHaAndUpgradeTab";
+import { UniversalSearchTab } from "./pages/UniversalSearchTab";
+import { UsersAndRolesTab } from "./pages/UsersAndRolesTab";
 import { VehicleComplianceTab } from "./pages/VehicleComplianceTab";
 import { VisitorRfidAndBaTab } from "./pages/VisitorRfidAndBaTab";
 
@@ -44,9 +51,15 @@ export type AppTabId =
   | "command"
   | "enrollment"
   | "visitors"
+  | "ba_machine"
   | "vehicles"
+  | "search"
   | "devices"
-  | "policy";
+  | "users"
+  | "policy"
+  | "forms"
+  | "audit"
+  | "system";
 
 type ParsedRoute =
   | { kind: "WALL"; gateId: string; kioskTokenFromUrl: string | null }
@@ -67,9 +80,10 @@ function parseRoute(pathname: string, search: string): ParsedRoute {
   if (cleanPath === "/login") {
     return { kind: "LOGIN" };
   }
-  const appMatch = /^\/app\/(command|enrollment|visitors|vehicles|devices|policy)$/i.exec(
-    cleanPath
-  );
+  const appMatch =
+    /^\/app\/(command|enrollment|visitors|ba_machine|vehicles|search|devices|users|policy|forms|audit|system)$/i.exec(
+      cleanPath
+    );
   if (appMatch && appMatch[1]) {
     return {
       kind: "APP",
@@ -118,6 +132,22 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
     });
   }
 
+  const canBaMachine =
+    me.role === "MASTER_ADMIN" ||
+    me.role === "PASS_AUTHORIZER" ||
+    me.role === "GATE_SENTRY" ||
+    me.role === "COMMAND_VIEWER" ||
+    caps.has("ISSUE_VISITOR_PASS") ||
+    caps.has("RUN_WATCHDOG_AND_ACK_ALERTS");
+
+  if (canBaMachine) {
+    tabs.push({
+      id: "ba_machine",
+      label: "BA Machine & Breathalyzer",
+      section: "OPERATIONS",
+    });
+  }
+
   const canVehicles =
     me.role === "MASTER_ADMIN" ||
     me.role === "PASS_AUTHORIZER" ||
@@ -133,18 +163,47 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
     });
   }
 
+  tabs.push({
+    id: "search",
+    label: "Universal Search",
+    section: "OPERATIONS",
+  });
+
   if (me.role === "MASTER_ADMIN" || me.role === "PASS_AUTHORIZER") {
     tabs.push({
       id: "devices",
-      label: "38-FRT Devices & Queues",
+      label: "Devices & Workstations",
       section: "ADMIN",
     });
   }
 
   if (me.role === "MASTER_ADMIN") {
     tabs.push({
+      id: "users",
+      label: "Users, Roles & Access",
+      section: "ADMIN",
+    });
+    tabs.push({
       id: "policy",
       label: "Policy & Rule Studio",
+      section: "ADMIN",
+    });
+    tabs.push({
+      id: "forms",
+      label: "Form Builder Studio",
+      section: "ADMIN",
+    });
+    tabs.push({
+      id: "audit",
+      label: "Audit Logs",
+      section: "ADMIN",
+    });
+  }
+
+  if (me.role === "MASTER_ADMIN" || me.role === "COMMAND_VIEWER") {
+    tabs.push({
+      id: "system",
+      label: "System HA, Backups & USB Upgrade",
       section: "ADMIN",
     });
   }
@@ -164,6 +223,7 @@ export function App() {
     useState<ActiveGovernanceBootstrapResponse | null>(null);
   const [windows, setWindows] = useState<GateAccessWindowResponse[]>([]);
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
+  const [formTemplates, setFormTemplates] = useState<FormTemplateResponse[]>([]);
   const [inspectedEntity, setInspectedEntity] =
     useState<InspectedEntity | null>(null);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -203,7 +263,7 @@ export function App() {
     setLoadingSession(true);
     setSessionError(null);
     try {
-      const [meResp, govResp, winResp, devResp] = await Promise.all([
+      const [meResp, govResp, winResp, devResp, tplResp] = await Promise.all([
         apiRequest<OperatorMeResponse>("/api/v1/auth/me", { token: tok }),
         apiRequest<ActiveGovernanceBootstrapResponse>(
           "/api/v1/policies/active/bootstrap",
@@ -215,11 +275,16 @@ export function App() {
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token: tok }).catch(
           () => []
         ),
+        apiRequest<FormTemplateResponse[]>(
+          "/api/v1/forms/templates?active_only=true",
+          { token: tok }
+        ).catch(() => []),
       ]);
       setMe(meResp);
       setGovernance(govResp);
       setWindows(winResp);
       setDevices(devResp);
+      setFormTemplates(Array.isArray(tplResp) ? tplResp : []);
     } catch (err) {
       setSessionError(
         formatOperatorError(err, "Failed to validate operator session")
@@ -271,6 +336,21 @@ export function App() {
     }
   }
 
+  async function refreshFormTemplatesOnly() {
+    if (!token) return;
+    try {
+      const tpls = await apiRequest<FormTemplateResponse[]>(
+        "/api/v1/forms/templates?active_only=true",
+        { token }
+      );
+      if (Array.isArray(tpls)) {
+        setFormTemplates(tpls);
+      }
+    } catch {
+      // Keep prior templates on transient error
+    }
+  }
+
   async function refreshWindowsOnly() {
     if (!token) return;
     try {
@@ -284,9 +364,21 @@ export function App() {
     }
   }
 
+  async function refreshDevicesOnly() {
+    if (!token) return;
+    try {
+      const devs = await apiRequest<DeviceResponse[]>("/api/v1/devices", {
+        token,
+      });
+      setDevices(devs);
+    } catch {
+      // Keep prior devices on transient error
+    }
+  }
+
   async function handleInspectorDataChanged() {
     setRefreshSignal((prev) => prev + 1);
-    await refreshWindowsOnly();
+    await Promise.all([refreshWindowsOnly(), refreshDevicesOnly()]);
   }
 
   // Dedicated 55" HDMI-2 Smart TV Kiosk Wall Screen
@@ -305,9 +397,6 @@ export function App() {
       <ConsoleProviders mode={colorMode}>
         <LoginScreen
           onLoginSuccess={handleLoginSuccess}
-          onOpenWall={(gateId) =>
-            navigateTo(`/wall/${encodeURIComponent(gateId)}`)
-          }
           colorMode={colorMode}
           onToggleColorMode={handleToggleColorMode}
         />
@@ -405,9 +494,6 @@ export function App() {
             manualCheckoutRequiresTicket={manualCheckoutRequiresTicket}
             refreshSignal={refreshSignal}
             onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
-            onOpenWall={(gateId) =>
-              navigateTo(`/wall/${encodeURIComponent(gateId)}`)
-            }
             onInspectEntity={setInspectedEntity}
           />
         )}
@@ -417,6 +503,7 @@ export function App() {
             me={me}
             token={token}
             activePolicy={activePolicy}
+            formTemplates={formTemplates}
             refreshSignal={refreshSignal}
             onInspectEntity={setInspectedEntity}
           />
@@ -427,6 +514,16 @@ export function App() {
             me={me}
             token={token}
             activePolicy={activePolicy}
+            formTemplates={formTemplates}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
+          />
+        )}
+
+        {effectiveTab === "ba_machine" && (
+          <BaMachineTab
+            me={me}
+            token={token}
             refreshSignal={refreshSignal}
             onInspectEntity={setInspectedEntity}
           />
@@ -436,8 +533,20 @@ export function App() {
           <VehicleComplianceTab
             me={me}
             token={token}
+            formTemplates={formTemplates}
             refreshSignal={refreshSignal}
             onInspectEntity={setInspectedEntity}
+          />
+        )}
+
+        {effectiveTab === "search" && (
+          <UniversalSearchTab
+            me={me}
+            token={token}
+            formTemplates={formTemplates}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
+            onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
           />
         )}
 
@@ -446,9 +555,21 @@ export function App() {
             me={me}
             token={token}
             refreshSignal={refreshSignal}
-            onOpenWall={(gateId) =>
-              navigateTo(`/wall/${encodeURIComponent(gateId)}`)
-            }
+            onDevicesChanged={refreshDevicesOnly}
+          />
+        )}
+
+        {effectiveTab === "users" && me.role === "MASTER_ADMIN" && (
+          <UsersAndRolesTab
+            me={me}
+            token={token}
+            windows={windows}
+            devices={devices}
+            formTemplates={formTemplates}
+            refreshSignal={refreshSignal}
+            onInspectEntity={setInspectedEntity}
+            onDataChanged={handleInspectorDataChanged}
+            onWindowsChanged={refreshWindowsOnly}
           />
         )}
 
@@ -457,6 +578,26 @@ export function App() {
             me={me}
             token={token}
             onGovernanceUpdated={refreshGovernanceOnly}
+          />
+        )}
+
+        {effectiveTab === "forms" && me.role === "MASTER_ADMIN" && (
+          <FormBuilderTab
+            me={me}
+            token={token}
+            onTemplatesUpdated={refreshFormTemplatesOnly}
+          />
+        )}
+
+        {effectiveTab === "audit" && me.role === "MASTER_ADMIN" && (
+          <AuditLogsTab me={me} token={token} refreshSignal={refreshSignal} />
+        )}
+
+        {effectiveTab === "system" && (
+          <SystemHaAndUpgradeTab
+            me={me}
+            token={token}
+            refreshSignal={refreshSignal}
           />
         )}
       </StationShell>

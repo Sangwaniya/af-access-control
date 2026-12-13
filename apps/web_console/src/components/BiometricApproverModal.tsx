@@ -1,20 +1,26 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { Collapsible } from "@astryxdesign/core/Collapsible";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import {
+  Layout,
+  LayoutContent,
+  LayoutFooter,
+  LayoutHeader,
+} from "@astryxdesign/core/Layout";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
-import { Step, Stepper } from "@astryxdesign/core/Stepper";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { ApiError, apiRequest } from "../api/client";
 import type {
+  ApproverBiometricStatusResponse,
   ApproverStampRecord,
   ApproverTicketResponse,
   DeskLatestApproverTicketResponse,
@@ -24,6 +30,7 @@ import type {
   VerificationMethod,
 } from "../api/types";
 import { translateErrorMessage } from "../utils/humanLabels";
+import { formatOperatorError } from "./FeedbackBanner";
 import { FingerprintIcon } from "./Icons";
 import { VerifyingOfficersModal } from "./VerifyingOfficersModal";
 
@@ -40,14 +47,13 @@ interface BiometricApproverModalProps {
   onCancel: () => void;
 }
 
-const DEFAULT_DESK_SERIAL = "ESSL-SULUR-001";
 const DESK_PREF_STORAGE_KEY = "afs_sulur_selected_approver_desk";
 
 function readStoredDeskSerial(): string {
   try {
-    return window.localStorage.getItem(DESK_PREF_STORAGE_KEY) || DEFAULT_DESK_SERIAL;
+    return window.localStorage.getItem(DESK_PREF_STORAGE_KEY) || "";
   } catch {
-    return DEFAULT_DESK_SERIAL;
+    return "";
   }
 }
 
@@ -90,6 +96,11 @@ export function BiometricApproverModal({
   const [selectedApproverServiceNo, setSelectedApproverServiceNo] =
     useState<string>("");
   const [officersModalOpen, setOfficersModalOpen] = useState(false);
+  const [bioStatus, setBioStatus] = useState<ApproverBiometricStatusResponse | null>(null);
+  const [bootstrapServiceNo, setBootstrapServiceNo] = useState("ADMIN-01");
+  const [bootstrapPassword, setBootstrapPassword] = useState("");
+  const [bootstrapBusy, setBootstrapBusy] = useState(false);
+  const consumedTicketsRef = useRef<Set<string>>(new Set());
 
   const loadVerifyingOfficers = useCallback(async () => {
     if (!isOpen || !token) return;
@@ -138,6 +149,22 @@ export function BiometricApproverModal({
     operatorRole === "PASS_AUTHORIZER" ||
     operatorRole === "DATA_FEEDER";
 
+  const loadApproverBioStatus = useCallback(async () => {
+    if (!token) {
+      setBioStatus(null);
+      return;
+    }
+    try {
+      const statusResp = await apiRequest<ApproverBiometricStatusResponse>(
+        "/api/v1/auth/approver-biometric-status",
+        { token }
+      );
+      setBioStatus(statusResp);
+    } catch {
+      setBioStatus(null);
+    }
+  }, [token]);
+
   useEffect(() => {
     if (!isOpen) {
       return;
@@ -146,7 +173,9 @@ export function BiometricApproverModal({
     setDetectedStamp(null);
     setCountdownSec(0);
     setManualTicket("");
+    setBootstrapPassword("");
     setErrorMsg(null);
+    void loadApproverBioStatus();
     const saved = readStoredDeskSerial();
     setSelectedSerial(saved);
     setPollingStatus(
@@ -162,7 +191,8 @@ export function BiometricApproverModal({
         if (cancelled) {
           return;
         }
-        const approverDesks = devices.filter(
+        const deviceList = Array.isArray(devices) ? devices : [];
+        const approverDesks = deviceList.filter(
           (d) =>
             d.is_enabled &&
             (d.operational_mode === "PASS_GATE_ENROLL_IN" ||
@@ -178,6 +208,11 @@ export function BiometricApproverModal({
             setSelectedSerial(chosen.serial_number);
             saveStoredDeskSerial(chosen.serial_number);
           }
+        } else {
+          setSelectedSerial("");
+          setPollingStatus(
+            "No Desk FRT registered yet — use Admin/Verifier ID & Password above until an officer enrolls biometrics."
+          );
         }
       } catch {
         // Keep stored/default desk serial when device list is unavailable
@@ -187,10 +222,15 @@ export function BiometricApproverModal({
     return () => {
       cancelled = true;
     };
-  }, [isOpen, token]);
+  }, [isOpen, loadApproverBioStatus, token]);
 
   const pollDeskTicket = useCallback(async () => {
-    if (!isOpen || !selectedSerial || !canPollDesk) {
+    if (
+      !isOpen ||
+      !selectedSerial ||
+      !canPollDesk ||
+      !desks.some((d) => d.serial_number === selectedSerial)
+    ) {
       return;
     }
     try {
@@ -198,18 +238,27 @@ export function BiometricApproverModal({
         `/api/v1/adms/desks/${encodeURIComponent(selectedSerial)}/latest-approver-ticket`,
         { token }
       );
-      if (resp.available && resp.ticket && resp.approver_stamp) {
+      if (
+        resp.available &&
+        resp.ticket &&
+        resp.approver_stamp &&
+        !consumedTicketsRef.current.has(resp.ticket)
+      ) {
         setDetectedTicket(resp.ticket);
         setDetectedStamp(resp.approver_stamp);
         setCountdownSec(resp.expires_in_sec);
         setPollingStatus("Live biometric Authorizer Stamp verified");
+      } else if (!resp.available && detectedTicket) {
+        setDetectedTicket("");
+        setDetectedStamp(null);
+        setCountdownSec(0);
       }
     } catch (err) {
       if (err instanceof ApiError && err.status !== 404) {
         setPollingStatus(`Desk poll notice: ${err.detail}`);
       }
     }
-  }, [canPollDesk, isOpen, selectedSerial, token]);
+  }, [canPollDesk, desks, detectedTicket, isOpen, selectedSerial, token]);
 
   useEffect(() => {
     if (!isOpen || !canPollDesk) {
@@ -229,7 +278,17 @@ export function BiometricApproverModal({
       return;
     }
     const tick = window.setInterval(() => {
-      setCountdownSec((prev) => (prev > 0 ? prev - 1 : 0));
+      setCountdownSec((prev) => {
+        if (prev <= 1) {
+          setDetectedTicket("");
+          setDetectedStamp(null);
+          setPollingStatus(
+            "Previous scan timed out — scan Face or Fingerprint on Desk FRT again."
+          );
+          return 0;
+        }
+        return prev - 1;
+      });
     }, 1000);
     return () => {
       window.clearInterval(tick);
@@ -245,7 +304,7 @@ export function BiometricApproverModal({
 
   const selectedDeskName = useMemo(() => {
     const found = desks.find((d) => d.serial_number === selectedSerial);
-    return found ? found.display_name : "Pass Gate Counter 1";
+    return found ? found.display_name : "Pass Gate / Enrollment Desk FRT";
   }, [desks, selectedSerial]);
 
   const deskOptions = useMemo(() => {
@@ -257,11 +316,41 @@ export function BiometricApproverModal({
     }
     return [
       {
-        value: DEFAULT_DESK_SERIAL,
-        label: `Pass Gate Counter 1 (${DEFAULT_DESK_SERIAL})`,
+        value: "",
+        label: "No Desk FRT approved yet — approve FRT #1 in Devices & Queues",
       },
     ];
   }, [desks]);
+
+  async function handleBootstrapPasswordSubmit() {
+    setErrorMsg(null);
+    setBootstrapBusy(true);
+    try {
+      const resp = await apiRequest<ApproverTicketResponse>(
+        "/api/v1/auth/approver-tickets/bootstrap-password",
+        {
+          method: "POST",
+          token,
+          body: {
+            service_no: bootstrapServiceNo.trim(),
+            password: bootstrapPassword,
+            action: expectedAction,
+          },
+        }
+      );
+      setBootstrapPassword("");
+      await onConfirm(resp.ticket, resp.approver_stamp);
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(
+          err,
+          "Admin/Verifier ID or password verification failed"
+        )
+      );
+    } finally {
+      setBootstrapBusy(false);
+    }
+  }
 
   async function handleMintDirect() {
     setErrorMsg(null);
@@ -299,17 +388,29 @@ export function BiometricApproverModal({
     if (submitting) {
       return;
     }
-    if (!activeTicket) {
+    const ticketToUse = activeTicket;
+    const stampToUse = detectedStamp;
+    if (!ticketToUse) {
       setErrorMsg(
         "Scan a live Face/Fingerprint at the Pass Gate FRT or enter a valid approver ticket."
       );
       return;
     }
+    consumedTicketsRef.current.add(ticketToUse);
     setErrorMsg(null);
     setSubmitting(true);
     try {
-      await onConfirm(activeTicket, detectedStamp);
+      await onConfirm(ticketToUse, stampToUse);
     } catch (err) {
+      setDetectedTicket("");
+      setDetectedStamp(null);
+      setCountdownSec(0);
+      if (manualTicket.trim()) {
+        setManualTicket("");
+      }
+      setPollingStatus(
+        "Scan consumed — scan Face or Fingerprint on Desk FRT again to retry."
+      );
       setErrorMsg(
         err instanceof ApiError
           ? translateErrorMessage(err.status, err.detail)
@@ -330,63 +431,48 @@ export function BiometricApproverModal({
           onCancel();
         }
       }}
-      width={620}
+      width={580}
+      maxHeight="88dvh"
       purpose="form"
-      padding={0}
     >
       <Layout
-        padding={4}
         header={
-          <DialogHeader
-            title="Maker-Checker Biometric Approver Lock"
-            subtitle={`Action: ${actionLabel}`}
-            onOpenChange={(open) => {
-              if (!open && !submitting) {
-                onCancel();
+          <LayoutHeader hasDivider>
+            <DialogHeader
+              title="Authorizer Verification"
+              subtitle={actionLabel}
+              onOpenChange={(open) => {
+                if (!open && !submitting) {
+                  onCancel();
+                }
+              }}
+              endContent={
+                <Badge variant="blue" label="60s Single-Use Scan" />
               }
-            }}
-            endContent={
-              <Badge variant="blue" label="60s Single-Use Stamp" />
-            }
-          />
+            />
+          </LayoutHeader>
         }
         content={
           <LayoutContent>
-            <VStack gap={4}>
-              <Stepper
-                activeStep={activeTicket ? 1 : 0}
-                density="compact"
-                label="Biometric Authorization Steps"
-              >
-                <Step
-                  step={0}
-                  label="Select Workstation Desk"
-                  description="Saved for this workstation"
-                />
-                <Step
-                  step={1}
-                  label="Authorizer Face / Finger Scan"
-                  description={activeTicket ? "Verified" : "Listening every 1.5s"}
-                />
-              </Stepper>
-
+            <VStack gap={3}>
               {token && (
                 <Card padding={3}>
                   <VStack gap={2}>
                     <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                       <Text type="supporting" weight="bold">
-                        Verifying Officer Registry (Authorized Signatory)
+                        Authorized Verifying Officer
                       </Text>
                       <Button
                         size="sm"
                         variant="secondary"
-                        label="Manage Verifying Officers &amp; FRT"
+                        label="Manage Verifying Officers & FRT"
                         onClick={() => setOfficersModalOpen(true)}
                       />
                     </HStack>
                     {officerOptions.length > 0 ? (
                       <Selector
-                        label="Verifying Officer Issuing / Checking Pass"
+                        placement="below"
+                        label="Verifying Officer"
                         value={selectedApproverServiceNo}
                         options={officerOptions}
                         onChange={(val) => {
@@ -395,11 +481,11 @@ export function BiometricApproverModal({
                       />
                     ) : (
                       <Text type="supporting" color="secondary">
-                        No verifying officers registered yet. Register and enroll face/finger on Pass Desk FRT.
+                        No verifying officers registered yet. Add one via Manage Verifying Officers &amp; FRT.
                       </Text>
                     )}
                     {selectedOfficer && (
-                      <HStack gap={2} wrap="wrap">
+                      <HStack gap={1.5} wrap="wrap">
                         <Badge
                           variant="blue"
                           label={`Desk FRT PIN: ${selectedOfficer.device_pin ?? "Unassigned"}`}
@@ -422,47 +508,93 @@ export function BiometricApproverModal({
                 </Card>
               )}
 
-              <Grid columns={{ minWidth: 220 }} gap={3}>
-                <Selector
-                  label="Pass Gate / Enrollment Desk FRT"
-                  value={selectedSerial}
-                  options={deskOptions}
-                  onChange={(val) => {
-                    if (val) {
-                      setSelectedSerial(val);
-                      saveStoredDeskSerial(val);
-                    }
-                  }}
-                />
-                <Selector
-                  label="Biometric Modality"
-                  value={verifyMethod}
-                  options={[
-                    { value: "FACE", label: "Face Scan (Visible Light)" },
-                    { value: "FINGERPRINT", label: "Fingerprint Sensor" },
-                  ]}
-                  onChange={(val) => {
-                    if (val) {
-                      setVerifyMethod(val as VerificationMethod);
-                    }
-                  }}
-                />
-              </Grid>
+              {bioStatus?.bootstrap_password_allowed && (
+                <Card padding={3} variant="blue">
+                  <VStack gap={2}>
+                    <Banner
+                      status="info"
+                      collapsible={false}
+                      title="First-Time Setup Approval (Admin / Verifier Password)"
+                      description="No Admin or Verifier biometrics are registered on an FRT yet. Enter your active Service No and Password below to approve; once biometrics are registered, ID/Password fallback locks automatically."
+                    />
+                    <Grid columns={{ minWidth: 200, max: 2 }} gap={2}>
+                      <TextInput
+                        label="Admin / Verifier Service No"
+                        value={bootstrapServiceNo}
+                        onChange={setBootstrapServiceNo}
+                        placeholder="e.g., ADMIN-01"
+                        isRequired
+                      />
+                      <TextInput
+                        label="Admin / Verifier Password"
+                        type="password"
+                        value={bootstrapPassword}
+                        onChange={setBootstrapPassword}
+                        placeholder="Enter approver password"
+                        isRequired
+                      />
+                    </Grid>
+                    <HStack hAlign="end">
+                      <Button
+                        size="sm"
+                        variant="primary"
+                        label="Verify ID & Password & Authorize"
+                        isLoading={bootstrapBusy}
+                        isDisabled={
+                          bootstrapBusy ||
+                          submitting ||
+                          !bootstrapServiceNo.trim() ||
+                          !bootstrapPassword
+                        }
+                        onClick={() => void handleBootstrapPasswordSubmit()}
+                      />
+                    </HStack>
+                  </VStack>
+                </Card>
+              )}
+
+              {(desks.length > 0 || !bioStatus?.bootstrap_password_allowed) && (
+                <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                  <Selector
+                    placement="below"
+                    label="Pass Gate / Desk FRT"
+                    value={selectedSerial}
+                    options={deskOptions}
+                    onChange={(val) => {
+                      if (val) {
+                        setSelectedSerial(val);
+                        saveStoredDeskSerial(val);
+                      }
+                    }}
+                  />
+                  <Selector
+                    placement="below"
+                    label="Verification Sensor"
+                    value={verifyMethod}
+                    options={[
+                      { value: "FACE", label: "Face Scan (Visible Light)" },
+                      { value: "FINGERPRINT", label: "Fingerprint Sensor" },
+                    ]}
+                    onChange={(val) => {
+                      if (val) {
+                        setVerifyMethod(val as VerificationMethod);
+                      }
+                    }}
+                  />
+                </Grid>
+              )}
 
               {detectedStamp ? (
                 <Banner
                   status="success"
                   collapsible={false}
                   title={`Verified: ${detectedStamp.approver_rank} ${detectedStamp.approver_full_name} (${detectedStamp.approver_service_no})`}
-                  description={`Terminal: ${detectedStamp.device_display_name} · ${detectedStamp.verify_method} · ${countdownSec}s remaining`}
+                  description={`${detectedStamp.device_display_name} · ${detectedStamp.verify_method} scan accepted · click Confirm & Execute`}
                   endContent={
-                    <HStack gap={1.5}>
-                      <Badge variant="green" label={detectedStamp.verify_method} />
-                      <Badge variant="yellow" label={`Expires in ${countdownSec}s`} />
-                    </HStack>
+                    <Badge variant="yellow" label={`Expires in ${countdownSec}s`} />
                   }
                 />
-              ) : (
+              ) : canPollDesk && desks.length > 0 ? (
                 <Banner
                   status="info"
                   collapsible={false}
@@ -473,45 +605,58 @@ export function BiometricApproverModal({
                       label="Listening for Authorizer biometric scan"
                     />
                   }
-                  title={`Waiting for Authorizer Face or Fingerprint on ${selectedDeskName}...`}
+                  title={`Scan Face or Fingerprint on ${selectedDeskName}`}
                   description={pollingStatus}
+                  endContent={
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Check Now"
+                      isDisabled={submitting}
+                      onClick={() => void pollDeskTicket()}
+                    />
+                  }
                 />
-              )}
+              ) : null}
 
-              <TextInput
-                label="Approver Ticket Override"
-                description="Air-gapped manual entry only; leave blank when using Desk FRT"
-                value={manualTicket}
-                onChange={(val) => setManualTicket(val)}
-                placeholder="apv1..."
-                hasClear
-              />
+              {canMintDirect &&
+                desks.length > 0 &&
+                expectedAction !== "PASS_APPROVAL" && (
+                  <HStack hAlign="start">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<FingerprintIcon width={15} height={15} />}
+                      label="Mint Live Approver Stamp"
+                      isDisabled={submitting}
+                      onClick={() => void handleMintDirect()}
+                    />
+                  </HStack>
+                )}
+
+              <Collapsible
+                defaultIsOpen={operatorRole === "GATE_SENTRY"}
+                trigger={
+                  <Text type="supporting" color="secondary">
+                    Offline Manual Ticket Override (Sentry / Air-Gapped)
+                  </Text>
+                }
+              >
+                <VStack gap={2}>
+                  <TextInput
+                    label="Approver Ticket Override"
+                    description="Manual approval token for disconnected consoles; leave blank when scanning at Desk FRT"
+                    value={manualTicket}
+                    onChange={(val) => setManualTicket(val)}
+                    placeholder="apv1..."
+                    hasClear
+                  />
+                </VStack>
+              </Collapsible>
 
               {errorMsg && (
                 <Banner status="error" title={errorMsg} collapsible={false} />
               )}
-
-              <HStack gap={2} wrap="wrap">
-                {canPollDesk && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    label="Poll Desk FRT"
-                    isDisabled={submitting}
-                    onClick={() => void pollDeskTicket()}
-                  />
-                )}
-                {canMintDirect && (
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    icon={<FingerprintIcon width={15} height={15} />}
-                    label="Mint Live Approver Stamp"
-                    isDisabled={submitting}
-                    onClick={() => void handleMintDirect()}
-                  />
-                )}
-              </HStack>
             </VStack>
           </LayoutContent>
         }
@@ -519,7 +664,9 @@ export function BiometricApproverModal({
           <LayoutFooter hasDivider>
             <HStack hAlign="between" vAlign="center" width="100%" gap={2}>
               <Text type="supporting" color="secondary">
-                PIN/RFID bypass disabled ({expectedAction})
+                {bioStatus && !bioStatus.bootstrap_password_allowed
+                  ? `FRT lock active (${bioStatus.enrolled_officer_count} enrolled officer${bioStatus.enrolled_officer_count === 1 ? "" : "s"})`
+                  : "Single-use biometric authorization"}
               </Text>
               <HStack gap={2}>
                 <Button
@@ -551,6 +698,7 @@ export function BiometricApproverModal({
           onClose={() => setOfficersModalOpen(false)}
           onUpdated={() => {
             void loadVerifyingOfficers();
+            void loadApproverBioStatus();
           }}
         />
       )}

@@ -552,9 +552,13 @@ async def test_stage2_v060_release_gate_38_frt_rush_and_55in_tv_stream(
         tv_events: list[dict[str, Any]] = []
         for _ in range(len(g2_bus_events)):
             tv_events.append(await tv_ws.receive_json())
-        assert tv_events[-1]["event_kind"] == WallEventKind.VEHICLE_ANPR_DECISION.value
-        assert tv_events[-1]["vehicle_banner"]["plate_display"] == "TN38AA1003"
-        assert tv_events[-1]["vehicle_banner"]["alert_tier"] == ComplianceAlertTier.RED.value
+        anpr_events = [
+            ev for ev in tv_events if ev["event_kind"] == WallEventKind.VEHICLE_ANPR_DECISION.value
+        ]
+        assert anpr_events
+        assert anpr_events[-1]["vehicle_banner"]["plate_display"] == "TN38AA1003"
+        assert anpr_events[-1]["vehicle_banner"]["alert_tier"] == ComplianceAlertTier.RED.value
+        assert any(ev["event_kind"] == WallEventKind.PERSONNEL_PUNCH.value for ev in tv_events)
 
         cmd_sample = await cmd_ws.receive_json()
         assert cmd_sample["event_kind"] in {

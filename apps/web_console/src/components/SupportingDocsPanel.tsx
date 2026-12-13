@@ -279,6 +279,7 @@ export function SupportingDocsPanel({
 
         <HStack gap={2} wrap="wrap" vAlign="end">
           <Selector
+            placement="below"
             label="Document Category"
             value={docKind}
             onChange={setDocKind}

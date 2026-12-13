@@ -34,15 +34,16 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
     assert macs[-1] == "02:43:53:00:00:26"
 
     gate_counts = Counter(spec.gate_id for spec in specs)
+    assert "QRT_HANDHELD" not in gate_counts
     assert dict(gate_counts) == {
         "PASS_SECTION": 2,
-        "G2_MAIN": 8,
-        "G3_KADAMPADI": 1,
-        "G4_KV_SCHOOL": 3,
-        "G5_TECH": 8,
-        "G6_WELFARE": 3,
-        "G7_TARANG": 1,
-        "QRT_HANDHELD": 12,
+        "G1_TRICHY": 2,
+        "G2_MAIN": 10,
+        "G3_KADAMPADI": 3,
+        "G4_KV_SCHOOL": 5,
+        "G5_TECH": 10,
+        "G6_WELFARE": 4,
+        "G7_TARANG": 2,
     }
 
     g1_modes = {spec.operational_mode for spec in specs if spec.gate_id == "PASS_SECTION"}
@@ -56,9 +57,14 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
         LaneType.FOUR_WHEELER: 4,
         LaneType.TWO_WHEELER: 2,
         LaneType.PEDESTRIAN: 2,
+        LaneType.QRT_MOBILE: 2,
     }
     assert all(
-        spec.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
+        (
+            spec.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING
+            if spec.lane_type is LaneType.QRT_MOBILE
+            else spec.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
+        )
         and spec.duplicate_cooldown_sec == 60
         for spec in g2_specs
     )
@@ -67,14 +73,31 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
     assert g3_spec.lane_type is LaneType.PEDESTRIAN
     assert g3_spec.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
 
-    g7_spec = next(spec for spec in specs if spec.gate_id == "G7_TARANG")
+    g7_spec = next(
+        spec
+        for spec in specs
+        if spec.gate_id == "G7_TARANG"
+        and spec.operational_mode is DeviceOperationalMode.DORMANT_STANDBY
+    )
     assert g7_spec.lane_type is LaneType.FOUR_WHEELER
     assert g7_spec.operational_mode is DeviceOperationalMode.DORMANT_STANDBY
 
-    qrt_specs = [spec for spec in specs if spec.gate_id == "QRT_HANDHELD"]
+    qrt_specs = [
+        spec for spec in specs if spec.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING
+    ]
+    assert len(qrt_specs) == 12
     assert all(
         spec.lane_type is LaneType.QRT_MOBILE
-        and spec.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING
+        and spec.gate_id
+        in {
+            "G1_TRICHY",
+            "G2_MAIN",
+            "G3_KADAMPADI",
+            "G4_KV_SCHOOL",
+            "G5_TECH",
+            "G6_WELFARE",
+            "G7_TARANG",
+        }
         for spec in qrt_specs
     )
 
@@ -123,7 +146,15 @@ async def test_terminal_validity_dates_timezone_and_duplicate_guards(
     async with httpx.AsyncClient(transport=transport, base_url="http://probe.local") as client:
         fleet = ESSLFleetSimulator(client)
         assert len(fleet.terminals) == 38
-        assert len(fleet.by_gate("G2_MAIN")) == 8
+        assert len(fleet.by_gate("G2_MAIN")) == 10
+        assert (
+            sum(
+                1
+                for t in fleet.by_gate("G2_MAIN")
+                if t.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
+            )
+            == 8
+        )
 
         await fleet.handshake_all()
         terminal = fleet.get_terminal("ESSL-SULUR-003")

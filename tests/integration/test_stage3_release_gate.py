@@ -247,8 +247,11 @@ async def test_air_gapped_ui_dist_zero_cdn_audit_and_spa_csp(
 
     # Verify FastAPI serves SPA entrypoints & compiled assets with hardened offline CSP
     expected_csp = (
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; font-src 'self'; "
+        "connect-src 'self' data: blob: ws: wss:; "
+        "manifest-src 'self'; worker-src 'self' blob:; "
         "frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
     )
     for spa_route in ("/", "/login", "/app/command", "/wall/G2_MAIN"):

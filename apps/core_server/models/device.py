@@ -54,6 +54,8 @@ class DeviceRecord(Base):
     attlog_stamp: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
     operlog_stamp: Mapped[str] = mapped_column(String(64), default="0", nullable=False)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    sync_pending_gate_purge: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    sync_updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),
@@ -116,3 +118,31 @@ class GateAccessWindow(Base):
                 *day_parts,
             ]
         )
+
+
+class PendingAdmsDevice(Base):
+    """Quarantined unapproved ADMS terminal discovered on the LAN awaiting MASTER_ADMIN approval."""
+
+    __tablename__ = "pending_adms_devices"
+
+    id: Mapped[UUID] = mapped_column(primary_key=True, default=uuid4)
+    serial_number: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    mac_address: Mapped[str | None] = mapped_column(String(17), nullable=True)
+    last_known_ip: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    first_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        nullable=False,
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+        nullable=False,
+    )
+    seen_count: Mapped[int] = mapped_column(Integer, default=1, nullable=False)
+    rejected_reason: Mapped[str] = mapped_column(
+        String(160),
+        default="UNREGISTERED DEVICE",
+        nullable=False,
+    )

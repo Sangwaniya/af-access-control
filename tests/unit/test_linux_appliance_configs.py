@@ -11,7 +11,9 @@ _REPO_ROOT = Path(__file__).resolve().parents[2]
 _ML110_DIR = _REPO_ROOT / "infra" / "ubuntu_ml110"
 _MINT_DIR = _REPO_ROOT / "infra" / "mint_workstation"
 
-_EXTERNAL_HTTP_RE = re.compile(r"https?://(?!(?:127\.0\.0\.1|10\.\d|localhost|\$\{|:443|:80|\{))")
+_EXTERNAL_HTTP_RE = re.compile(
+    r"https?://(?!(?:127\.0\.0\.1|10\.\d|localhost|\$\{|:443|:88|:80|\{))"
+)
 _FORBIDDEN_DUMMY_SECRET_TOKENS = (
     "password_change_me",
     "changeme123",

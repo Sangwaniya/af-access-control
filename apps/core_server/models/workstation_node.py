@@ -19,7 +19,7 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column
 
 from core_server.models.base import Base
-from shared_contracts.enums import EdgeOperatingMode, EdgeOutboxEventKind
+from shared_contracts.enums import EdgeOperatingMode, EdgeOutboxEventKind, WorkstationRole
 
 
 class WorkstationNode(Base):
@@ -43,6 +43,11 @@ class WorkstationNode(Base):
     display_name: Mapped[str] = mapped_column(String(160), nullable=False)
     assigned_gate_id: Mapped[str] = mapped_column(String(64), index=True, nullable=False)
     lan_ip_address: Mapped[str | None] = mapped_column(String(45), nullable=True)
+    mac_address: Mapped[str | None] = mapped_column(String(17), index=True, nullable=True)
+    workstation_role: Mapped[WorkstationRole | None] = mapped_column(
+        Enum(WorkstationRole, native_enum=False, length=48),
+        nullable=True,
+    )
     is_hot_standby: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     operating_mode: Mapped[EdgeOperatingMode] = mapped_column(
         Enum(EdgeOperatingMode, native_enum=False, length=32),
@@ -69,6 +74,7 @@ class WorkstationNode(Base):
         nullable=True,
     )
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=False)
+    is_archived: Mapped[bool] = mapped_column(Boolean, default=False, index=True, nullable=False)
     registered_by_service_no: Mapped[str] = mapped_column(String(64), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

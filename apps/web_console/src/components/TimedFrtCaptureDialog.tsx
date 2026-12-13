@@ -50,19 +50,29 @@ export function TimedFrtCaptureDialog({
   onClose,
   onCredentialsChanged,
 }: TimedFrtCaptureDialogProps) {
+  const [fetchedDevices, setFetchedDevices] = useState<DeviceResponse[] | null>(
+    null
+  );
+  const effectiveDevices = fetchedDevices ?? devices;
+
   const deskDevices = useMemo(() => {
-    const filtered = devices.filter(
+    const filtered = effectiveDevices.filter(
       (d) =>
         d.is_enabled &&
         (d.operational_mode === "PASS_GATE_ENROLL_IN" ||
           d.operational_mode === "ENROLLMENT_DESK")
     );
     return filtered.length > 0 ? filtered : [];
-  }, [devices]);
+  }, [effectiveDevices]);
 
-  const [selectedSerial, setSelectedSerial] = useState<string>("ESSL-SULUR-001");
+  const [selectedSerial, setSelectedSerial] = useState<string>("");
+  const hasRealDesk = useMemo(
+    () => Boolean(selectedSerial && deskDevices.some((d) => d.serial_number === selectedSerial)),
+    [deskDevices, selectedSerial]
+  );
   const [statusData, setStatusData] = useState<RemoteEnrollStatusResponse | null>(null);
   const [activeFactor, setActiveFactor] = useState<"FACE" | "FINGERPRINT" | null>(null);
+  const [localWatchActive, setLocalWatchActive] = useState<boolean>(false);
   const [secondsLeft, setSecondsLeft] = useState<number>(FRT_CAPTURE_COUNTDOWN_SECONDS);
   const [scanSinceIso, setScanSinceIso] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -73,15 +83,67 @@ export function TimedFrtCaptureDialog({
   const autoTriggeredRef = useRef(false);
 
   useEffect(() => {
+    if (!isOpen) return;
+    let cancelled = false;
+    void apiRequest<DeviceResponse[]>("/api/v1/devices", { token })
+      .then((list) => {
+        if (!cancelled && Array.isArray(list)) {
+          setFetchedDevices(list);
+        }
+      })
+      .catch(() => {
+        // Keep parent devices prop when unreachable
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, token]);
+
+  useEffect(() => {
     const firstDesk = deskDevices[0];
-    if (firstDesk && !deskDevices.some((d) => d.serial_number === selectedSerial)) {
-      setSelectedSerial(firstDesk.serial_number);
+    if (firstDesk) {
+      if (!deskDevices.some((d) => d.serial_number === selectedSerial)) {
+        setSelectedSerial(firstDesk.serial_number);
+      }
+    } else if (selectedSerial !== "") {
+      setSelectedSerial("");
     }
   }, [deskDevices, selectedSerial]);
 
   const loadEnrollStatus = useCallback(
     async (sinceOverride?: string | null): Promise<RemoteEnrollStatusResponse | null> => {
       if (!isOpen || !subjectId) return null;
+      if (!selectedSerial || !deskDevices.some((d) => d.serial_number === selectedSerial)) {
+        try {
+          const credsUrl =
+            subjectKind === "IDENTITY"
+              ? `/api/v1/biometrics/identities/${subjectId}/credentials`
+              : `/api/v1/operators/${subjectId}/biometrics`;
+          const creds = await apiRequest<BiometricCredentialSummary[]>(credsUrl, {
+            token,
+          });
+          const kinds = new Set(creds.map((c) => c.credential_kind));
+          const faceOk =
+            kinds.has("VISIBLE_FACE_BIODATA") || kinds.has("VISIBLE_FACE_BIOPHOTO");
+          const fpOk = kinds.has("FINGERPRINT_TMP");
+          setStatusData({
+            serial_number: "",
+            subject_id: subjectId,
+            subject_kind: subjectKind,
+            device_pin: subjectPin ?? null,
+            face_enrolled: faceOk,
+            fingerprint_enrolled: fpOk,
+            captured_since_start: false,
+            captured_kinds: Array.from(kinds),
+            queue_status: null,
+            last_error: null,
+            credentials: creds,
+          });
+        } catch {
+          // Ignore when record has no credentials yet
+        }
+        return null;
+      }
       try {
         const params: Record<string, string | undefined> =
           subjectKind === "IDENTITY"
@@ -98,7 +160,7 @@ export function TimedFrtCaptureDialog({
         return null;
       }
     },
-    [isOpen, selectedSerial, subjectId, subjectKind, token]
+    [deskDevices, isOpen, selectedSerial, subjectId, subjectKind, subjectPin, token]
   );
 
   const cancelFrtRegistration = useCallback(
@@ -137,6 +199,12 @@ export function TimedFrtCaptureDialog({
 
   const startTimedCapture = useCallback(
     async (factor: "FACE" | "FINGERPRINT") => {
+      if (!selectedSerial || !deskDevices.some((d) => d.serial_number === selectedSerial)) {
+        setErrorMsg(
+          "No Pass Gate (Enroll + Auto-In) or Enrollment & Biometric Desk FRT is approved yet. Approve your desk FRT under Devices & Queues first."
+        );
+        return;
+      }
       setErrorMsg(null);
       setStatusMsg(null);
       setBusy(true);
@@ -175,6 +243,7 @@ export function TimedFrtCaptureDialog({
         setScanSinceIso(startedAt);
         setSecondsLeft(FRT_CAPTURE_COUNTDOWN_SECONDS);
         setActiveFactor(factor);
+        setLocalWatchActive(true);
         setStatusMsg(
           `FRT ${selectedSerial} activated for ${factor} scan (${FRT_CAPTURE_COUNTDOWN_SECONDS}s window). Please look at camera / place finger now.`
         );
@@ -184,12 +253,14 @@ export function TimedFrtCaptureDialog({
         setBusy(false);
       }
     },
-    [selectedSerial, subjectId, subjectKind, token]
+    [deskDevices, selectedSerial, subjectId, subjectKind, token]
   );
 
   useEffect(() => {
     if (!isOpen) {
       setActiveFactor(null);
+      setLocalWatchActive(false);
+      setSecondsLeft(FRT_CAPTURE_COUNTDOWN_SECONDS);
       setScanSinceIso(null);
       setStatusMsg(null);
       setErrorMsg(null);
@@ -197,11 +268,11 @@ export function TimedFrtCaptureDialog({
       return;
     }
     void loadEnrollStatus();
-    if (initialFactor && !autoTriggeredRef.current) {
+    if (initialFactor && hasRealDesk && !autoTriggeredRef.current) {
       autoTriggeredRef.current = true;
       void startTimedCapture(initialFactor);
     }
-  }, [initialFactor, isOpen, loadEnrollStatus, startTimedCapture]);
+  }, [hasRealDesk, initialFactor, isOpen, loadEnrollStatus, startTimedCapture]);
 
   // Fixed 1-second countdown + instant auto-close when timeout reaches 0
   useEffect(() => {
@@ -212,7 +283,7 @@ export function TimedFrtCaptureDialog({
           window.clearInterval(timer);
           void cancelFrtRegistration("TIMEOUT_60S").then(() => {
             setStatusMsg(
-              "60s FRT capture window elapsed — enrollment mode closed automatically."
+              "60s FRT capture window elapsed — still watching for direct FRT touchscreen enrollments."
             );
           });
           return 0;
@@ -223,9 +294,9 @@ export function TimedFrtCaptureDialog({
     return () => window.clearInterval(timer);
   }, [activeFactor, cancelFrtRegistration, isOpen]);
 
-  // Poll captured credentials every 1.2s and INSTANTLY close FRT once captured
+  // Poll captured credentials every 1.2s; handle remote capture OR local touchscreen fallback cleanly
   useEffect(() => {
-    if (!isOpen || !activeFactor || !scanSinceIso) return;
+    if (!isOpen || (!activeFactor && !localWatchActive) || !scanSinceIso) return;
     const poller = window.setInterval(() => {
       void loadEnrollStatus(scanSinceIso).then((res) => {
         if (!res) return;
@@ -234,20 +305,30 @@ export function TimedFrtCaptureDialog({
             ? res.captured_kinds.some(
                 (k) => k === "VISIBLE_FACE_BIODATA" || k === "VISIBLE_FACE_BIOPHOTO"
               )
-            : res.captured_kinds.includes("FINGERPRINT_TMP");
+            : activeFactor === "FINGERPRINT"
+              ? res.captured_kinds.includes("FINGERPRINT_TMP")
+              : res.captured_since_start;
         if (capturedTarget || res.captured_since_start) {
           window.clearInterval(poller);
-          void cancelFrtRegistration("COMPLETED_INSTANT_CLOSE").then(async () => {
+          setLocalWatchActive(false);
+          const doneLabel = activeFactor ?? "Biometric";
+          if (activeFactor) {
+            void cancelFrtRegistration("COMPLETED_INSTANT_CLOSE").then(async () => {
+              setStatusMsg(
+                `${doneLabel} template captured & stored! FRT registration closed immediately.`
+              );
+              await onCredentialsChanged?.();
+            });
+          } else {
             setStatusMsg(
-              `${activeFactor} template captured & stored! FRT registration closed immediately.`
+              `${doneLabel} template synced from FRT touchscreen & stored in encrypted vault!`
             );
-            await onCredentialsChanged?.();
-          });
-        } else if (res.last_error) {
-          window.clearInterval(poller);
-          void cancelFrtRegistration("OPERATOR_CANCELLED").then(() => {
-            setErrorMsg(`FRT reader returned error: ${res.last_error}`);
-          });
+            void onCredentialsChanged?.();
+          }
+        } else if (activeFactor && res.last_error) {
+          // Stop active countdown without queueing unnecessary CANCEL_ENROLL; keep listening for manual FRT scan
+          setActiveFactor(null);
+          setErrorMsg(res.last_error);
         }
       });
     }, 1200);
@@ -257,6 +338,7 @@ export function TimedFrtCaptureDialog({
     cancelFrtRegistration,
     isOpen,
     loadEnrollStatus,
+    localWatchActive,
     onCredentialsChanged,
     scanSinceIso,
   ]);
@@ -343,6 +425,7 @@ export function TimedFrtCaptureDialog({
                 <VStack gap={2}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                     <Selector
+                      placement="below"
                       label="Pass Section FRT Desk"
                       value={selectedSerial}
                       onChange={setSelectedSerial}
@@ -354,13 +437,13 @@ export function TimedFrtCaptureDialog({
                             }))
                           : [
                               {
-                                label: "Pass Section Counter 1 (ESSL-SULUR-001)",
-                                value: "ESSL-SULUR-001",
+                                label: "No Desk / Pass Gate FRT approved yet",
+                                value: "",
                               },
                             ]
                       }
                       size="sm"
-                      isDisabled={Boolean(activeFactor)}
+                      isDisabled={Boolean(activeFactor) || deskDevices.length === 0}
                     />
                     <VStack gap={0.5} hAlign="end">
                       <Text type="supporting" color="secondary">
@@ -371,6 +454,15 @@ export function TimedFrtCaptureDialog({
                       </span>
                     </VStack>
                   </HStack>
+
+                  {!hasRealDesk && (
+                    <Banner
+                      status="warning"
+                      collapsible={false}
+                      title="No Pass Gate / Enrollment Desk FRT Registered Yet"
+                      description="Go to Devices & Queues → Pending Hardware Approvals → Approve & Bind FRT #1 with Role 'Pass Gate (Enroll + Auto-In)' or 'Enrollment & Biometric Desk'. Until then, you can create users and assign roles using Admin ID & Password."
+                    />
+                  )}
 
                   {activeFactor && (
                     <>
@@ -418,7 +510,7 @@ export function TimedFrtCaptureDialog({
                         size="sm"
                         variant="primary"
                         label={statusData?.face_enrolled ? "Re-Register Face" : "Scan Face (60s)"}
-                        isDisabled={busy || Boolean(activeFactor)}
+                        isDisabled={busy || !hasRealDesk || Boolean(activeFactor)}
                         onClick={() => void startTimedCapture("FACE")}
                       />
                       {statusData?.face_enrolled && (
@@ -459,7 +551,7 @@ export function TimedFrtCaptureDialog({
                             ? "Re-Register Finger"
                             : "Scan Finger (60s)"
                         }
-                        isDisabled={busy || Boolean(activeFactor)}
+                        isDisabled={busy || !hasRealDesk || Boolean(activeFactor)}
                         onClick={() => void startTimedCapture("FINGERPRINT")}
                       />
                       {statusData?.fingerprint_enrolled && (

@@ -93,6 +93,63 @@ def _credential_audit_metadata(credential: BiometricCredential) -> dict[str, Any
     }
 
 
+def _format_raw_adms_credential_command(
+    *,
+    cmd_id: int,
+    device_pin: int,
+    credential_kind: BiometricCredentialKind,
+    slot_no: int,
+    major_ver: int,
+    minor_ver: int,
+    is_duress: bool,
+    byte_size: int,
+    plaintext_b64: str,
+) -> str:
+    """Format a bench-verified ZAM70-NF70VA-3.4.13 tab-delimited ADMS upload command."""
+    if cmd_id < 1 or cmd_id > _MAX_ADMS_CMD_ID:
+        raise IdentityValidationError("ADMS command ID must be a positive 32-bit integer")
+
+    if credential_kind is BiometricCredentialKind.VISIBLE_FACE_BIODATA:
+        return (
+            f"C:{cmd_id}:DATA UPDATE BIODATA\t"
+            f"Pin={device_pin}\t"
+            f"No={slot_no}\t"
+            f"Index=0\t"
+            f"Valid=1\t"
+            f"Duress={int(is_duress)}\t"
+            f"Type=9\t"
+            f"MajorVer={major_ver}\t"
+            f"MinorVer={minor_ver}\t"
+            f"Format=0\t"
+            f"Tmp={plaintext_b64}"
+        )
+    if credential_kind is BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO:
+        return (
+            f"C:{cmd_id}:DATA UPDATE BIOPHOTO\t"
+            f"PIN={device_pin}\t"
+            f"Type=9\t"
+            f"Size={byte_size}\t"
+            f"Content={plaintext_b64}\t"
+            f"Format=0\t"
+            f"Url="
+        )
+    if credential_kind is BiometricCredentialKind.FINGERPRINT_TMP:
+        return (
+            f"C:{cmd_id}:DATA UPDATE FP\t"
+            f"PIN={device_pin}\t"
+            f"FID={slot_no}\t"
+            f"Size={byte_size}\t"
+            f"Valid=1\t"
+            f"TMP={plaintext_b64}"
+        )
+    return (
+        f"C:{cmd_id}:DATA UPDATE USERPIC\t"
+        f"PIN={device_pin}\t"
+        f"Size={byte_size}\t"
+        f"Content={plaintext_b64}"
+    )
+
+
 def _format_adms_credential_command(
     *,
     cmd_id: int,
@@ -101,48 +158,16 @@ def _format_adms_credential_command(
     plaintext_b64: str,
 ) -> str:
     """Format a bench-verified ZAM70-NF70VA-3.4.13 tab-delimited ADMS upload command."""
-    if cmd_id < 1 or cmd_id > _MAX_ADMS_CMD_ID:
-        raise IdentityValidationError("ADMS command ID must be a positive 32-bit integer")
-
-    kind = credential.credential_kind
-    if kind is BiometricCredentialKind.VISIBLE_FACE_BIODATA:
-        return (
-            f"C:{cmd_id}:DATA UPDATE BIODATA\t"
-            f"Pin={device_pin}\t"
-            f"No={credential.slot_no}\t"
-            f"Index=0\t"
-            f"Valid=1\t"
-            f"Duress={int(credential.is_duress)}\t"
-            f"Type=9\t"
-            f"MajorVer={credential.major_ver}\t"
-            f"MinorVer={credential.minor_ver}\t"
-            f"Format=0\t"
-            f"Tmp={plaintext_b64}"
-        )
-    if kind is BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO:
-        return (
-            f"C:{cmd_id}:DATA UPDATE BIOPHOTO\t"
-            f"PIN={device_pin}\t"
-            f"Type=9\t"
-            f"Size={credential.byte_size}\t"
-            f"Content={plaintext_b64}\t"
-            f"Format=0\t"
-            f"Url="
-        )
-    if kind is BiometricCredentialKind.FINGERPRINT_TMP:
-        return (
-            f"C:{cmd_id}:DATA UPDATE FP\t"
-            f"PIN={device_pin}\t"
-            f"FID={credential.slot_no}\t"
-            f"Size={credential.byte_size}\t"
-            f"Valid=1\t"
-            f"TMP={plaintext_b64}"
-        )
-    return (
-        f"C:{cmd_id}:DATA UPDATE USERPIC\t"
-        f"PIN={device_pin}\t"
-        f"Size={credential.byte_size}\t"
-        f"Content={plaintext_b64}"
+    return _format_raw_adms_credential_command(
+        cmd_id=cmd_id,
+        device_pin=device_pin,
+        credential_kind=credential.credential_kind,
+        slot_no=credential.slot_no,
+        major_ver=credential.major_ver,
+        minor_ver=credential.minor_ver,
+        is_duress=credential.is_duress,
+        byte_size=credential.byte_size,
+        plaintext_b64=plaintext_b64,
     )
 
 
@@ -620,3 +645,48 @@ class BiometricVaultService:
             },
         )
         return (operator.device_pin, cleared_pairs)
+
+    async def build_operator_adms_commands(
+        self,
+        session: AsyncSession,
+        operator_id: UUID,
+        *,
+        starting_cmd_id: int = 1,
+    ) -> list[str]:
+        """Decrypt operator templates verifying AAD and format ADMS upload commands."""
+        operator = await self._get_operator_or_404(session, operator_id)
+        if operator.device_pin is None:
+            return []
+        stmt = (
+            select(OperatorBiometricCredential)
+            .where(OperatorBiometricCredential.operator_id == operator.id)
+            .order_by(
+                OperatorBiometricCredential.credential_kind.asc(),
+                OperatorBiometricCredential.slot_no.asc(),
+            )
+        )
+        rows = (await session.execute(stmt)).scalars().all()
+        commands: list[str] = []
+        next_cmd_id = starting_cmd_id
+        for row in rows:
+            aad_context = build_operator_biometric_aad_context(
+                row.operator_id,
+                row.credential_kind,
+                row.slot_no,
+            )
+            plaintext_b64 = self._vault.decrypt_str(row.template_encrypted, aad_context=aad_context)
+            commands.append(
+                _format_raw_adms_credential_command(
+                    cmd_id=next_cmd_id,
+                    device_pin=operator.device_pin,
+                    credential_kind=row.credential_kind,
+                    slot_no=row.slot_no,
+                    major_ver=row.major_ver,
+                    minor_ver=row.minor_ver,
+                    is_duress=row.is_duress,
+                    byte_size=row.byte_size,
+                    plaintext_b64=plaintext_b64,
+                )
+            )
+            next_cmd_id += 1
+        return commands

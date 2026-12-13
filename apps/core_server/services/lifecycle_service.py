@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import deque
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -50,6 +50,7 @@ from shared_contracts.schemas import (
     IdentityDetailResponse,
     IdentityStatusChangeRequest,
     QrStickySlipResponse,
+    parse_time_24h_to_time,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -1017,6 +1018,11 @@ class LifecycleService:
         for profile in ordered_profiles:
             before_summary[profile.display_pass_code] = _lifecycle_snapshot(profile)
             profile.valid_until = payload.new_valid_until
+            if payload.new_valid_until_time is not None:
+                profile.valid_until_time = parse_time_24h_to_time(
+                    payload.new_valid_until_time,
+                    default=getattr(profile, "valid_until_time", None) or time(23, 59),
+                )
             if payload.pv_status is not None:
                 profile.pv_status = payload.pv_status
             if payload.pv_reference_no is not None:

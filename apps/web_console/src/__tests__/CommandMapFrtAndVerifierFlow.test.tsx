@@ -116,7 +116,6 @@ describe("CommandMapFrtAndVerifierFlow", () => {
 
   it("renders G1-G7 PerimeterTopologyMap with indoor Pass Section distinction and filters", () => {
     const onSelectGateFilter = vi.fn();
-    const onOpenWall = vi.fn();
 
     render(
       <ConsoleProviders mode="light">
@@ -124,7 +123,6 @@ describe("CommandMapFrtAndVerifierFlow", () => {
           summary={SAMPLE_SUMMARY}
           selectedGateFilter=""
           onSelectGateFilter={onSelectGateFilter}
-          onOpenWall={onOpenWall}
         />
       </ConsoleProviders>
     );
@@ -139,19 +137,15 @@ describe("CommandMapFrtAndVerifierFlow", () => {
       screen.getByText("Pass Section Desk (Inside G2 Main Gate)")
     ).toBeInTheDocument();
     expect(screen.getByText("INDOOR DESK · AUTO-IN")).toBeInTheDocument();
-    // Pass Section has no outdoor 55" Smart TV Wall button
-    expect(
-      screen.queryByRole("button", { name: /Open 55" Smart TV Wall/i })
-    ).not.toBeInTheDocument();
 
     // Select outer perimeter Technical Gate G5
     fireEvent.click(screen.getByText("Tech Gate (12)"));
     expect(screen.getByText("Technical Area Gate")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: /Filter Inside Roster \(G5\)/i }));
     expect(onSelectGateFilter).toHaveBeenCalledWith("G5_TECH");
-
-    fireEvent.click(screen.getByRole("button", { name: /Open 55" Smart TV Wall/i }));
-    expect(onOpenWall).toHaveBeenCalledWith("G5_TECH");
+    expect(
+      screen.queryByRole("button", { name: /Open 55" Smart TV Wall/i })
+    ).not.toBeInTheDocument();
   });
 
   it("runs TimedFrtCaptureDialog 60s countdown, auto-cancels instantly on capture, and supports Clean Face", async () => {

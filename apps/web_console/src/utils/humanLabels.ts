@@ -1,3 +1,4 @@
+import type { ISOTimeString } from "@astryxdesign/core/utils";
 import type {
   BreathalyzerResult,
   ComplianceAlertTier,
@@ -6,11 +7,14 @@ import type {
   DeviceOperationalMode,
   EnrollmentModule,
   GatePostureLevel,
+  HaNodeRole,
   IdentityStatus,
+  LaneType,
   LateExitActionMode,
   PlateFormat,
   PoliceVerificationStatus,
   PunchDecision,
+  ReleaseRolloutStatus,
   ResidencyType,
   RfidCardColorBatch,
   RfidCardStatus,
@@ -28,6 +32,7 @@ import type {
   VerificationMethod,
   VisitorPassStatus,
   WatchdogAlertKind,
+  WorkstationRole,
 } from "../api/types";
 
 export interface LabelMeta {
@@ -72,10 +77,6 @@ export const GATE_META: Record<string, LabelMeta> = {
     label: "Tarang Shakti Surge Gate (G7)",
     description: "Emergency surge gate (dormant until station scramble)",
   },
-  QRT_HANDHELD: {
-    label: "QRT Roaming Handhelds",
-    description: "12 battery-backed patrol terminals with offline watermark sync",
-  },
 };
 
 export function humanGateLabel(gateId: string): string {
@@ -101,7 +102,7 @@ export const OPERATIONAL_MODE_META: Record<DeviceOperationalMode, LabelMeta> = {
   },
   HANDHELD_ROAMING: {
     label: "Roaming QRT Patrol",
-    description: "Mobile patrol unit syncing queued passes via Gumti dock",
+    description: "Mobile patrol unit assigned to a gate; syncs only users permitted at that gate",
   },
   DORMANT_STANDBY: {
     label: "Dormant Standby",
@@ -428,7 +429,10 @@ export function translateErrorMessage(status: number, detail: string): string {
     return `Permission denied for your current role or gate scope: ${clean}`;
   }
   if (status === 409) {
-    return `Conflict with existing record or single-use biometric ticket: ${clean}`;
+    if (clean.toLowerCase().includes("ticket")) {
+      return "This single-use biometric scan was already used or expired — please scan your Face or Fingerprint again.";
+    }
+    return `Conflict with existing record: ${clean}`;
   }
   if (status === 422) {
     return `Please check the highlighted fields before submitting: ${clean}`;
@@ -486,6 +490,18 @@ export function toIsoDateString(
     return clean as IsoDateString;
   }
   return fallback as IsoDateString;
+}
+
+export function toIsoTimeString(
+  val: string | null | undefined,
+  fallback = "00:00"
+): ISOTimeString {
+  const clean = (val ?? "").trim();
+  const m = /^([01]\d|2[0-3]):([0-5]\d)(?::[0-5]\d)?$/.exec(clean);
+  if (m) {
+    return `${m[1]}:${m[2]}` as ISOTimeString;
+  }
+  return fallback as ISOTimeString;
 }
 
 export function formatRuleSentence(params: {
@@ -546,3 +562,48 @@ export function formatRuleSentence(params: {
 
   return `IF ${subjectParts.join(" ")} scans${gateClause}${methodClause}${timeClause} -> ${actionText}${expiryClause}`;
 }
+
+export const RELEASE_STATUS_LABELS: Record<
+  ReleaseRolloutStatus,
+  { label: string; variant: "green" | "blue" | "yellow" | "red" | "neutral" }
+> = {
+  STAGED_VERIFIED: { label: "Verified Staging", variant: "blue" },
+  ACTIVE_LIVE: { label: "Active Live", variant: "green" },
+  ROLLED_BACK: { label: "Rolled Back", variant: "yellow" },
+  FAILED_SMOKE_GATE: { label: "Auto-Rolled Back (Smoke Fail)", variant: "red" },
+  SUPERSEDED_PREVIOUS: { label: "Previous Verified", variant: "neutral" },
+};
+
+export const HA_ROLE_LABELS: Record<HaNodeRole, string> = {
+  PRIMARY_SERVER: "ML110 Primary Server",
+  HOT_STANDBY: "NVMe Hot Standby",
+  EDGE_WORKSTATION: "Gate Edge Workstation",
+};
+
+export const WORKSTATION_ROLE_META: Record<WorkstationRole, LabelMeta> = {
+  PASS_SECTION_WORKSTATION: {
+    label: "Pass Section Workstation",
+    description: "Pass counter enrollment desk with camera/FRT/USB scanner",
+  },
+  MAIN_GATE_WORKSTATION: {
+    label: "Main Gate Workstation",
+    description: "Main gate (G2) sentry workstation with USB BA, QR & ANPR",
+  },
+  TECH_GATE_WORKSTATION: {
+    label: "Tech Gate Workstation",
+    description: "Technical area gate (G5) sentry & perimeter ANPR node",
+  },
+  DATA_FEEDING_WORKSTATION: {
+    label: "Data Feeding Workstation",
+    description: "Back-office data entry, document scan & pass prep console",
+  },
+};
+
+export const LANE_TYPE_LABELS: Record<LaneType, string> = {
+  PEDESTRIAN: "Pedestrian Turnstile / Door",
+  TWO_WHEELER: "Two-Wheeler Lane",
+  FOUR_WHEELER: "Four-Wheeler Car Lane",
+  HEAVY_VEHICLE: "Heavy / Commercial Vehicle Lane",
+  PASS_COUNTER: "Indoor Pass Section Counter",
+  QRT_MOBILE: "QRT Mobile Handheld",
+};

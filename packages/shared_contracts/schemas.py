@@ -4,6 +4,7 @@ import base64
 import binascii
 import ipaddress
 import re
+from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, ClassVar, Literal
 from uuid import UUID, uuid4
@@ -28,6 +29,9 @@ from shared_contracts.enums import (
     EdgeOutboxEventKind,
     EdgeSyncAction,
     EnrollmentModule,
+    FormFieldInputType,
+    FormFieldSource,
+    FormTargetScope,
     GatePostureLevel,
     HaNodeRole,
     IdentityStatus,
@@ -38,6 +42,7 @@ from shared_contracts.enums import (
     PoliceVerificationStatus,
     PresenceState,
     PunchDecision,
+    ReleaseRolloutStatus,
     ResidencyType,
     RfidCardColorBatch,
     RfidCardStatus,
@@ -48,6 +53,7 @@ from shared_contracts.enums import (
     SponsorType,
     StationCategory,
     SystemRole,
+    UniversalSearchCategory,
     VehicleCategory,
     VehicleDocKind,
     VehicleStatus,
@@ -55,6 +61,7 @@ from shared_contracts.enums import (
     VisitorPassStatus,
     WallEventKind,
     WatchdogAlertKind,
+    WorkstationRole,
 )
 
 _SERIAL_RE = re.compile(r"^[A-Z0-9]+(?:[-_][A-Z0-9]+)*$")
@@ -83,6 +90,7 @@ APPROVER_ACTION_PASS = "PASS_APPROVAL"  # noqa: S105
 APPROVER_ACTION_DEVICE_MODE = "DEVICE_MODE_CHANGE"
 APPROVER_ACTION_ACCESS_WINDOW = "ACCESS_WINDOW_MUTATION"
 APPROVER_ACTION_POLICY_GOVERNANCE = "POLICY_GOVERNANCE_MUTATION"
+APPROVER_ACTION_SYSTEM_UPGRADE = "SYSTEM_UPGRADE"
 _CUSTOM_FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _RULE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
 
@@ -145,6 +153,83 @@ def _validate_validity_dates(valid_from: date, valid_until: date, *, max_span_da
         raise ValueError("valid_until must be on or after valid_from")
     if (valid_until - valid_from).days > max_span_days:
         raise ValueError(f"Pass validity span cannot exceed {max_span_days} days (5 years)")
+
+
+_TIME_24H_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)(?::([0-5]\d))?$")
+
+
+def normalize_time_24h(value: str | time | None, field_label: str) -> str | None:
+    """Validate and normalize a strict 24-hour HH:MM string (00:00..23:59)."""
+    if value is None:
+        return None
+    if isinstance(value, time):
+        return f"{value.hour:02d}:{value.minute:02d}"
+    if isinstance(value, str):
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        match = _TIME_24H_RE.fullmatch(cleaned)
+        if match is None:
+            raise ValueError(
+                f"{field_label} must be in 24-hour HH:MM format (00:00 to 23:59), got {value!r}"
+            )
+        return f"{match.group(1)}:{match.group(2)}"
+    raise ValueError(f"{field_label} must be a 24-hour time string")
+
+
+def parse_time_24h_to_time(value: str | time | None, *, default: time) -> time:
+    """Parse normalized 24H time string or time object into datetime.time."""
+    if value is None:
+        return default
+    if isinstance(value, time):
+        return time(value.hour, value.minute)
+    norm = normalize_time_24h(value, "time")
+    if norm is None:
+        return default
+    hour_str, min_str = norm.split(":", 1)
+    return time(int(hour_str), int(min_str))
+
+
+def _validate_validity_window_24h(
+    valid_from: date,
+    valid_until: date,
+    *,
+    valid_from_time: str = "00:00",
+    valid_until_time: str = "23:59",
+    max_span_days: int,
+) -> None:
+    _validate_validity_dates(valid_from, valid_until, max_span_days=max_span_days)
+    if valid_from == valid_until and valid_until_time < valid_from_time:
+        raise ValueError(
+            "valid_until_time must be on or after valid_from_time when dates are equal"
+        )
+
+
+def resolve_default_vehicle_permit_until(
+    *,
+    permit_valid_from: date,
+    rc_expiry: date | None,
+    dl_expiry: date | None,
+    insurance_expiry: date | None,
+    puc_expiry: date | None,
+    exempt_documents: Sequence[Any] | None = None,
+) -> date:
+    """Return earliest non-exempt certificate expiry date, or +365 days if none supplied."""
+    exempt_set = {
+        item.value if hasattr(item, "value") else str(item) for item in (exempt_documents or ())
+    }
+    candidates: list[date] = []
+    if rc_expiry is not None:
+        candidates.append(rc_expiry)
+    if dl_expiry is not None:
+        candidates.append(dl_expiry)
+    if insurance_expiry is not None and VehicleDocKind.INSURANCE.value not in exempt_set:
+        candidates.append(insurance_expiry)
+    if puc_expiry is not None and VehicleDocKind.PUC.value not in exempt_set:
+        candidates.append(puc_expiry)
+    if candidates:
+        return min(candidates)
+    return permit_valid_from + timedelta(days=365)
 
 
 def _normalize_serial(value: str) -> str:
@@ -254,7 +339,13 @@ class DeviceRegistrySpec(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id")
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized
 
 
 class ApproverStampRecord(_ImmutableContract):
@@ -330,6 +421,7 @@ class ApprovalLineageSummary(_ImmutableContract):
     sponsor_service_no: str | None = None
     sponsor_full_name: str | None = None
     active_sponsors: list[SponsorSummaryView] = Field(default_factory=list)
+    linked_dependents: list[SponsorSummaryView] = Field(default_factory=list)
 
     @field_validator("sponsor_service_no")
     @classmethod
@@ -485,16 +577,85 @@ class ApproverTicketResponse(_ImmutableContract):
     approver_stamp: ApproverStampRecord
 
 
-class DeviceCreateRequest(DeviceRegistrySpec):
-    """Device registration DTO supporting optional initial Gumti dock/IP metadata."""
+class ApproverBiometricStatusResponse(_ImmutableContract):
+    """Availability of enrolled Admin/Verifier biometrics vs bootstrap password fallback."""
 
+    enrolled_officer_count: int = Field(ge=0)
+    enrolled_service_nos: list[str]
+    bootstrap_password_allowed: bool
+
+
+class ApproverBootstrapPasswordRequest(_ImmutableContract):
+    """Bootstrap Admin/Verifier ID+Password approval request before any FRT bio is enrolled."""
+
+    service_no: str = Field(min_length=2, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+    action: str = APPROVER_ACTION_PASS
+
+    @field_validator("service_no")
+    @classmethod
+    def _validate_service_no(cls, value: str) -> str:
+        return _normalize_required_text(value, "service_no")
+
+    @field_validator("action")
+    @classmethod
+    def _validate_action(cls, value: str) -> str:
+        return _normalize_required_text(value, "action")
+
+
+class DeviceCreateRequest(_ImmutableContract):
+    """Device registration DTO supporting serial and/or IP/MAC auto-binding."""
+
+    serial_number: str | None = None
+    mac_address: str | None = None
+    display_name: str
+    gate_id: str
+    lane_type: LaneType
+    operational_mode: DeviceOperationalMode = DeviceOperationalMode.BIDIRECTIONAL_GATE
+    duplicate_cooldown_sec: int = Field(default=60, ge=10, le=3600)
     dock_state: DeviceDockState = DeviceDockState.OUTDOOR_MOUNTED
     last_known_ip: str | None = None
+
+    @field_validator("serial_number")
+    @classmethod
+    def _validate_serial_number(cls, value: str | None) -> str | None:
+        if value is None or not value.strip():
+            return None
+        return _normalize_serial(value)
+
+    @field_validator("mac_address")
+    @classmethod
+    def _validate_mac_address(cls, value: str | None) -> str | None:
+        return _normalize_mac_address(value)
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        return _normalize_required_text(value, "display_name")
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized
 
     @field_validator("last_known_ip")
     @classmethod
     def _validate_last_known_ip(cls, value: str | None) -> str | None:
         return _normalize_ip_address(value)
+
+    @model_validator(mode="after")
+    def _validate_serial_or_mac_ip(self) -> "DeviceCreateRequest":
+        if self.serial_number is None and self.mac_address is None and self.last_known_ip is None:
+            raise ValueError(
+                "Provide Hardware Serial Number, MAC Address, or Terminal LAN IP to register"
+            )
+        return self
 
 
 class DeviceUpdateRequest(_ImmutableContract):
@@ -518,7 +679,16 @@ class DeviceUpdateRequest(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str | None) -> str | None:
-        return _normalize_optional_text(value, "gate_id")
+        normalized = _normalize_optional_text(value, "gate_id")
+        if normalized is None:
+            return None
+        upper = normalized.upper()
+        if upper == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return upper
 
     @field_validator("mac_address")
     @classmethod
@@ -548,8 +718,104 @@ class DeviceResponse(_ResponseContract):
     attlog_stamp: str
     operlog_stamp: str
     is_enabled: bool
+    sync_pending_gate_purge: bool = False
+    sync_updated_at: datetime | None = None
     created_at: datetime
     updated_at: datetime
+
+
+class PendingAdmsDeviceResponse(_ResponseContract):
+    """Quarantined unapproved ADMS terminal awaiting MASTER_ADMIN approval."""
+
+    id: UUID
+    serial_number: str
+    mac_address: str | None = None
+    last_known_ip: str | None = None
+    first_seen_at: datetime
+    last_seen_at: datetime
+    seen_count: int
+    rejected_reason: str
+
+
+class DeviceIpProbeRequest(_ImmutableContract):
+    """Probe a LAN IPv4 address via server ARP/neighbor cache to bind hardware MAC."""
+
+    ip_address: str
+
+    @field_validator("ip_address")
+    @classmethod
+    def _validate_ip(cls, value: str) -> str:
+        normalized = _normalize_ip_address(value)
+        if normalized is None:
+            raise ValueError("ip_address must not be blank")
+        return normalized
+
+
+class DeviceIpProbeResponse(_ImmutableContract):
+    """Result of probing a LAN IP for ARP MAC resolution and pending/existing serial match."""
+
+    ip_address: str
+    mac_address: str | None = None
+    reachable: bool = False
+    interface: str | None = None
+    serial_number: str | None = None
+    pending_approval: bool = False
+    already_registered: bool = False
+    detail: str
+
+
+class DeviceApproveRequest(_ImmutableContract):
+    """Approve a pending discovered FRT terminal and assign its role, gate, and IP/MAC."""
+
+    display_name: str
+    gate_id: str
+    lane_type: LaneType = LaneType.PEDESTRIAN
+    operational_mode: DeviceOperationalMode = DeviceOperationalMode.BIDIRECTIONAL_GATE
+    dock_state: DeviceDockState = DeviceDockState.OUTDOOR_MOUNTED
+    duplicate_cooldown_sec: int = Field(default=60, ge=10, le=3600)
+    last_known_ip: str | None = None
+    mac_address: str | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "display_name"),
+            "display_name",
+        )
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str) -> str:
+        normalized = _assert_dpdp_safe_str(
+            _normalize_required_text(value, "gate_id").upper(),
+            "gate_id",
+        )
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized
+
+    @field_validator("last_known_ip")
+    @classmethod
+    def _validate_last_known_ip(cls, value: str | None) -> str | None:
+        return _normalize_ip_address(value)
+
+    @field_validator("mac_address")
+    @classmethod
+    def _validate_mac_address(cls, value: str | None) -> str | None:
+        return _normalize_mac_address(value)
+
+
+class DeviceDeleteResponse(_ImmutableContract):
+    """Outcome of removing a registered or pending FRT terminal."""
+
+    serial_number: str
+    removed: bool
+    superseded_commands: int = 0
+    detail: str
 
 
 class GateAccessWindowCreateRequest(GateTimeWindowSpec):
@@ -635,6 +901,32 @@ class GateTransactionResponse(_ResponseContract):
     approver_lineage_snapshot: dict[str, Any] | None
 
 
+class AuditLedgerEntryResponse(_ImmutableContract):
+    """Decrypted administrative and security event row from forensic_audit_ledger."""
+
+    id: UUID
+    seq_no: int
+    created_at: datetime
+    actor_type: str
+    actor_id: str | None = None
+    action_type: str
+    target_type: str
+    target_id: str
+    before_state: dict[str, Any] | None = None
+    after_state: dict[str, Any] | None = None
+    approver_stamp: dict[str, Any] | None = None
+    entry_hash: str
+
+
+class AuditLedgerPageResponse(_ImmutableContract):
+    """Filtered paginated audit ledger response for MASTER_ADMIN."""
+
+    items: list[AuditLedgerEntryResponse]
+    total_count: int
+    limit: int
+    offset: int
+
+
 class SponsorAssignmentInput(_ImmutableContract):
     """Sponsor linkage descriptor used for dependents, servants, and guests."""
 
@@ -677,6 +969,11 @@ class GatePermissionInput(_ImmutableContract):
                 "Pass Section is an indoor desk inside G2 Main Gate and cannot be assigned "
                 "as an entry gate; select G2_MAIN instead"
             )
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT_HANDHELD is not a separate perimeter gate; assign permission to a gate "
+                "G1_TRICHY..G7_TARANG and QRT handhelds for that gate will sync automatically"
+            )
         return normalized
 
     @field_validator("window_code")
@@ -700,6 +997,120 @@ class GatePermissionsUpdateRequest(_ImmutableContract):
         return self
 
 
+class AttachedVehicleEnrollInput(_ImmutableContract):
+    """Vehicle enrollment spec (.C1/.C2) embeddable directly in pass enrollment or standalone."""
+
+    plate_number: str = Field(min_length=4, max_length=32)
+    plate_format: PlateFormat | None = None
+    vehicle_category: VehicleCategory
+    make_model: str | None = None
+    color: str | None = None
+    station_permit_no: str | None = None
+    rfid_tag_uid: str | None = None
+    rc_number: str | None = None
+    rc_expiry: date | None = None
+    dl_number: str | None = None
+    dl_holder_name: str | None = None
+    dl_expiry: date | None = None
+    insurance_policy_no: str | None = None
+    insurance_provider: str | None = None
+    insurance_expiry: date | None = None
+    puc_number: str | None = None
+    puc_expiry: date | None = None
+    exempt_documents: list[VehicleDocKind] | None = None
+    permit_valid_from: date
+    permit_valid_from_time: str = "00:00"
+    permit_valid_until: date | None = None
+    permit_valid_until_time: str = "23:59"
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("permit_valid_from_time", mode="before")
+    @classmethod
+    def _validate_permit_from_time(cls, value: Any) -> str:
+        return normalize_time_24h(value, "permit_valid_from_time") or "00:00"
+
+    @field_validator("permit_valid_until_time", mode="before")
+    @classmethod
+    def _validate_permit_until_time(cls, value: Any) -> str:
+        return normalize_time_24h(value, "permit_valid_until_time") or "23:59"
+
+    @field_validator("plate_number")
+    @classmethod
+    def _validate_req_vehicle_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+    @field_validator(
+        "make_model",
+        "color",
+        "station_permit_no",
+        "rfid_tag_uid",
+        "rc_number",
+        "dl_number",
+        "dl_holder_name",
+        "insurance_policy_no",
+        "insurance_provider",
+        "puc_number",
+    )
+    @classmethod
+    def _validate_opt_vehicle_text(cls, value: str | None, info: Any) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_vehicle_custom_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
+
+    @model_validator(mode="after")
+    def _validate_vehicle_enrollment(self) -> "AttachedVehicleEnrollInput":
+        if self.vehicle_category is VehicleCategory.MILITARY_SERVICE_VEHICLE:
+            if self.exempt_documents is None:
+                object.__setattr__(
+                    self,
+                    "exempt_documents",
+                    [VehicleDocKind.PUC, VehicleDocKind.INSURANCE],
+                )
+            else:
+                deduped = list(dict.fromkeys(self.exempt_documents))
+                object.__setattr__(self, "exempt_documents", deduped)
+        else:
+            if self.exempt_documents:
+                raise ValueError(
+                    "Only MILITARY_SERVICE_VEHICLE registrations may exempt certificates"
+                )
+            object.__setattr__(self, "exempt_documents", [])
+
+        resolved_until = self.permit_valid_until
+        if resolved_until is None:
+            resolved_until = resolve_default_vehicle_permit_until(
+                permit_valid_from=self.permit_valid_from,
+                rc_expiry=self.rc_expiry,
+                dl_expiry=self.dl_expiry,
+                insurance_expiry=self.insurance_expiry,
+                puc_expiry=self.puc_expiry,
+                exempt_documents=self.exempt_documents,
+            )
+            object.__setattr__(self, "permit_valid_until", resolved_until)
+
+        _validate_validity_window_24h(
+            self.permit_valid_from,
+            resolved_until,
+            valid_from_time=self.permit_valid_from_time,
+            valid_until_time=self.permit_valid_until_time,
+            max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+        )
+        return self
+
+
 class _BaseIdentityEnrollRequest(_ImmutableContract):
     """Shared enrollment attributes, DPDP-23 guardrails, and validity bounds."""
 
@@ -714,9 +1125,26 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
     gov_id_verified_offline: bool = False
     gov_id_type: str | None = None
     valid_from: date
+    valid_from_time: str = "00:00"
     valid_until: date
+    valid_until_time: str = "23:59"
     gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+    attached_vehicles: list[AttachedVehicleEnrollInput] = Field(
+        default_factory=list,
+        max_length=5,
+    )
+    form_template_key: str | None = None
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("valid_from_time", mode="before")
+    @classmethod
+    def _validate_from_time(cls, value: Any) -> str:
+        return normalize_time_24h(value, "valid_from_time") or "00:00"
+
+    @field_validator("valid_until_time", mode="before")
+    @classmethod
+    def _validate_until_time(cls, value: Any) -> str:
+        return normalize_time_24h(value, "valid_until_time") or "23:59"
 
     @field_validator("full_name")
     @classmethod
@@ -749,9 +1177,11 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
 
     @model_validator(mode="after")
     def _validate_common_invariants(self) -> "_BaseIdentityEnrollRequest":
-        _validate_validity_dates(
+        _validate_validity_window_24h(
             self.valid_from,
             self.valid_until,
+            valid_from_time=self.valid_from_time,
+            valid_until_time=self.valid_until_time,
             max_span_days=_MAX_VALIDITY_SPAN_DAYS,
         )
         seen_gates: set[str] = set()
@@ -878,6 +1308,7 @@ class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
     parent_contractor_id: UUID | None = None
     sponsor_type: SponsorType = SponsorType.LABOUR_SUPERVISOR
     relationship_label: str = "CONTRACT_WORKER"
+    is_org_anchor_only: bool = False
     pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
     pv_reference_no: str | None = None
     pv_valid_until: date | None = None
@@ -901,10 +1332,9 @@ class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
     @model_validator(mode="after")
     def _validate_contractor_tree(self) -> "ContractorInstitutionalEnrollRequest":
         _check_module_category(self.enrollment_module, self.category)
-        if self.parent_contractor_id is None and self.service_or_emp_no is None:
+        if self.is_org_anchor_only and self.parent_contractor_id is not None:
             raise ValueError(
-                "Top-level contractor requires service_or_emp_no (or parent_contractor_id "
-                "for tier-2 workers)"
+                "is_org_anchor_only cannot be set when linking a worker to a parent_contractor_id"
             )
         return self
 
@@ -944,8 +1374,6 @@ class SchoolVeteranEnrollRequest(_BaseIdentityEnrollRequest):
     def _validate_school_or_esm(self) -> "SchoolVeteranEnrollRequest":
         _check_module_category(self.enrollment_module, self.category)
         if self.category is StationCategory.EX_SERVICEMAN:
-            if not (self.echs_or_ppo_no or self.service_or_emp_no):
-                raise ValueError("EX_SERVICEMAN requires echs_or_ppo_no or service_or_emp_no")
             if self.dormant_student:
                 raise ValueError("dormant_student is only valid for SCHOOL_GUARDIAN_STUDENT")
             return self
@@ -971,12 +1399,20 @@ IdentityEnrollRequest = Annotated[
 
 
 class IdentityRenewRequest(_ImmutableContract):
-    """Extend pass validity and optional police verification under fresh biometric approval."""
+    """Extend pass validity (and optional valid_from / PV / 24H times) under fresh approval."""
 
+    valid_from: date | None = None
+    valid_from_time: str | None = None
     valid_until: date
+    valid_until_time: str | None = None
     pv_status: PoliceVerificationStatus | None = None
     pv_reference_no: str | None = None
     pv_valid_until: date | None = None
+
+    @field_validator("valid_from_time", "valid_until_time", mode="before")
+    @classmethod
+    def _validate_renew_times(cls, value: Any, info: Any) -> str | None:
+        return normalize_time_24h(value, str(info.field_name))
 
     @field_validator("pv_reference_no")
     @classmethod
@@ -995,6 +1431,106 @@ class AddSponsorRequest(_ImmutableContract):
     relationship_label: str = "DOMESTIC_HELPER"
     quarter_no: str | None = None
     is_primary_sponsor: bool = False
+
+    @field_validator("relationship_label")
+    @classmethod
+    def _validate_rel(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "relationship_label"),
+            "relationship_label",
+        )
+
+    @field_validator("quarter_no")
+    @classmethod
+    def _validate_quarter(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "quarter_no")
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, "quarter_no")
+
+
+class IdentityUpdateRequest(_ImmutableContract):
+    """Edit demographic, PV, or validity fields while keeping UUID/PIN/pass code immutable."""
+
+    full_name: str | None = None
+    rank_or_title: str | None = None
+    unit_or_org: str | None = None
+    trade_or_branch: str | None = None
+    service_or_emp_no: str | None = None
+    residency_type: ResidencyType | None = None
+    quarter_or_address: str | None = None
+    phone: str | None = None
+    rfid_card_no: str | None = None
+    is_govt_employee: bool | None = None
+    gov_id_verified_offline: bool | None = None
+    gov_id_type: str | None = None
+    pv_status: PoliceVerificationStatus | None = None
+    pv_reference_no: str | None = None
+    pv_valid_until: date | None = None
+    valid_from: date | None = None
+    valid_from_time: str | None = None
+    valid_until: date | None = None
+    valid_until_time: str | None = None
+    custom_metadata: dict[str, Any] | None = None
+
+    @field_validator("valid_from_time", "valid_until_time", mode="before")
+    @classmethod
+    def _validate_update_times(cls, value: Any, info: Any) -> str | None:
+        return normalize_time_24h(value, str(info.field_name))
+
+    @field_validator(
+        "full_name",
+        "rank_or_title",
+        "unit_or_org",
+        "trade_or_branch",
+        "service_or_emp_no",
+        "quarter_or_address",
+        "phone",
+        "rfid_card_no",
+        "gov_id_type",
+        "pv_reference_no",
+    )
+    @classmethod
+    def _validate_text_fields(cls, value: str | None, info: Any) -> str | None:
+        if value is None:
+            return None
+        field_name = str(info.field_name)
+        if field_name == "full_name":
+            return _assert_dpdp_safe_str(_normalize_required_text(value, field_name), field_name)
+        stripped = value.strip()
+        if not stripped:
+            return None
+        return _assert_dpdp_safe_str(stripped, field_name)
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_custom_metadata(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        sanitized = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(sanitized, dict):
+            raise ValueError("custom_metadata must be a JSON object")
+        return sanitized
+
+    @model_validator(mode="after")
+    def _validate_partial_dates(self) -> "IdentityUpdateRequest":
+        if self.valid_from is not None and self.valid_until is not None:
+            _validate_validity_window_24h(
+                self.valid_from,
+                self.valid_until,
+                valid_from_time=self.valid_from_time or "00:00",
+                valid_until_time=self.valid_until_time or "23:59",
+                max_span_days=_MAX_VALIDITY_SPAN_DAYS,
+            )
+        return self
+
+
+class LinkSpouseRequest(_ImmutableContract):
+    """Create a symmetric bidirectional spouse link between two active station identities."""
+
+    spouse_identity_id: UUID
+    quarter_no: str | None = None
+    relationship_label: str = "GOVERNMENT_SPOUSE"
 
     @field_validator("relationship_label")
     @classmethod
@@ -1164,13 +1700,23 @@ class IdentityDetailResponse(_ResponseContract):
     gov_id_verified_offline: bool
     gov_id_type: str | None
     valid_from: date
+    valid_from_time: str = "00:00"
     valid_until: date
+    valid_until_time: str = "23:59"
     presence_state: PresenceState
+
+    @field_validator("valid_from_time", "valid_until_time", mode="before")
+    @classmethod
+    def _coerce_resp_times(cls, value: Any, info: Any) -> str:
+        default_val = "00:00" if str(info.field_name) == "valid_from_time" else "23:59"
+        return normalize_time_24h(value, str(info.field_name)) or default_val
+
     last_accepted_punch_at: datetime | None
     last_gate_id: str | None
     last_device_serial: str | None
     enrolled_at_device_serial: str
     enrolled_at_device_name: str
+    form_template_key: str | None = None
     custom_metadata: dict[str, Any]
     approval_lineage: ApprovalLineageSummary
     gate_permissions: list[GatePermissionView]
@@ -1286,7 +1832,14 @@ class BatchQrRenewRequest(_ImmutableContract):
     qr_tokens: list[str] = Field(default_factory=list)
     identity_ids: list[UUID] = Field(default_factory=list)
     new_valid_until: date
+    new_valid_until_time: str | None = None
     pv_status: PoliceVerificationStatus | None = None
+
+    @field_validator("new_valid_until_time", mode="before")
+    @classmethod
+    def _validate_batch_time(cls, value: Any) -> str | None:
+        return normalize_time_24h(value, "new_valid_until_time")
+
     pv_reference_no: str | None = None
     pv_valid_until: date | None = None
 
@@ -1497,13 +2050,15 @@ class VisitorPassCreateRequest(_ImmutableContract):
     assigned_zone: SecurityZone
     granular_subzones: list[str] = Field(default_factory=list)
     host_identity_id: UUID
-    host_quarter_or_unit: str
+    host_quarter_or_unit: str | None = None
     escort_identity_id: UUID | None = None
     rfid_card_number: int | None = Field(default=None, ge=1, le=200)
-    purpose_of_visit: str
+    purpose_of_visit: str | None = None
     checked_in_gate_id: str
     valid_from: datetime | None = None
     valid_until: datetime | None = None
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
 
     @field_validator("offline_qr_payload")
     @classmethod
@@ -1522,13 +2077,31 @@ class VisitorPassCreateRequest(_ImmutableContract):
             return None
         return _assert_dpdp_safe_str(normalized, str(info.field_name))
 
-    @field_validator("host_quarter_or_unit", "purpose_of_visit", "checked_in_gate_id")
+    @field_validator("host_quarter_or_unit", "purpose_of_visit")
+    @classmethod
+    def _validate_opt_or_default_visitor_text(
+        cls,
+        value: str | None,
+        info: Any,
+    ) -> str | None:
+        normalized = _normalize_optional_text(value, str(info.field_name))
+        if normalized is None:
+            return None
+        return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("checked_in_gate_id")
     @classmethod
     def _validate_req_visitor_text(cls, value: str, info: Any) -> str:
-        normalized = _normalize_required_text(value, str(info.field_name))
-        if str(info.field_name) == "checked_in_gate_id":
-            normalized = normalized.upper()
+        normalized = _normalize_required_text(value, str(info.field_name)).upper()
         return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_visitor_custom_metadata(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
 
     @field_validator("visitor_photo_b64")
     @classmethod
@@ -1649,6 +2222,8 @@ class VisitorPassResponse(_ResponseContract):
     status: VisitorPassStatus
     approval_lineage: ApprovalLineageSummary
     printable_pass_summary: VisitorPrintableSummary
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
@@ -1670,7 +2245,13 @@ class BreathalyzerCheckCreateRequest(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id").upper()
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized.upper()
 
     @field_validator("device_serial")
     @classmethod
@@ -1798,80 +2379,10 @@ class GateLedVehicleBannerPayload(_ImmutableContract):
     ba_check_prompt_required: bool = False
 
 
-class VehicleEnrollRequest(_ImmutableContract):
+class VehicleEnrollRequest(AttachedVehicleEnrollInput):
     """Sponsor-linked vehicle enrollment (.C1/.C2) with mandatory certificate tracking."""
 
     owner_identity_id: UUID
-    plate_number: str = Field(min_length=4, max_length=32)
-    plate_format: PlateFormat | None = None
-    vehicle_category: VehicleCategory
-    make_model: str
-    color: str
-    station_permit_no: str | None = None
-    rfid_tag_uid: str | None = None
-    rc_number: str | None = None
-    rc_expiry: date | None = None
-    dl_number: str | None = None
-    dl_holder_name: str | None = None
-    dl_expiry: date | None = None
-    insurance_policy_no: str | None = None
-    insurance_provider: str | None = None
-    insurance_expiry: date | None = None
-    puc_number: str | None = None
-    puc_expiry: date | None = None
-    exempt_documents: list[VehicleDocKind] | None = None
-    permit_valid_from: date
-    permit_valid_until: date
-
-    @field_validator("plate_number", "make_model", "color")
-    @classmethod
-    def _validate_req_vehicle_text(cls, value: str, info: Any) -> str:
-        return _assert_dpdp_safe_str(
-            _normalize_required_text(value, str(info.field_name)),
-            str(info.field_name),
-        )
-
-    @field_validator(
-        "station_permit_no",
-        "rfid_tag_uid",
-        "rc_number",
-        "dl_number",
-        "dl_holder_name",
-        "insurance_policy_no",
-        "insurance_provider",
-        "puc_number",
-    )
-    @classmethod
-    def _validate_opt_vehicle_text(cls, value: str | None, info: Any) -> str | None:
-        normalized = _normalize_optional_text(value, str(info.field_name))
-        if normalized is None:
-            return None
-        return _assert_dpdp_safe_str(normalized, str(info.field_name))
-
-    @model_validator(mode="after")
-    def _validate_vehicle_enrollment(self) -> "VehicleEnrollRequest":
-        _validate_validity_dates(
-            self.permit_valid_from,
-            self.permit_valid_until,
-            max_span_days=_MAX_VALIDITY_SPAN_DAYS,
-        )
-        if self.vehicle_category is VehicleCategory.MILITARY_SERVICE_VEHICLE:
-            if self.exempt_documents is None:
-                object.__setattr__(
-                    self,
-                    "exempt_documents",
-                    [VehicleDocKind.PUC, VehicleDocKind.INSURANCE],
-                )
-            else:
-                deduped = list(dict.fromkeys(self.exempt_documents))
-                object.__setattr__(self, "exempt_documents", deduped)
-        else:
-            if self.exempt_documents:
-                raise ValueError(
-                    "Only MILITARY_SERVICE_VEHICLE registrations may exempt certificates"
-                )
-            object.__setattr__(self, "exempt_documents", [])
-        return self
 
 
 class VehicleDocumentsUpdateRequest(_ImmutableContract):
@@ -1889,9 +2400,16 @@ class VehicleDocumentsUpdateRequest(_ImmutableContract):
     puc_expiry: date | None = None
     station_permit_no: str | None = None
     permit_valid_from: date | None = None
+    permit_valid_from_time: str | None = None
     permit_valid_until: date | None = None
+    permit_valid_until_time: str | None = None
     rfid_tag_uid: str | None = None
     exempt_documents: list[VehicleDocKind] | None = None
+
+    @field_validator("permit_valid_from_time", "permit_valid_until_time", mode="before")
+    @classmethod
+    def _validate_veh_doc_times(cls, value: Any, info: Any) -> str | None:
+        return normalize_time_24h(value, str(info.field_name))
 
     @field_validator(
         "rc_number",
@@ -1918,9 +2436,11 @@ class VehicleDocumentsUpdateRequest(_ImmutableContract):
         if not has_any:
             raise ValueError("At least one vehicle document or permit field must be provided")
         if self.permit_valid_from is not None and self.permit_valid_until is not None:
-            _validate_validity_dates(
+            _validate_validity_window_24h(
                 self.permit_valid_from,
                 self.permit_valid_until,
+                valid_from_time=self.permit_valid_from_time or "00:00",
+                valid_until_time=self.permit_valid_until_time or "23:59",
                 max_span_days=_MAX_VALIDITY_SPAN_DAYS,
             )
         if self.exempt_documents is not None:
@@ -2008,8 +2528,17 @@ class VehicleDetailResponse(_ResponseContract):
     puc_expiry: date | None
     exempt_documents: list[str]
     permit_valid_from: date
+    permit_valid_from_time: str = "00:00"
     permit_valid_until: date
+    permit_valid_until_time: str = "23:59"
     status: VehicleStatus
+
+    @field_validator("permit_valid_from_time", "permit_valid_until_time", mode="before")
+    @classmethod
+    def _coerce_veh_resp_times(cls, value: Any, info: Any) -> str:
+        default_val = "00:00" if str(info.field_name) == "permit_valid_from_time" else "23:59"
+        return normalize_time_24h(value, str(info.field_name)) or default_val
+
     status_reason: str | None
     is_blacklisted: bool
     blacklist_reason: str | None
@@ -2018,6 +2547,8 @@ class VehicleDetailResponse(_ResponseContract):
     last_gate_id: str | None
     approval_lineage: ApprovalLineageSummary
     compliance_report: VehicleComplianceReport
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
     updated_at: datetime
 
@@ -2045,7 +2576,13 @@ class AnprScanEventRequest(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id").upper()
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized.upper()
 
     @field_validator("camera_id")
     @classmethod
@@ -2114,6 +2651,33 @@ class DeviceQueueStatusResponse(_ResponseContract):
     sent_inflight_count: int
     acked_ok_count: int
     failed_count: int
+    last_error_code: int | None = None
+    last_error_verb: str | None = None
+    last_error_detail: str | None = None
+    last_error_at: datetime | None = None
+
+
+class DeviceQueueLogEntryResponse(_ResponseContract):
+    """Sanitized ADMS command queue row without decrypted biometric templates."""
+
+    cmd_id: int
+    device_serial: str
+    command_verb: str
+    status: str
+    attempt_count: int
+    max_attempts: int
+    last_return_code: int | None = None
+    error_detail: str | None = None
+    queued_at: datetime
+    sent_at: datetime | None = None
+    acked_at: datetime | None = None
+
+
+class DeviceQueueClearResponse(_ImmutableContract):
+    """Confirmation of superseded failed ADMS queue commands for a terminal."""
+
+    serial_number: str
+    cleared_failed_commands: int
 
 
 class DeskLatestApproverTicketResponse(_ImmutableContract):
@@ -2283,7 +2847,13 @@ class ManualCheckoutRequest(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id").upper()
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized.upper()
 
     @field_validator("reason_note")
     @classmethod
@@ -2902,6 +3472,8 @@ class WorkstationNodeRegisterRequest(_ImmutableContract):
     display_name: str = Field(min_length=2, max_length=160)
     assigned_gate_id: str
     lan_ip_address: str | None = None
+    mac_address: str | None = None
+    workstation_role: WorkstationRole = WorkstationRole.MAIN_GATE_WORKSTATION
     is_hot_standby: bool = False
     software_version: str = Field(default="0.8.5", min_length=1, max_length=48)
     ttl_days: int = Field(default=365, ge=1, le=1825)
@@ -2930,6 +3502,11 @@ class WorkstationNodeRegisterRequest(_ImmutableContract):
     def _validate_lan_ip(cls, value: str | None) -> str | None:
         return _normalize_ip_address(value)
 
+    @field_validator("mac_address")
+    @classmethod
+    def _validate_mac_address(cls, value: str | None) -> str | None:
+        return _normalize_mac_address(value)
+
     @field_validator("software_version")
     @classmethod
     def _validate_sw_ver(cls, value: str) -> str:
@@ -2939,6 +3516,48 @@ class WorkstationNodeRegisterRequest(_ImmutableContract):
         )
 
 
+class WorkstationNodeUpdateRequest(_ImmutableContract):
+    """Update workstation display name, gate location, IP/MAC binding, role, or enabled state."""
+
+    display_name: str | None = Field(default=None, min_length=2, max_length=160)
+    assigned_gate_id: str | None = None
+    lan_ip_address: str | None = None
+    mac_address: str | None = None
+    workstation_role: WorkstationRole | None = None
+    is_hot_standby: bool | None = None
+    is_enabled: bool | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        normalized = _normalize_required_text(value, "display_name")
+        if len(normalized) < 2:
+            raise ValueError("display_name must be at least 2 non-whitespace characters")
+        return _assert_dpdp_safe_str(normalized, "display_name")
+
+    @field_validator("assigned_gate_id")
+    @classmethod
+    def _validate_gate_id(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "assigned_gate_id").upper(),
+            "assigned_gate_id",
+        )
+
+    @field_validator("lan_ip_address")
+    @classmethod
+    def _validate_lan_ip(cls, value: str | None) -> str | None:
+        return _normalize_ip_address(value)
+
+    @field_validator("mac_address")
+    @classmethod
+    def _validate_mac_address(cls, value: str | None) -> str | None:
+        return _normalize_mac_address(value)
+
+
 class WorkstationNodeTokenResponse(_ImmutableContract):
     """Issued scoped EDGE_NODE credential returned upon workstation registration."""
 
@@ -2946,10 +3565,21 @@ class WorkstationNodeTokenResponse(_ImmutableContract):
     workstation_code: str
     display_name: str
     assigned_gate_id: str
+    workstation_role: WorkstationRole = WorkstationRole.MAIN_GATE_WORKSTATION
+    mac_address: str | None = None
     is_hot_standby: bool
     token_kind: Literal["EDGE_NODE"] = Field(default="EDGE_NODE")
     edge_node_token: str
     expires_at: datetime
+
+
+class WorkstationNodeDeleteResponse(_ImmutableContract):
+    """Outcome of deleting or archiving a registered workstation node."""
+
+    workstation_code: str
+    removed: bool
+    archived_for_history: bool = False
+    detail: str
 
 
 class WorkstationNodeResponse(_ResponseContract):
@@ -2960,6 +3590,8 @@ class WorkstationNodeResponse(_ResponseContract):
     display_name: str
     assigned_gate_id: str
     lan_ip_address: str | None
+    mac_address: str | None = None
+    workstation_role: WorkstationRole | None = None
     is_hot_standby: bool
     operating_mode: EdgeOperatingMode
     software_version: str
@@ -2972,9 +3604,19 @@ class WorkstationNodeResponse(_ResponseContract):
     last_mirrored_backup_id: UUID | None = None
     last_mirrored_at: datetime | None = None
     is_enabled: bool
+    is_archived: bool = False
     registered_by_service_no: str
     created_at: datetime
     updated_at: datetime
+    adb_ba_enabled: bool = False
+    adb_ba_state: EdgeHardwareDeviceState | None = None
+    adb_ba_serial: str | None = None
+    adb_ba_model: str | None = None
+    adb_ba_battery_level: int | None = None
+    adb_ba_usb_powered: bool | None = None
+    adb_ba_detail: str | None = None
+    qr_reader_enabled: bool = False
+    anpr_enabled: bool = False
 
 
 class EdgeHeartbeatRequest(_ImmutableContract):
@@ -2990,6 +3632,15 @@ class EdgeHeartbeatRequest(_ImmutableContract):
     last_mirrored_at: datetime | None = None
     software_version: str = Field(default="0.8.5", min_length=1, max_length=48)
     lan_ip_address: str | None = None
+    adb_ba_enabled: bool = False
+    adb_ba_state: EdgeHardwareDeviceState | None = None
+    adb_ba_serial: str | None = None
+    adb_ba_model: str | None = None
+    adb_ba_battery_level: int | None = Field(default=None, ge=0, le=100)
+    adb_ba_usb_powered: bool | None = None
+    adb_ba_detail: str | None = None
+    qr_reader_enabled: bool = False
+    anpr_enabled: bool = False
 
     @field_validator("last_mirrored_at")
     @classmethod
@@ -3055,6 +3706,7 @@ class IdentityEdgeCacheItem(_ImmutableContract):
     last_accepted_punch_at: datetime | None = None
     last_gate_id: str | None = None
     gate_permissions: list[GatePermissionInput] = Field(default_factory=list)
+    form_template_key: str | None = None
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
     created_approver_stamp: dict[str, Any] = Field(default_factory=dict)
     updated_at: datetime
@@ -3322,7 +3974,13 @@ class EdgeOutboxEventItem(_ImmutableContract):
     @field_validator("gate_id")
     @classmethod
     def _validate_gate_id(cls, value: str) -> str:
-        return _normalize_required_text(value, "gate_id").upper()
+        normalized = _normalize_required_text(value, "gate_id").upper()
+        if normalized == "QRT_HANDHELD":
+            raise ValueError(
+                "QRT Roaming Handhelds must be assigned to an actual station gate "
+                "(e.g. G1_TRICHY..G7_TARANG), not QRT_HANDHELD"
+            )
+        return normalized.upper()
 
     @field_validator("occurred_at")
     @classmethod
@@ -3619,27 +4277,94 @@ class OperatorDetailResponse(_ResponseContract):
     fingerprint_enrolled: bool = False
     biometric_count: int = 0
     credentials: list[OperatorBiometricCredentialSummary] = Field(default_factory=list)
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
+
+
+class OperatorDeleteResponse(_ResponseContract):
+    """Outcome of removing a Console Operator, Verifier, or Admin account."""
+
+    id: UUID
+    service_no: str
+    removed: bool
+    cleared_biometrics_count: int = 0
+    queued_device_deletes: int = 0
+    detail: str
+
+
+class OperatorUpdateRequest(_ImmutableContract):
+    """Admin payload to update an operator's rank, name, role, status, password, or FRT PIN."""
+
+    rank: str | None = None
+    full_name: str | None = None
+    role: SystemRole | None = None
+    can_approve_passes: bool | None = None
+    is_active: bool | None = None
+    new_password: str | None = Field(default=None, min_length=8, max_length=128)
+    enroll_on_frt: bool | None = None
+    custom_metadata: dict[str, Any] | None = None
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_operator_update_custom_meta(
+        cls,
+        value: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if value is None:
+            return None
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
+
+    @field_validator("rank")
+    @classmethod
+    def _validate_rank(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "rank")
+        return _assert_dpdp_safe_str(normalized, "rank") if normalized is not None else None
+
+    @field_validator("full_name")
+    @classmethod
+    def _validate_full_name(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "full_name")
+        return _assert_dpdp_safe_str(normalized, "full_name") if normalized is not None else None
 
 
 class OperatorCreateRequest(_ImmutableContract):
     """Register a Verifying Officer / operator account with optional desk FRT PIN."""
 
     service_no: str = Field(min_length=2, max_length=64)
-    rank: str = Field(min_length=2, max_length=64)
+    rank: str | None = Field(default=None, min_length=1, max_length=64)
     full_name: str = Field(min_length=2, max_length=160)
     role: SystemRole = SystemRole.PASS_AUTHORIZER
     password: str = Field(min_length=8, max_length=128)
     can_approve_passes: bool = True
     enroll_on_frt: bool = True
+    form_template_key: str | None = None
+    custom_metadata: dict[str, Any] = Field(default_factory=dict)
 
-    @field_validator("service_no", "rank", "full_name")
+    @field_validator("service_no", "full_name")
     @classmethod
     def _validate_operator_text(cls, value: str, info: Any) -> str:
         normalized = _normalize_required_text(value, str(info.field_name))
         if str(info.field_name) == "service_no":
             normalized = normalized.upper()
         return _assert_dpdp_safe_str(normalized, str(info.field_name))
+
+    @field_validator("rank")
+    @classmethod
+    def _validate_operator_rank_opt(cls, value: str | None) -> str | None:
+        normalized = _normalize_optional_text(value, "rank")
+        return _assert_dpdp_safe_str(normalized, "rank") if normalized is not None else None
+
+    @field_validator("custom_metadata")
+    @classmethod
+    def _validate_operator_custom_meta(cls, value: dict[str, Any]) -> dict[str, Any]:
+        checked = _assert_dpdp_safe_value(value, "custom_metadata")
+        if not isinstance(checked, dict):  # pragma: no cover
+            raise ValueError("custom_metadata must be a mapping")
+        return checked
 
 
 class OperatorTriggerEnrollRequest(_ImmutableContract):
@@ -3857,3 +4582,746 @@ class EdgeHardwareLiveEvent(_ImmutableContract):
     adb_ba_status: AdbBreathalyzerStatusResponse | None = None
     ba_check_result: BreathalyzerCheckResponse | None = None
     anpr_decision: AnprGateDecisionResponse | None = None
+
+
+class RecentFrtPunchItem(_ResponseContract):
+    """Recently punched FRT user summary pushed to BA screens and sentry UI."""
+
+    tx_id: UUID
+    event_time: datetime
+    gate_id: str
+    device_serial: str
+    device_display_name: str
+    device_pin: int
+    identity_id: UUID | None = None
+    display_pass_code: str
+    full_name: str
+    rank_or_title: str | None = None
+    category: str | None = None
+    decision: PunchDecision
+    resulting_presence: PresenceState | None = None
+    employee_id: str
+
+
+class RecentFrtPunchesResponse(_ResponseContract):
+    """Collection of recent FRT terminal punches deduplicated by person."""
+
+    items: list[RecentFrtPunchItem]
+    server_time_utc: datetime
+
+
+_SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+_MAX_AFSPKG_BYTES = 262_144_000
+
+
+def _validate_semver(value: str, field_name: str) -> str:
+    cleaned = _normalize_required_text(value, field_name)
+    if not _SEMVER_RE.match(cleaned):
+        raise ValueError(f"{field_name} must be a valid semantic version (e.g. 1.0.1)")
+    return cleaned
+
+
+def _default_release_target_nodes() -> list[Literal["CORE_SERVER", "EDGE_WORKSTATION"]]:
+    return ["CORE_SERVER", "EDGE_WORKSTATION"]
+
+
+class AfsReleaseManifest(_ImmutableContract):
+    """Canonical manifest embedded inside an Ed25519-signed .afspkg bundle."""
+
+    package_format: Literal["AFSPKG-V1"] = "AFSPKG-V1"
+    version: str
+    build_timestamp_utc: datetime
+    min_compatible_version: str = "1.0.0"
+    alembic_head_revision: str = Field(min_length=4, max_length=128)
+    payload_tar_sha256: str
+    payload_byte_size: int = Field(ge=1, le=_MAX_AFSPKG_BYTES)
+    target_nodes: list[Literal["CORE_SERVER", "EDGE_WORKSTATION"]] = Field(
+        default_factory=_default_release_target_nodes,
+        min_length=1,
+    )
+    release_notes: str = Field(min_length=2, max_length=2000)
+    signer_key_id: str = Field(default="afs-sulur-prod-ed25519-01", min_length=2, max_length=64)
+
+    @field_validator("version", "min_compatible_version")
+    @classmethod
+    def _validate_versions(cls, value: str, info: Any) -> str:
+        return _validate_semver(value, str(info.field_name))
+
+    @field_validator("payload_tar_sha256")
+    @classmethod
+    def _validate_sha256(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "payload_tar_sha256").lower()
+        if not _SHA256_HEX_RE.match(cleaned):
+            raise ValueError("payload_tar_sha256 must be a 64-character lowercase hex digest")
+        return cleaned
+
+    @field_validator("release_notes", "alembic_head_revision", "signer_key_id")
+    @classmethod
+    def _validate_manifest_text(cls, value: str, info: Any) -> str:
+        cleaned = _normalize_required_text(value, str(info.field_name))
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name))
+
+
+class SignedAfspkgEnvelope(_ImmutableContract):
+    """Detached signature header pairing AfsReleaseManifest with its Ed25519 signature."""
+
+    manifest: AfsReleaseManifest
+    signature_b64: str = Field(min_length=32, max_length=256)
+    signature_algo: Literal["Ed25519"] = "Ed25519"
+
+
+class AfspkgInspectRequest(_ImmutableContract):
+    """Upload a base64-encoded .afspkg bundle for dry-run Ed25519 inspection."""
+
+    filename: str = Field(min_length=1, max_length=200)
+    package_b64: str = Field(min_length=16)
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "filename")
+        return _assert_dpdp_safe_str(cleaned, "filename")
+
+
+class AfspkgInspectionResponse(_ResponseContract):
+    """Verification preview returned before executing transactional .afspkg rollout."""
+
+    filename: str
+    package_sha256: str
+    package_byte_size: int
+    signature_valid: bool
+    signature_algo: Literal["Ed25519"] = "Ed25519"
+    manifest: AfsReleaseManifest
+    current_active_version: str
+    downgrade_blocked: bool
+    compatibility_ok: bool
+    payload_entries_count: int
+    payload_entries_preview: list[str]
+    warnings: list[str] = Field(default_factory=list)
+
+
+class ReleaseApplyRequest(_ImmutableContract):
+    """Request to verify, snapshot, smoke-test, and activate a signed .afspkg release."""
+
+    filename: str = Field(min_length=1, max_length=200)
+    package_b64: str = Field(min_length=16)
+    simulate_smoke_probe_fail: bool = False
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_filename(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "filename")
+        return _assert_dpdp_safe_str(cleaned, "filename")
+
+
+class SmokeGateCheckItem(_ImmutableContract):
+    """Individual post-stage verification probe inside the atomic smoke gate."""
+
+    check_name: str
+    passed: bool
+    detail: str
+
+
+class SoftwareReleaseRecordResponse(_ResponseContract):
+    """Persistent rollout ledger entry stored in software_releases."""
+
+    id: UUID
+    version: str
+    min_compatible_version: str
+    alembic_head_revision: str
+    package_filename: str
+    package_sha256: str
+    payload_tar_sha256: str
+    package_byte_size: int
+    signer_key_id: str
+    signature_algo: str
+    status: ReleaseRolloutStatus
+    release_notes: str
+    pre_upgrade_backup_id: UUID | None = None
+    pre_upgrade_backup_code: str | None = None
+    smoke_checks_passed: bool = False
+    rolled_back_from_version: str | None = None
+    rollback_reason: str | None = None
+    installed_by_service_no: str
+    approver_service_no: str | None = None
+    installed_at: datetime
+    activated_at: datetime | None = None
+    rolled_back_at: datetime | None = None
+
+
+class ReleaseApplyResponse(_ResponseContract):
+    """Outcome of transactional .afspkg apply (live activation or automatic rollback)."""
+
+    applied: bool
+    auto_rolled_back: bool = False
+    active_version: str
+    previous_version: str
+    pre_upgrade_backup: BackupSnapshotResponse
+    smoke_checks: list[SmokeGateCheckItem]
+    release_record: SoftwareReleaseRecordResponse
+    detail: str
+
+
+class ReleaseRollbackRequest(_ImmutableContract):
+    """Explicit operator-initiated rollback to the previous verified release."""
+
+    reason: str = Field(min_length=4, max_length=500)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "reason")
+        return _assert_dpdp_safe_str(cleaned, "reason")
+
+
+class ActiveReleaseInfoResponse(_ResponseContract):
+    """Currently active ML110 release version and pinned Ed25519 trust anchor."""
+
+    active_version: str
+    previous_version: str | None = None
+    release_record: SoftwareReleaseRecordResponse | None = None
+    pinned_pubkey_fingerprint_sha256: str
+    can_rollback: bool
+
+
+class EdgeTargetReleaseResponse(_ResponseContract):
+    """Target software release advertised to authenticated EDGE_NODE workstations over LAN."""
+
+    target_version: str
+    update_available: bool
+    package_sha256: str | None = None
+    payload_tar_sha256: str | None = None
+    package_byte_size: int | None = None
+    alembic_head_revision: str | None = None
+    download_path: str | None = None
+    released_at: datetime | None = None
+
+
+class SbomComponentItem(_ImmutableContract):
+    """Single dependency or build artifact listed in the CycloneDX 1.5 SBOM."""
+
+    type: Literal["library", "application", "framework"] = "library"
+    name: str
+    version: str
+    ecosystem: Literal["pypi", "npm", "station-artifact"]
+    purl: str | None = None
+    sha256: str | None = None
+
+
+class SbomSecurityPosture(_ImmutableContract):
+    """Station security and cryptographic compliance posture summary."""
+
+    air_gapped_mode: bool = True
+    encryption_at_rest: str = "AES-256-GCM (NIST SP 800-38D)"
+    release_signing_algo: str = "Ed25519 (RFC 8032)"
+    audit_chain_algo: str = "SHA-256 Hash Chain"
+    audit_chain_valid: bool
+    audit_chain_entries_checked: int
+    dpdp_23_redaction_enforced: bool = True
+    pinned_pubkey_fingerprint_sha256: str
+    external_cdn_count: int = 0
+
+
+class CycloneDxSbomResponse(_ResponseContract):
+    """Offline CycloneDX 1.5 Software Bill of Materials & compliance export."""
+
+    bomFormat: Literal["CycloneDX"] = "CycloneDX"
+    specVersion: Literal["1.5"] = "1.5"
+    serialNumber: str
+    version: int = 1
+    generated_at: datetime
+    station_code: str
+    active_software_version: str
+    components: list[SbomComponentItem]
+    ui_bundle_digests: dict[str, str]
+    security_posture: SbomSecurityPosture
+
+
+# ---------------------------------------------------------------------------
+# Dynamic Form Builder Studio, Attachments & Excel Bulk Import/Export Contracts
+# ---------------------------------------------------------------------------
+
+_FORM_TEMPLATE_KEY_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+_FORM_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
+
+
+class FormFieldOption(_ImmutableContract):
+    """Selectable option for a DROPDOWN custom/built-in form field."""
+
+    value: str = Field(min_length=1, max_length=120)
+    label: str = Field(min_length=1, max_length=160)
+
+    @field_validator("value", "label")
+    @classmethod
+    def _validate_option_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+
+class FormSectionConfig(_ImmutableContract):
+    """Editable step/section container inside a DynamicFormTemplate."""
+
+    section_id: str
+    title: str = Field(min_length=2, max_length=120)
+    description: str | None = Field(default=None, max_length=240)
+    order: int = Field(ge=0, le=1000)
+
+    @field_validator("section_id")
+    @classmethod
+    def _validate_section_id(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "section_id").lower()
+        if _FORM_SLUG_RE.fullmatch(cleaned) is None:
+            raise ValueError("section_id must match ^[a-z][a-z0-9_]{1,63}$")
+        return cleaned
+
+    @field_validator("title")
+    @classmethod
+    def _validate_section_title(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "title"), "title")
+
+    @field_validator("description")
+    @classmethod
+    def _validate_section_desc(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+
+class FormFieldConfig(_ImmutableContract):
+    """Field definition inside a section (built-in override or custom field)."""
+
+    field_key: str
+    source: FormFieldSource
+    label: str = Field(min_length=1, max_length=140)
+    field_type: FormFieldInputType
+    section_id: str
+    order: int = Field(ge=0, le=10000)
+    is_required: bool = False
+    is_visible: bool = True
+    is_core_locked: bool = False
+    placeholder: str | None = Field(default=None, max_length=180)
+    help_text: str | None = Field(default=None, max_length=240)
+    options: list[FormFieldOption] = Field(default_factory=list)
+    min_value: float | None = None
+    max_value: float | None = None
+    max_length: int | None = Field(default=None, ge=1, le=2000)
+    regex_pattern: str | None = Field(default=None, max_length=240)
+    default_value: str | bool | float | int | None = None
+
+    @field_validator("field_key")
+    @classmethod
+    def _validate_field_key(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "field_key").lower()
+        if _is_forbidden_dpdp_key(cleaned):
+            raise ValueError(f"field_key {cleaned!r} violates DPDP-23")
+        _assert_dpdp_safe_str(cleaned, "field_key")
+        if _FORM_SLUG_RE.fullmatch(cleaned) is None:
+            raise ValueError("field_key must match ^[a-z][a-z0-9_]{1,63}$")
+        return cleaned
+
+    @field_validator("section_id")
+    @classmethod
+    def _validate_field_section_id(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "section_id").lower()
+        if _FORM_SLUG_RE.fullmatch(cleaned) is None:
+            raise ValueError("section_id must match ^[a-z][a-z0-9_]{1,63}$")
+        return cleaned
+
+    @field_validator("label")
+    @classmethod
+    def _validate_field_label(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "label"), "label")
+
+    @field_validator("placeholder", "help_text")
+    @classmethod
+    def _validate_opt_field_meta(cls, value: str | None, info: Any) -> str | None:
+        cleaned = _normalize_optional_text(value, str(info.field_name))
+        if cleaned is None:
+            return None
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name))
+
+    @field_validator("regex_pattern")
+    @classmethod
+    def _validate_regex(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        try:
+            re.compile(cleaned)
+        except re.error as exc:
+            raise ValueError(f"Invalid regex_pattern: {exc}") from exc
+        return cleaned
+
+    @model_validator(mode="after")
+    def _validate_field_invariants(self) -> "FormFieldConfig":
+        if self.is_core_locked and not self.is_visible:
+            raise ValueError(f"Core DB/ADMS field {self.field_key!r} cannot be removed or hidden")
+        if not self.is_visible and self.is_required:
+            object.__setattr__(self, "is_required", False)
+        if (
+            self.source is FormFieldSource.CUSTOM
+            and self.field_type is FormFieldInputType.DROPDOWN
+            and not self.options
+        ):
+            raise ValueError(f"DROPDOWN field {self.field_key!r} requires at least one option")
+        if (
+            self.min_value is not None
+            and self.max_value is not None
+            and self.max_value < self.min_value
+        ):
+            raise ValueError(f"max_value must be >= min_value for field {self.field_key!r}")
+        if self.default_value is not None and isinstance(self.default_value, str):
+            _assert_dpdp_safe_str(self.default_value, "default_value")
+        return self
+
+
+class FormTemplateSchemaPayload(_ImmutableContract):
+    """Complete ordered sections and field configurations for a form template."""
+
+    sections: list[FormSectionConfig] = Field(min_length=1)
+    fields: list[FormFieldConfig] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _validate_sections_and_fields(self) -> "FormTemplateSchemaPayload":
+        section_ids: set[str] = set()
+        for sec in self.sections:
+            if sec.section_id in section_ids:
+                raise ValueError(f"Duplicate section_id: {sec.section_id!r}")
+            section_ids.add(sec.section_id)
+
+        field_keys: set[str] = set()
+        for fld in self.fields:
+            if fld.field_key in field_keys:
+                raise ValueError(f"Duplicate field_key: {fld.field_key!r}")
+            if fld.section_id not in section_ids:
+                raise ValueError(
+                    f"Field {fld.field_key!r} references unknown section_id {fld.section_id!r}"
+                )
+            field_keys.add(fld.field_key)
+        return self
+
+
+class FormTemplateResponse(_ResponseContract):
+    """Configured form template returned to the Form Builder and operational UI."""
+
+    id: UUID
+    template_key: str
+    base_target: FormTargetScope
+    is_builtin_default: bool
+    title: str
+    form_type_label: str
+    description: str | None = None
+    default_station_category: StationCategory | None = None
+    is_active: bool
+    version_no: int
+    schema_payload: FormTemplateSchemaPayload
+    updated_by_service_no: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class FormTemplateVersionResponse(_ResponseContract):
+    """Append-only version history entry for a dynamic form template."""
+
+    id: UUID
+    template_key: str
+    version_no: int
+    title: str
+    form_type_label: str
+    description: str | None = None
+    schema_payload: FormTemplateSchemaPayload
+    change_summary: str
+    created_by_service_no: str
+    created_at: datetime
+
+
+class FormTemplateCreateRequest(_ImmutableContract):
+    """Create a new custom form/pass template mapped to a base form target."""
+
+    template_key: str
+    base_target: FormTargetScope
+    title: str = Field(min_length=2, max_length=120)
+    form_type_label: str = Field(min_length=2, max_length=64)
+    description: str | None = Field(default=None, max_length=280)
+    default_station_category: StationCategory | None = None
+    is_active: bool = True
+    schema_payload: FormTemplateSchemaPayload | None = None
+    change_summary: str = Field(
+        default="Created custom form template",
+        min_length=3,
+        max_length=240,
+    )
+
+    @field_validator("template_key")
+    @classmethod
+    def _validate_template_key(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "template_key").upper()
+        _assert_dpdp_safe_str(cleaned, "template_key")
+        if _FORM_TEMPLATE_KEY_RE.fullmatch(cleaned) is None:
+            raise ValueError("template_key must match ^[A-Z0-9][A-Z0-9_-]{1,63}$")
+        return cleaned
+
+    @field_validator("title", "form_type_label", "change_summary")
+    @classmethod
+    def _validate_req_template_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+    @field_validator("description")
+    @classmethod
+    def _validate_opt_template_desc(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+
+class FormTemplateUpdateRequest(_ImmutableContract):
+    """Update a form template's title, type, active state, sections, or fields."""
+
+    title: str | None = Field(default=None, min_length=2, max_length=120)
+    form_type_label: str | None = Field(default=None, min_length=2, max_length=64)
+    description: str | None = Field(default=None, max_length=280)
+    default_station_category: StationCategory | None = None
+    is_active: bool | None = None
+    schema_payload: FormTemplateSchemaPayload | None = None
+    change_summary: str = Field(
+        default="Updated form template structure",
+        min_length=3,
+        max_length=240,
+    )
+
+    @field_validator("title", "form_type_label", "description")
+    @classmethod
+    def _validate_opt_update_text(cls, value: str | None, info: Any) -> str | None:
+        cleaned = _normalize_optional_text(value, str(info.field_name))
+        if cleaned is None:
+            return None
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name))
+
+    @field_validator("change_summary")
+    @classmethod
+    def _validate_change_summary(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "change_summary"),
+            "change_summary",
+        )
+
+
+class FormTemplateDeleteResponse(_ResponseContract):
+    """Outcome of deleting a custom (non-builtin) form template."""
+
+    template_key: str
+    deleted: bool
+    detail: str
+
+
+class FormAttachmentUploadRequest(_ImmutableContract):
+    """Upload a FILE_UPLOAD or CAMERA_CAPTURE custom field payload to CryptoVault."""
+
+    target_scope: FormTargetScope
+    entity_id: UUID | None = None
+    field_key: str
+    capture_source: Literal["FILE_UPLOAD", "CAMERA_CAPTURE"]
+    original_filename: str = Field(min_length=1, max_length=180)
+    mime_type: str
+    content_b64: str
+
+    @field_validator("field_key")
+    @classmethod
+    def _validate_att_field_key(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "field_key").lower()
+        if _FORM_SLUG_RE.fullmatch(cleaned) is None:
+            raise ValueError("field_key must match ^[a-z][a-z0-9_]{1,63}$")
+        return cleaned
+
+    @field_validator("original_filename")
+    @classmethod
+    def _validate_att_filename(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "original_filename"),
+            "original_filename",
+        )
+
+    @field_validator("mime_type")
+    @classmethod
+    def _validate_att_mime(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "mime_type").lower()
+        if cleaned not in _ALLOWED_SUPPORTING_DOC_MIMES:
+            raise ValueError(
+                f"Unsupported mime_type {cleaned!r}; allowed: "
+                f"{', '.join(sorted(_ALLOWED_SUPPORTING_DOC_MIMES))}"
+            )
+        return cleaned
+
+    @field_validator("content_b64")
+    @classmethod
+    def _validate_att_b64(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "," in cleaned and cleaned.lower().startswith("data:"):
+            cleaned = cleaned.split(",", 1)[1].strip()
+        try:
+            raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("content_b64 must be valid base64") from exc
+        if len(raw) < 1 or len(raw) > _MAX_SUPPORTING_DOC_BYTES:
+            raise ValueError(
+                f"Attachment size must be between 1 byte and {_MAX_SUPPORTING_DOC_BYTES} bytes"
+            )
+        return cleaned
+
+
+class FormAttachmentSummaryResponse(_ResponseContract):
+    """Non-sensitive metadata summary for an encrypted form field attachment."""
+
+    id: UUID
+    target_scope: FormTargetScope
+    entity_id: UUID | None = None
+    field_key: str
+    capture_source: str
+    original_filename: str
+    mime_type: str
+    byte_size: int
+    payload_sha256: str
+    uploaded_by_service_no: str
+    uploaded_at: datetime
+
+
+class ExcelImportRowResult(_ImmutableContract):
+    """Per-row status reported when bulk importing a filled .xlsx template."""
+
+    row_number: int
+    status: Literal["CREATED", "ERROR"]
+    identifier: str | None = None
+    entity_id: UUID | None = None
+    error_detail: str | None = None
+
+
+class ExcelBulkImportResponse(_ImmutableContract):
+    """Summary and per-row diagnostics for a bulk .xlsx import job."""
+
+    template_key: str
+    base_target: FormTargetScope
+    total_rows: int
+    created_count: int
+    error_count: int
+    rows: list[ExcelImportRowResult]
+
+
+class ExcelImportUploadRequest(_ImmutableContract):
+    """Base64-encoded .xlsx workbook upload payload for bulk row import."""
+
+    filename: str = Field(min_length=1, max_length=180)
+    content_b64: str
+
+    @field_validator("filename")
+    @classmethod
+    def _validate_excel_filename(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "filename"), "filename")
+
+    @field_validator("content_b64")
+    @classmethod
+    def _validate_excel_b64(cls, value: str) -> str:
+        cleaned = value.strip()
+        if "," in cleaned and cleaned.lower().startswith("data:"):
+            cleaned = cleaned.split(",", 1)[1].strip()
+        try:
+            raw = base64.b64decode(cleaned.encode("ascii"), validate=True)
+        except (binascii.Error, UnicodeEncodeError, ValueError) as exc:
+            raise ValueError("content_b64 must be valid base64") from exc
+        if len(raw) < 1 or len(raw) > _MAX_SUPPORTING_DOC_BYTES:
+            raise ValueError(
+                f"Excel file must be between 1 byte and {_MAX_SUPPORTING_DOC_BYTES} bytes"
+            )
+        return cleaned
+
+
+class BreathalyzerCheckLogItem(_ResponseContract):
+    """Enriched Breathalyzer check row with subject metadata for the BA Register."""
+
+    id: UUID
+    checked_at: datetime
+    gate_id: str
+    device_serial: str | None
+    analyzer_serial_no: str
+    subject_kind: Literal["IDENTITY", "VISITOR_PASS"]
+    subject_identity_id: UUID | None = None
+    subject_visitor_pass_id: UUID | None = None
+    subject_code: str
+    subject_name: str
+    subject_rank_or_title: str | None = None
+    subject_category_or_zone: str
+    subject_current_status: str | None = None
+    bac_mg_per_100ml: float
+    result: BreathalyzerResult
+    auto_suspended_access: bool
+    conducted_by_service_no: str
+    notes: str | None = None
+
+
+class BreathalyzerGateSummary(_ResponseContract):
+    """Per-gate BA check totals and failure/refusal counters."""
+
+    gate_id: str
+    total_checks: int
+    pass_count: int
+    fail_positive_count: int
+    refused_count: int
+
+
+class BreathalyzerRegisterResponse(_ResponseContract):
+    """Paginated Breathalyzer Register with live telemetry KPIs and per-gate tallies."""
+
+    items: list[BreathalyzerCheckLogItem]
+    total_count: int
+    pass_count: int
+    fail_positive_count: int
+    refused_count: int
+    auto_suspended_count: int
+    highest_bac_observed: float
+    known_analyzer_serials: list[str]
+    by_gate: list[BreathalyzerGateSummary]
+
+
+class UniversalSearchMatchHighlight(_ImmutableContract):
+    """Indicates which built-in or dynamic form field satisfied a search hit."""
+
+    field_key: str
+    field_label: str
+    matched_value: str
+    source: Literal["BUILTIN", "CUSTOM_FORM_FIELD", "FORM_SCHEMA", "SYSTEM"] = "BUILTIN"
+
+
+class UniversalSearchHit(_ResponseContract):
+    """Unified ranked hit across identities, vehicles, visitors, forms, BA, devices & logs."""
+
+    hit_id: str
+    category: UniversalSearchCategory
+    entity_id: str
+    primary_code: str
+    title: str
+    subtitle: str
+    status_label: str
+    status_tone: Literal["green", "yellow", "red", "blue", "neutral"] = "neutral"
+    form_template_key: str | None = None
+    form_template_title: str | None = None
+    timestamp_utc: datetime | None = None
+    relevance_score: float = 1.0
+    highlights: list[UniversalSearchMatchHighlight] = Field(default_factory=list)
+    metadata_preview: dict[str, Any] = Field(default_factory=dict)
+
+
+class UniversalSearchResponse(_ResponseContract):
+    """Unified cross-station query results grouped by domain scope and matched form fields."""
+
+    query: str
+    template_key: str | None = None
+    field_key: str | None = None
+    field_value: str | None = None
+    total_hits: int
+    counts_by_category: dict[str, int]
+    hits: list[UniversalSearchHit]

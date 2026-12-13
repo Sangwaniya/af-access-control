@@ -42,6 +42,8 @@ from shared_contracts.schemas import (
     EdgePolicyBundlePayload,
     GatePermissionInput,
     IdentityEdgeCacheItem,
+    OfflineAdmsPunchPayload,
+    RecentFrtPunchItem,
     RfidCardResponse,
     VehicleEdgeCacheItem,
     VisitorPassEdgeCacheItem,
@@ -1096,6 +1098,112 @@ class EdgeStore:
                 )
                 row = await cursor.fetchone()
                 return self._row_to_identity(row) if row is not None else None
+
+    async def get_identity_by_code_or_pin(
+        self,
+        identifier: str,
+    ) -> IdentityEdgeCacheItem | None:
+        """Resolve cached identity by hardware PIN, display pass code, or UUID."""
+        cleaned = identifier.strip()
+        if not cleaned:
+            return None
+        if cleaned.isdigit():
+            by_pin = await self.get_identity_by_pin(int(cleaned))
+            if by_pin is not None:
+                return by_pin
+        await self._ensure_initialized()
+        async with self._lock:
+            async with self._connect() as conn:
+                cursor = await conn.execute(
+                    "SELECT * FROM cached_identities WHERE display_pass_code = ? OR id = ? LIMIT 1",
+                    (cleaned.upper(), cleaned),
+                )
+                row = await cursor.fetchone()
+                return self._row_to_identity(row) if row is not None else None
+
+    async def list_recent_local_punches(
+        self,
+        *,
+        limit: int = 15,
+    ) -> list[RecentFrtPunchItem]:
+        """Return newest ADMS FRT punches from local outbox for offline BA selection."""
+        await self._ensure_initialized()
+        async with self._lock:
+            async with self._connect() as conn:
+                cursor = await conn.execute(
+                    """
+                    SELECT outbox_event_id, occurred_at, gate_id, payload_encrypted
+                    FROM edge_outbox_queue
+                    WHERE event_kind = ?
+                    ORDER BY occurred_at DESC, seq_id DESC
+                    LIMIT ?
+                    """,
+                    (EdgeOutboxEventKind.OFFLINE_ADMS_PUNCH.value, max(limit * 4, 40)),
+                )
+                outbox_rows = await cursor.fetchall()
+                dev_cursor = await conn.execute(
+                    "SELECT serial_number, display_name FROM cached_devices"
+                )
+                dev_names = {
+                    r["serial_number"]: r["display_name"] for r in await dev_cursor.fetchall()
+                }
+
+                results: list[RecentFrtPunchItem] = []
+                seen_ids: set[str] = set()
+                for ob in outbox_rows:
+                    event_id_str = str(ob["outbox_event_id"])
+                    raw = self._vault.decrypt_str(
+                        str(ob["payload_encrypted"]),
+                        aad_context=self.outbox_aad(event_id_str),
+                    )
+                    payload = OfflineAdmsPunchPayload.model_validate(json.loads(raw))
+                    id_key = str(payload.identity_id or payload.device_pin)
+                    if id_key in seen_ids:
+                        continue
+                    person: IdentityEdgeCacheItem | None = None
+                    if payload.identity_id is not None:
+                        p_cur = await conn.execute(
+                            "SELECT * FROM cached_identities WHERE id = ?",
+                            (str(payload.identity_id),),
+                        )
+                        p_row = await p_cur.fetchone()
+                        person = self._row_to_identity(p_row) if p_row is not None else None
+                    elif payload.device_pin > 0:
+                        p_cur = await conn.execute(
+                            "SELECT * FROM cached_identities WHERE device_pin = ?",
+                            (payload.device_pin,),
+                        )
+                        p_row = await p_cur.fetchone()
+                        person = self._row_to_identity(p_row) if p_row is not None else None
+                    if person is None:
+                        continue
+                    seen_ids.add(id_key)
+                    pin_num = person.device_pin or payload.device_pin
+                    emp_id = str(pin_num) if pin_num > 0 else person.display_pass_code
+                    results.append(
+                        RecentFrtPunchItem(
+                            tx_id=UUID(ob["outbox_event_id"]),
+                            event_time=_ensure_utc(datetime.fromisoformat(ob["occurred_at"])),
+                            gate_id=ob["gate_id"],
+                            device_serial=payload.device_serial,
+                            device_display_name=dev_names.get(
+                                payload.device_serial,
+                                payload.device_serial,
+                            ),
+                            device_pin=pin_num,
+                            identity_id=person.id,
+                            display_pass_code=person.display_pass_code,
+                            full_name=person.full_name,
+                            rank_or_title=person.rank_or_title,
+                            category=person.category.value,
+                            decision=payload.decision,
+                            resulting_presence=payload.resulting_presence,
+                            employee_id=emp_id,
+                        )
+                    )
+                    if len(results) >= limit:
+                        break
+                return results
 
     async def get_vehicle_by_plate(self, plate_norm: str) -> VehicleEdgeCacheItem | None:
         """Fetch cached vehicle record by normalized plate string."""

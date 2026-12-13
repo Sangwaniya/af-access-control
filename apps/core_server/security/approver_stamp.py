@@ -9,6 +9,7 @@ import hashlib
 import hmac
 import json
 import time
+from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
@@ -102,6 +103,23 @@ class _TicketNonceStore:
             exp_mono = self._mem_nonces.pop(nonce, None)
             return exp_mono is not None and exp_mono > now_mono
 
+    async def is_nonce_active(self, nonce: str) -> bool:
+        """Check whether an issued nonce still exists and has not been consumed yet."""
+        if self._valkey is not None:
+            try:
+                async with asyncio.timeout(0.25):
+                    exists_count = await self._valkey.exists(self._valkey_key(nonce))
+                if exists_count:
+                    return True
+            except (OSError, TimeoutError, RedisError):
+                pass
+
+        async with self._lock:
+            now_mono = time.monotonic()
+            self._purge_expired_locked(now_mono)
+            exp_mono = self._mem_nonces.get(nonce)
+            return exp_mono is not None and exp_mono > now_mono
+
 
 class ApproverTicketManager:
     """Mints and atomically consumes 60-second single-use biometric approver tickets."""
@@ -170,6 +188,60 @@ class ApproverTicketManager:
                 f"Approver stamp requires live FACE or FINGERPRINT; {verify_method.value} rejected"
             )
 
+        return await self._issue_signed_ticket(
+            approver_id=approver_id,
+            approver_service_no=approver_service_no,
+            approver_rank=approver_rank,
+            approver_full_name=approver_full_name,
+            verify_method=verify_method,
+            device_serial=device_serial,
+            device_display_name=device_display_name,
+            action=action,
+            now=now,
+        )
+
+    async def mint_bootstrap_password_ticket(
+        self,
+        *,
+        approver_id: UUID,
+        approver_service_no: str,
+        approver_rank: str,
+        approver_full_name: str,
+        role: SystemRole,
+        can_approve_passes: bool,
+        action: str,
+        now: datetime | None = None,
+    ) -> tuple[str, ApproverStampRecord, datetime]:
+        """Mint single-use ticket via ID+password before any approving officer enrolls on FRT."""
+        if role not in _ALLOWED_APPROVER_ROLES or not can_approve_passes:
+            raise ApproverBiometricError(
+                "Bootstrap approval requires MASTER_ADMIN or PASS_AUTHORIZER with CAN_APPROVE_PASS"
+            )
+        return await self._issue_signed_ticket(
+            approver_id=approver_id,
+            approver_service_no=approver_service_no,
+            approver_rank=approver_rank,
+            approver_full_name=approver_full_name,
+            verify_method=VerificationMethod.FACE,
+            device_serial="BOOTSTRAP-PASSWORD",
+            device_display_name="Admin ID+Password Bootstrap (Pre-Biometric)",
+            action=action,
+            now=now,
+        )
+
+    async def _issue_signed_ticket(
+        self,
+        *,
+        approver_id: UUID,
+        approver_service_no: str,
+        approver_rank: str,
+        approver_full_name: str,
+        verify_method: VerificationMethod,
+        device_serial: str,
+        device_display_name: str,
+        action: str,
+        now: datetime | None = None,
+    ) -> tuple[str, ApproverStampRecord, datetime]:
         approved_at = (now or datetime.now(self._tz)).astimezone(self._tz)
         expires_at = approved_at + timedelta(seconds=self._ttl_sec)
         stamp = ApproverStampRecord(
@@ -197,6 +269,43 @@ class ApproverTicketManager:
 
         await self._store.store_nonce(nonce, self._ttl_sec)
         return (ticket, stamp, expires_at)
+
+    async def is_ticket_active(
+        self,
+        ticket_str: str,
+        now: datetime | None = None,
+    ) -> bool:
+        """Return True iff ticket signature, TTL, and unconsumed single-use nonce are active."""
+        parts = ticket_str.split(".")
+        if len(parts) != 3 or parts[0] != _TICKET_VERSION:
+            return False
+
+        version, payload_b64, sig_b64 = parts
+        expected_sig = self._sign(f"{version}.{payload_b64}")
+        if not hmac.compare_digest(sig_b64, expected_sig):
+            return False
+
+        try:
+            payload = json.loads(_b64u_decode(payload_b64).decode("utf-8"))
+            if not isinstance(payload, dict):
+                return False
+            nonce = str(payload["nonce"])
+            exp_ts = int(payload["exp"])
+        except (
+            TicketValidationError,
+            UnicodeDecodeError,
+            json.JSONDecodeError,
+            KeyError,
+            TypeError,
+            ValueError,
+        ):
+            return False
+
+        current_ts = int((now or datetime.now(UTC)).astimezone(UTC).timestamp())
+        if current_ts >= exp_ts:
+            return False
+
+        return await self._store.is_nonce_active(nonce)
 
     async def consume_ticket(
         self,
@@ -244,3 +353,27 @@ class ApproverTicketManager:
             raise TicketReplayError("Approver biometric ticket already consumed or expired")
 
         return stamp
+
+    async def consume_ticket_any(
+        self,
+        ticket_str: str,
+        allowed_actions: Sequence[str],
+        now: datetime | None = None,
+    ) -> ApproverStampRecord:
+        """Consume a single-use ticket permitting any action in allowed_actions."""
+        if not allowed_actions:
+            raise TicketValidationError("No allowed approver actions specified")
+        last_exc: Exception | None = None
+        for idx, expected_action in enumerate(allowed_actions):
+            try:
+                return await self.consume_ticket(
+                    ticket_str,
+                    expected_action=expected_action,
+                    now=now,
+                )
+            except TicketValidationError as exc:
+                last_exc = exc
+                if "action mismatch" in str(exc).lower() and idx + 1 < len(allowed_actions):
+                    continue
+                raise
+        raise last_exc or TicketValidationError("Invalid approver ticket action")

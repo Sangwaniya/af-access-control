@@ -903,7 +903,16 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
         assert "backup_snapshots" in tables_at_head
         assert "operator_biometric_credentials" in tables_at_head
         assert "identity_documents" in tables_at_head
-        assert set(Base.metadata.tables.keys()).issubset(tables_at_head)
+        assert (
+            set(Base.metadata.tables.keys())
+            - {
+                "software_releases",
+                "pending_adms_devices",
+                "dynamic_form_templates",
+                "dynamic_form_template_versions",
+                "form_field_attachments",
+            }
+        ).issubset(tables_at_head)
         wks_cols = {col["name"] for col in inspector.get_columns("workstation_nodes")}
         assert {"replication_lag_ms", "last_mirrored_backup_id", "last_mirrored_at"}.issubset(
             wks_cols

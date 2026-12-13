@@ -28,7 +28,8 @@ class EdgeSettings(BaseSettings):
     )
 
     APP_ENV: str = "production"
-    APP_VERSION: str = "0.8.5"
+    APP_VERSION: str = "1.0.0"
+    SOFTWARE_VERSION: str = "1.0.0"
     WORKSTATION_CODE: str = "WKS-G2-MAIN"
     ASSIGNED_GATE_ID: str = "G2_MAIN"
     IS_HOT_STANDBY: bool = False
@@ -36,9 +37,12 @@ class EdgeSettings(BaseSettings):
     STORAGE_SSD_PATH: str | None = None
     STORAGE_HDD_PATH: str | None = None
     HDD_BACKUP_MIRROR_DIR: str | None = None
+    EDGE_RELEASE_STAGING_DIR: str = "/var/lib/afs-edge/release-staging"
+    RELEASE_ED25519_PUBKEY_B64: str | None = None
     BACKUP_RETENTION_DAYS: int = Field(default=200, ge=185, le=3650)
     CORE_SERVER_URL: str = "http://127.0.0.1:8000"
     EDGE_NODE_TOKEN: str = ""
+    WORKSTATION_MAC_ADDRESS: str | None = None
     TIMEZONE: str = "Asia/Kolkata"
     TIMEZONE_OFFSET_MIN: int = 330
     SYNC_INTERVAL_SEC: float = Field(default=5.0, ge=0.05, le=3600.0)

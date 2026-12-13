@@ -37,14 +37,21 @@ def get_infra_dep(request: Request) -> InfraManager:
 
 @router.get("/health", response_model=SystemHealthResponse)
 async def system_health(
+    request: Request,
     settings: Annotated[Settings, Depends(get_settings_dep)],
     infra: Annotated[InfraManager, Depends(get_infra_dep)],
 ) -> SystemHealthResponse:
     """Return server identity, IST clock, and PostgreSQL/Valkey readiness."""
     status = await infra.check_health()
+    usb_update_service = getattr(request.app.state, "usb_update_service", None)
+    active_version = (
+        str(getattr(usb_update_service, "current_version", settings.APP_VERSION))
+        if usb_update_service is not None
+        else settings.APP_VERSION
+    )
     return SystemHealthResponse(
         station_code=settings.STATION_CODE,
-        version=settings.APP_VERSION,
+        version=active_version,
         air_gapped_mode=True,
         timezone=settings.TIMEZONE,
         postgres_connected=status.postgres_connected,

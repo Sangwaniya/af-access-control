@@ -1,6 +1,6 @@
 """SQLAlchemy 2.0 models for vehicles, compliance certificates, and ANPR gate logs."""
 
-from datetime import UTC, date, datetime
+from datetime import UTC, date, datetime, time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -13,6 +13,7 @@ from sqlalchemy import (
     Float,
     ForeignKey,
     String,
+    Time,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -86,7 +87,17 @@ class VehicleRecord(Base):
         nullable=False,
     )
     permit_valid_from: Mapped[date] = mapped_column(Date, nullable=False)
+    permit_valid_from_time: Mapped[time] = mapped_column(
+        Time,
+        default=lambda: time(0, 0),
+        nullable=False,
+    )
     permit_valid_until: Mapped[date] = mapped_column(Date, index=True, nullable=False)
+    permit_valid_until_time: Mapped[time] = mapped_column(
+        Time,
+        default=lambda: time(23, 59),
+        nullable=False,
+    )
 
     status: Mapped[VehicleStatus] = mapped_column(
         Enum(VehicleStatus, native_enum=False, length=32),
@@ -114,6 +125,12 @@ class VehicleRecord(Base):
     last_renewal_approver_stamp: Mapped[dict[str, Any] | None] = mapped_column(
         PortableJSON,
         nullable=True,
+    )
+    form_template_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    custom_metadata: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON,
+        default=dict,
+        nullable=False,
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),

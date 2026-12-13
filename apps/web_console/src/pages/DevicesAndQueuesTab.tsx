@@ -7,7 +7,12 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
-import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import {
+  Layout,
+  LayoutContent,
+  LayoutFooter,
+  LayoutHeader,
+} from "@astryxdesign/core/Layout";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
 import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
@@ -24,65 +29,169 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp, setStoredKioskToken } from "../api/client";
+import { apiRequest, formatIstTimestamp } from "../api/client";
 import {
-  STATION_GATES,
+  ALL_ASSIGNABLE_GATES,
   type ApproverStampRecord,
-  type DeviceDockState,
+  type DeviceDeleteResponse,
+  type DeviceIpProbeResponse,
   type DeviceOperationalMode,
+  type DeviceQueueClearResponse,
+  type DeviceQueueLogEntryResponse,
   type DeviceQueueStatusResponse,
   type DeviceResponse,
   type DeviceResyncResponse,
-  type KioskDisplayTokenResponse,
+  type EdgeHardwareDeviceState,
+  type LaneType,
   type OperatorMeResponse,
+  type PendingAdmsDeviceResponse,
+  type WorkstationNodeDeleteResponse,
+  type WorkstationNodeResponse,
+  type WorkstationNodeTokenResponse,
+  type WorkstationRole,
 } from "../api/types";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
-import { RefreshIcon, TvIcon } from "../components/Icons";
 import {
-  DOCK_STATE_LABELS,
+  PlusIcon,
+  RefreshIcon,
+  ServerStackIcon,
+  TrashIcon,
+} from "../components/Icons";
+import {
   humanGateDescription,
   humanGateLabel,
+  LANE_TYPE_LABELS,
   OPERATIONAL_MODE_META,
+  WORKSTATION_ROLE_META,
 } from "../utils/humanLabels";
 
 interface DevicesAndQueuesTabProps {
   me: OperatorMeResponse;
   token: string;
   refreshSignal?: number;
-  onOpenWall: (gateId: string) => void;
+  onDevicesChanged?: () => Promise<void> | void;
 }
 
 type PendingDeviceBioAction =
   | { kind: "UPDATE_DEVICE"; serial: string; payload: Record<string, unknown> }
   | { kind: "RESYNC_SPARE"; serial: string }
-  | { kind: "MINT_KIOSK_TOKEN" };
+  | { kind: "REGISTER_WORKSTATION"; payload: Record<string, unknown> }
+  | {
+      kind: "UPDATE_WORKSTATION";
+      workstationCode: string;
+      payload: Record<string, unknown>;
+    };
+
+function formatBaPeripheralBadge(
+  state: EdgeHardwareDeviceState | null | undefined,
+  serial: string | null | undefined,
+  model: string | null | undefined,
+  batteryLevel: number | null | undefined
+): {
+  label: string;
+  variant: "green" | "yellow" | "red" | "neutral";
+} {
+  const nameTag = [model, serial].filter(Boolean).join(" · ") || "USB BA";
+  const batTag =
+    batteryLevel !== null && batteryLevel !== undefined
+      ? ` (${batteryLevel}%)`
+      : "";
+  switch (state) {
+    case "CONNECTED_READY":
+      return { label: `BA Ready: ${nameTag}${batTag}`, variant: "green" };
+    case "DEVICE_UNAUTHORIZED":
+      return { label: `BA Unauthorized: ${nameTag}`, variant: "yellow" };
+    case "DISCONNECTED":
+      if (serial) {
+        return { label: `BA Needs USB/ADB Mode: ${nameTag}`, variant: "yellow" };
+      }
+      return { label: "BA Unplugged", variant: "neutral" };
+    default:
+      return { label: "BA Off", variant: "neutral" };
+  }
+}
 
 export function DevicesAndQueuesTab({
   me,
   token,
   refreshSignal = 0,
-  onOpenWall,
+  onDevicesChanged,
 }: DevicesAndQueuesTabProps) {
+  const isMasterAdmin = me.role === "MASTER_ADMIN";
+
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
+  const [pendingDevices, setPendingDevices] = useState<PendingAdmsDeviceResponse[]>(
+    []
+  );
   const [queues, setQueues] = useState<DeviceQueueStatusResponse[]>([]);
+  const [workstations, setWorkstations] = useState<WorkstationNodeResponse[]>([]);
   const [gateFilter, setGateFilter] = useState<string>("ALL");
   const [loading, setLoading] = useState(false);
 
+  // FRT Edit Dialog state
   const [editingDevice, setEditingDevice] = useState<DeviceResponse | null>(null);
   const [editDisplayName, setEditDisplayName] = useState("");
+  const [editGateId, setEditGateId] = useState<string>("G2_MAIN");
+  const [editLaneType, setEditLaneType] = useState<LaneType>("PEDESTRIAN");
   const [editMode, setEditMode] =
     useState<DeviceOperationalMode>("BIDIRECTIONAL_GATE");
-  const [editDockState, setEditDockState] =
-    useState<DeviceDockState>("OUTDOOR_MOUNTED");
+  const [editIp, setEditIp] = useState("");
+  const [editMac, setEditMac] = useState("");
   const [editCooldownSec, setEditCooldownSec] = useState<number>(60);
   const [editEnabled, setEditEnabled] = useState(true);
 
-  const [kioskGate, setKioskGate] = useState("G2_MAIN");
-  const [kioskLabel, setKioskLabel] = useState("Main Gate 55-inch Smart TV");
-  const [kioskTtlDays, setKioskTtlDays] = useState<number>(365);
-  const [mintedKiosk, setMintedKiosk] =
-    useState<KioskDisplayTokenResponse | null>(null);
+  // Add / Approve FRT Dialog state
+  const [addFrtOpen, setAddFrtOpen] = useState(false);
+  const [approvingPending, setApprovingPending] =
+    useState<PendingAdmsDeviceResponse | null>(null);
+  const [newFrtSerial, setNewFrtSerial] = useState("");
+  const [newFrtName, setNewFrtName] = useState("");
+  const [newFrtGateId, setNewFrtGateId] = useState<string>("G2_MAIN");
+  const [newFrtLaneType, setNewFrtLaneType] = useState<LaneType>("PEDESTRIAN");
+  const [newFrtMode, setNewFrtMode] =
+    useState<DeviceOperationalMode>("BIDIRECTIONAL_GATE");
+  const [newFrtIp, setNewFrtIp] = useState("");
+  const [newFrtMac, setNewFrtMac] = useState("");
+  const [newFrtCooldownSec, setNewFrtCooldownSec] = useState<number>(60);
+  const [probingMac, setProbingMac] = useState(false);
+
+  // Remove FRT confirmation state
+  const [removingDevice, setRemovingDevice] = useState<DeviceResponse | null>(null);
+
+  // ADMS Queue Log Inspector state
+  const [inspectQueueSerial, setInspectQueueSerial] = useState<string | null>(null);
+  const [queueLogs, setQueueLogs] = useState<DeviceQueueLogEntryResponse[]>([]);
+  const [loadingQueueLogs, setLoadingQueueLogs] = useState(false);
+
+  // Add Workstation Dialog state
+  const [addWksOpen, setAddWksOpen] = useState(false);
+  const [newWksCode, setNewWksCode] = useState("");
+  const [newWksName, setNewWksName] = useState("");
+  const [newWksRole, setNewWksRole] =
+    useState<WorkstationRole>("MAIN_GATE_WORKSTATION");
+  const [newWksGateId, setNewWksGateId] = useState<string>("G2_MAIN");
+  const [newWksIp, setNewWksIp] = useState("");
+  const [newWksMac, setNewWksMac] = useState("");
+  const [newWksHotStandby, setNewWksHotStandby] = useState(false);
+  const [mintedWksToken, setMintedWksToken] =
+    useState<WorkstationNodeTokenResponse | null>(null);
+
+  // Edit / Remove Workstation Dialog state
+  const [editingWks, setEditingWks] = useState<WorkstationNodeResponse | null>(
+    null
+  );
+  const [editWksName, setEditWksName] = useState("");
+  const [editWksRole, setEditWksRole] =
+    useState<WorkstationRole>("MAIN_GATE_WORKSTATION");
+  const [editWksGateId, setEditWksGateId] = useState<string>("G2_MAIN");
+  const [editWksIp, setEditWksIp] = useState("");
+  const [editWksMac, setEditWksMac] = useState("");
+  const [editWksHotStandby, setEditWksHotStandby] = useState(false);
+  const [editWksEnabled, setEditWksEnabled] = useState(true);
+  const [removingWks, setRemovingWks] = useState<WorkstationNodeResponse | null>(
+    null
+  );
 
   const [bioAction, setBioAction] = useState<PendingDeviceBioAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -91,20 +200,30 @@ export function DevicesAndQueuesTab({
   const loadFleet = useCallback(async () => {
     setLoading(true);
     try {
-      const [devs, qs] = await Promise.all([
+      const [devs, qs, wks, pending] = await Promise.all([
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }),
         apiRequest<DeviceQueueStatusResponse[]>("/api/v1/adms/queues", {
           token,
         }).catch(() => []),
+        apiRequest<WorkstationNodeResponse[]>("/api/v1/edge-sync/nodes", {
+          token,
+        }).catch(() => []),
+        isMasterAdmin
+          ? apiRequest<PendingAdmsDeviceResponse[]>("/api/v1/devices/pending", {
+              token,
+            }).catch(() => [])
+          : Promise.resolve([]),
       ]);
       setDevices(devs);
       setQueues(qs);
+      setWorkstations(wks);
+      setPendingDevices(pending);
     } catch (err) {
-      setErrorMsg(formatOperatorError(err, "Failed to load 38-FRT fleet state"));
+      setErrorMsg(formatOperatorError(err, "Failed to load devices & workstations"));
     } finally {
       setLoading(false);
     }
-  }, [token]);
+  }, [isMasterAdmin, token]);
 
   useEffect(() => {
     void loadFleet();
@@ -120,27 +239,164 @@ export function DevicesAndQueuesTab({
 
   const fleetSummary = useMemo(() => {
     const enabled = devices.filter((d) => d.is_enabled).length;
+    const syncHeld = devices.filter((d) => d.sync_pending_gate_purge).length;
     const pending = queues.reduce((acc, q) => acc + q.pending_count, 0);
     const failed = queues.reduce((acc, q) => acc + q.failed_count, 0);
-    return { total: devices.length, enabled, pending, failed };
+    return { total: devices.length, enabled, syncHeld, pending, failed };
   }, [devices, queues]);
+
+  const availableGateIds = useMemo(() => {
+    const known = new Set<string>(ALL_ASSIGNABLE_GATES);
+    for (const d of devices) {
+      known.add(d.gate_id);
+    }
+    return Array.from(known);
+  }, [devices]);
 
   const gateGroups = useMemo(() => {
     const orderedGates =
-      gateFilter === "ALL" ? [...STATION_GATES] : [gateFilter];
+      gateFilter === "ALL" ? availableGateIds : [gateFilter];
     return orderedGates
       .map((gateId) => ({
         gateId,
         items: devices.filter((d) => d.gate_id === gateId),
       }))
       .filter((g) => g.items.length > 0);
-  }, [devices, gateFilter]);
+  }, [availableGateIds, devices, gateFilter]);
+
+  async function probeMacFromIp(
+    endpoint: "/api/v1/devices/probe-mac" | "/api/v1/edge-sync/nodes/probe-mac",
+    ip: string,
+    onMacResolved: (mac: string) => void,
+    onFrtProbeResult?: (res: DeviceIpProbeResponse) => void
+  ) {
+    const cleanIp = ip.trim();
+    if (!cleanIp) {
+      setErrorMsg("Enter a LAN IP address first to fetch hardware MAC.");
+      return;
+    }
+    setProbingMac(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<DeviceIpProbeResponse>(endpoint, {
+        method: "POST",
+        token,
+        body: { ip_address: cleanIp },
+      });
+      if (res.mac_address) {
+        onMacResolved(res.mac_address);
+      }
+      onFrtProbeResult?.(res);
+      setStatusMsg(res.detail);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "IP-to-MAC probe failed"));
+    } finally {
+      setProbingMac(false);
+    }
+  }
+
+  function openAddFrtDialog() {
+    setApprovingPending(null);
+    setNewFrtSerial("");
+    setNewFrtName("");
+    setNewFrtGateId("G2_MAIN");
+    setNewFrtLaneType("PEDESTRIAN");
+    setNewFrtMode("BIDIRECTIONAL_GATE");
+    setNewFrtIp("");
+    setNewFrtMac("");
+    setNewFrtCooldownSec(60);
+    setAddFrtOpen(true);
+  }
+
+  function openApprovePendingDialog(pending: PendingAdmsDeviceResponse) {
+    setApprovingPending(pending);
+    setNewFrtSerial(pending.serial_number);
+    setNewFrtName(`Terminal ${pending.serial_number.slice(-4)}`);
+    setNewFrtGateId("G2_MAIN");
+    setNewFrtLaneType("PEDESTRIAN");
+    setNewFrtMode("BIDIRECTIONAL_GATE");
+    setNewFrtIp(pending.last_known_ip ?? "");
+    setNewFrtMac(pending.mac_address ?? "");
+    setNewFrtCooldownSec(60);
+    setAddFrtOpen(true);
+  }
+
+  async function handleSubmitAddOrApproveFrt() {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      if (approvingPending) {
+        const created = await apiRequest<DeviceResponse>(
+          `/api/v1/devices/pending/${encodeURIComponent(
+            approvingPending.serial_number
+          )}/approve`,
+          {
+            method: "POST",
+            token,
+            body: {
+              display_name: newFrtName.trim() || approvingPending.serial_number,
+              gate_id: newFrtGateId,
+              lane_type: newFrtLaneType,
+              operational_mode: newFrtMode,
+              dock_state: "OUTDOOR_MOUNTED",
+              duplicate_cooldown_sec: newFrtCooldownSec,
+              last_known_ip: newFrtIp.trim() || null,
+              mac_address: newFrtMac.trim() || null,
+            },
+          }
+        );
+        setStatusMsg(
+          `Approved & bound ${created.serial_number} at ${humanGateLabel(
+            created.gate_id
+          )}${created.sync_pending_gate_purge ? " — initial gate user sync queued." : "."}`
+        );
+      } else {
+        const cleanSerial = newFrtSerial.trim().toUpperCase();
+        const fallbackSuffix =
+          cleanSerial.slice(-4) ||
+          newFrtMac.trim().replace(/[^A-Fa-f0-9]/g, "").slice(-4) ||
+          newFrtIp.trim().split(".").pop() ||
+          "FRT";
+        const created = await apiRequest<DeviceResponse>("/api/v1/devices", {
+          method: "POST",
+          token,
+          body: {
+            serial_number: cleanSerial || null,
+            display_name: newFrtName.trim() || `Terminal ${fallbackSuffix}`,
+            gate_id: newFrtGateId,
+            lane_type: newFrtLaneType,
+            operational_mode: newFrtMode,
+            dock_state: "OUTDOOR_MOUNTED",
+            duplicate_cooldown_sec: newFrtCooldownSec,
+            last_known_ip: newFrtIp.trim() || null,
+            mac_address: newFrtMac.trim() || null,
+          },
+        });
+        const serialHint = created.serial_number.startsWith("AUTO-MAC-")
+          ? `Bound by MAC (${created.mac_address}) — Hardware Serial will auto-bind on first ADMS poll`
+          : `Registered terminal ${created.serial_number} (${created.mac_address ?? "MAC auto-bind on first punch"})`;
+        setStatusMsg(
+          `${serialHint}${created.sync_pending_gate_purge ? " — initial gate user sync queued." : "."}`
+        );
+      }
+      setAddFrtOpen(false);
+      setApprovingPending(null);
+      void loadFleet();
+      void onDevicesChanged?.();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to save terminal"));
+    }
+  }
 
   function openDeviceEditor(dev: DeviceResponse) {
     setEditingDevice(dev);
     setEditDisplayName(dev.display_name);
+    setEditGateId(dev.gate_id);
+    setEditLaneType(dev.lane_type);
     setEditMode(dev.operational_mode);
-    setEditDockState(dev.dock_state);
+    setEditIp(dev.last_known_ip ?? "");
+    setEditMac(dev.mac_address ?? "");
     setEditCooldownSec(dev.duplicate_cooldown_sec);
     setEditEnabled(dev.is_enabled);
   }
@@ -163,11 +419,18 @@ export function DevicesAndQueuesTab({
         }
       );
       setStatusMsg(
-        `Updated terminal ${updated.serial_number} (${OPERATIONAL_MODE_META[updated.operational_mode].label}).`
+        `Updated terminal ${updated.serial_number} at ${humanGateLabel(
+          updated.gate_id
+        )} (${OPERATIONAL_MODE_META[updated.operational_mode].label})${
+          updated.sync_pending_gate_purge
+            ? " — gate purge & authorized-user resync queued (punches held until terminal ACKs)."
+            : "."
+        }`
       );
       setEditingDevice(null);
       setBioAction(null);
       void loadFleet();
+      void onDevicesChanged?.();
     } catch (err) {
       setBioAction(null);
       setErrorMsg(formatOperatorError(err, "Failed to update terminal config"));
@@ -176,11 +439,14 @@ export function DevicesAndQueuesTab({
 
   function handleSaveDeviceConfig() {
     if (!editingDevice) return;
-    const payload = {
+    const payload: Record<string, unknown> = {
       display_name: editDisplayName.trim() || editingDevice.display_name,
+      gate_id: editGateId,
+      lane_type: editLaneType,
       operational_mode: editMode,
-      dock_state: editDockState,
       duplicate_cooldown_sec: editCooldownSec,
+      last_known_ip: editIp.trim() || null,
+      mac_address: editMac.trim() || null,
       is_enabled: editEnabled,
     };
     const needsBio =
@@ -195,6 +461,184 @@ export function DevicesAndQueuesTab({
       });
     } else {
       void applyDevicePatch(editingDevice.serial_number, payload);
+    }
+  }
+
+  async function handleConfirmRemoveDevice(serial: string) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<DeviceDeleteResponse>(
+        `/api/v1/devices/${encodeURIComponent(serial)}`,
+        {
+          method: "DELETE",
+          token,
+        }
+      );
+      setStatusMsg(res.detail);
+      setRemovingDevice(null);
+      void loadFleet();
+      void onDevicesChanged?.();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to remove terminal"));
+    }
+  }
+
+  async function openQueueLogsDialog(serial: string) {
+    setInspectQueueSerial(serial);
+    setLoadingQueueLogs(true);
+    try {
+      const rows = await apiRequest<DeviceQueueLogEntryResponse[]>(
+        `/api/v1/adms/devices/${encodeURIComponent(serial)}/queue-logs`,
+        { token }
+      );
+      setQueueLogs(rows);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to load ADMS queue logs"));
+      setQueueLogs([]);
+    } finally {
+      setLoadingQueueLogs(false);
+    }
+  }
+
+  async function handleClearFailedQueue(serial: string) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<DeviceQueueClearResponse>(
+        `/api/v1/adms/devices/${encodeURIComponent(serial)}/clear-failed-queue`,
+        { method: "POST", token }
+      );
+      setStatusMsg(
+        `Cleared ${res.cleared_failed_commands} failed queue command(s) on ${res.serial_number}.`
+      );
+      void loadFleet();
+      if (inspectQueueSerial === serial) {
+        void openQueueLogsDialog(serial);
+      }
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to clear terminal queue errors"));
+    }
+  }
+
+  function openAddWorkstationDialog() {
+    setNewWksCode("");
+    setNewWksName("");
+    setNewWksRole("MAIN_GATE_WORKSTATION");
+    setNewWksGateId("G2_MAIN");
+    setNewWksIp("");
+    setNewWksMac("");
+    setNewWksHotStandby(false);
+    setAddWksOpen(true);
+  }
+
+  function handleSubmitAddWorkstation() {
+    const code = newWksCode.trim().toUpperCase();
+    if (!code) {
+      setErrorMsg("Enter a Workstation Code (e.g. WKS-PASS-01).");
+      return;
+    }
+    setBioAction({
+      kind: "REGISTER_WORKSTATION",
+      payload: {
+        workstation_code: code,
+        display_name: newWksName.trim() || code,
+        assigned_gate_id: newWksGateId,
+        workstation_role: newWksRole,
+        lan_ip_address: newWksIp.trim() || null,
+        mac_address: newWksMac.trim() || null,
+        is_hot_standby: newWksHotStandby,
+      },
+    });
+  }
+
+  function openWorkstationEditor(wks: WorkstationNodeResponse) {
+    setEditingWks(wks);
+    setEditWksName(wks.display_name);
+    setEditWksRole(wks.workstation_role ?? "MAIN_GATE_WORKSTATION");
+    setEditWksGateId(wks.assigned_gate_id);
+    setEditWksIp(wks.lan_ip_address ?? "");
+    setEditWksMac(wks.mac_address ?? "");
+    setEditWksHotStandby(wks.is_hot_standby);
+    setEditWksEnabled(wks.is_enabled);
+  }
+
+  async function applyWorkstationPatch(
+    workstationCode: string,
+    payload: Record<string, unknown>,
+    ticket?: string
+  ) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const updated = await apiRequest<WorkstationNodeResponse>(
+        `/api/v1/edge-sync/nodes/${encodeURIComponent(workstationCode)}`,
+        {
+          method: "PATCH",
+          token,
+          approverTicket: ticket,
+          body: payload,
+        }
+      );
+      setStatusMsg(
+        `Updated workstation ${updated.workstation_code} (${
+          updated.workstation_role
+            ? WORKSTATION_ROLE_META[updated.workstation_role]?.label
+            : humanGateLabel(updated.assigned_gate_id)
+        }).`
+      );
+      setEditingWks(null);
+      setBioAction(null);
+      void loadFleet();
+    } catch (err) {
+      setBioAction(null);
+      setErrorMsg(formatOperatorError(err, "Failed to update workstation"));
+    }
+  }
+
+  function handleSaveWorkstationConfig() {
+    if (!editingWks) return;
+    const payload: Record<string, unknown> = {
+      display_name: editWksName.trim() || editingWks.display_name,
+      assigned_gate_id: editWksGateId,
+      workstation_role: editWksRole,
+      lan_ip_address: editWksIp.trim() || null,
+      mac_address: editWksMac.trim() || null,
+      is_hot_standby: editWksHotStandby,
+      is_enabled: editWksEnabled,
+    };
+    const needsBio =
+      editWksRole !== (editingWks.workstation_role ?? null) ||
+      editWksHotStandby !== editingWks.is_hot_standby ||
+      (!editWksEnabled && editingWks.is_enabled);
+
+    if (needsBio) {
+      setBioAction({
+        kind: "UPDATE_WORKSTATION",
+        workstationCode: editingWks.workstation_code,
+        payload,
+      });
+    } else {
+      void applyWorkstationPatch(editingWks.workstation_code, payload);
+    }
+  }
+
+  async function handleConfirmRemoveWorkstation(workstationCode: string) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await apiRequest<WorkstationNodeDeleteResponse>(
+        `/api/v1/edge-sync/nodes/${encodeURIComponent(workstationCode)}`,
+        {
+          method: "DELETE",
+          token,
+        }
+      );
+      setStatusMsg(res.detail);
+      setRemovingWks(null);
+      void loadFleet();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to remove workstation"));
     }
   }
 
@@ -221,70 +665,102 @@ export function DevicesAndQueuesTab({
           }
         );
         setStatusMsg(
-          `Hot-Swap Spare Resync Queued on ${res.serial_number}: ${res.queued_commands} ADMS command(s) pushed.`
+          `Resync Queued on ${res.serial_number}: ${res.queued_commands} ADMS command(s) pushed.`
         );
         setBioAction(null);
         void loadFleet();
         return;
       }
-      if (bioAction.kind === "MINT_KIOSK_TOKEN") {
-        const resp = await apiRequest<KioskDisplayTokenResponse>(
-          "/api/v1/auth/kiosk-display-token",
+      if (bioAction.kind === "REGISTER_WORKSTATION") {
+        const res = await apiRequest<WorkstationNodeTokenResponse>(
+          "/api/v1/edge-sync/nodes/register",
           {
             method: "POST",
             token,
             approverTicket: ticket,
-            body: {
-              gate_id: kioskGate,
-              ttl_days: kioskTtlDays,
-              workstation_label: kioskLabel.trim() || `${kioskGate} Smart TV`,
-            },
+            body: bioAction.payload,
           }
         );
-        setMintedKiosk(resp);
+        setMintedWksToken(res);
         setStatusMsg(
-          `Minted scoped WALL_KIOSK token for ${humanGateLabel(resp.gate_id)}.`
+          `Registered workstation ${res.workstation_code} (${
+            WORKSTATION_ROLE_META[res.workstation_role]?.label ?? res.workstation_role
+          }). Copy the EDGE_NODE token below for edge.env.`
         );
+        setAddWksOpen(false);
         setBioAction(null);
+        void loadFleet();
+        return;
+      }
+      if (bioAction.kind === "UPDATE_WORKSTATION") {
+        await applyWorkstationPatch(
+          bioAction.workstationCode,
+          bioAction.payload,
+          ticket
+        );
+        return;
       }
     } catch (err) {
       setBioAction(null);
-      setErrorMsg(formatOperatorError(err, "Biometric device operation failed"));
+      setErrorMsg(formatOperatorError(err, "Biometric operation failed"));
     }
   }
-
-  const kioskUrl = mintedKiosk
-    ? `${window.location.origin}/wall/${mintedKiosk.gate_id}?kiosk_token=${encodeURIComponent(
-        mintedKiosk.kiosk_token
-      )}`
-    : null;
 
   return (
     <VStack gap={4}>
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>
-            38-FRT Biometric Terminals &amp; ADMS Queues
+            Hardware Terminals (FRTs) &amp; Station Workstations
           </Heading>
           <Text type="supporting" color="secondary">
-            Station eSSL ZAM70 fleet health, Gumti dock sync, hot-swap resync &amp; 55" HDMI-2 TV kiosk provisioning
+            Approve LAN-discovered terminals, bind IP/MAC hardware identity, assign gates &amp; roles, and manage station workstations
           </Text>
         </VStack>
 
         <HStack gap={2} wrap="wrap">
-          <Badge label={`${fleetSummary.enabled}/${fleetSummary.total} Active`} variant="green" />
+          <Badge label={`${fleetSummary.enabled}/${fleetSummary.total} FRTs Active`} variant="green" />
+          <Badge label={`${workstations.length} Workstations`} variant="info" />
+          <Badge
+            label={`${workstations.filter((w) => w.adb_ba_state === "CONNECTED_READY").length} USB BA Online`}
+            variant={
+              workstations.some((w) => w.adb_ba_state === "CONNECTED_READY")
+                ? "green"
+                : "neutral"
+            }
+          />
+          {fleetSummary.syncHeld > 0 && (
+            <Badge
+              label={`Gate Swap Sync Held: ${fleetSummary.syncHeld}`}
+              variant="yellow"
+            />
+          )}
           <Badge
             label={`Queued: ${fleetSummary.pending}`}
             variant={fleetSummary.pending > 0 ? "yellow" : "neutral"}
           />
+          {fleetSummary.pending > 0 && (
+            <Text size="sm" color="secondary">
+              (Pending ADMS cmds across active/offline terminals)
+            </Text>
+          )}
           {fleetSummary.failed > 0 && (
             <Badge label={`Failed: ${fleetSummary.failed}`} variant="red" />
+          )}
+          {isMasterAdmin && (
+            <Button
+              size="sm"
+              variant="primary"
+              icon={<PlusIcon width={14} height={14} />}
+              label="Add FRT Terminal"
+              onClick={openAddFrtDialog}
+            />
           )}
           <Button
             size="sm"
             variant="secondary"
             icon={<RefreshIcon width={14} height={14} />}
-            label="Refresh Fleet"
+            label="Refresh"
             isLoading={loading}
             onClick={() => void loadFleet()}
           />
@@ -298,6 +774,79 @@ export function DevicesAndQueuesTab({
         onDismissError={() => setErrorMsg(null)}
       />
 
+      {/* Quarantined Auto-Discovered FRTs awaiting ADMIN approval */}
+      {isMasterAdmin && pendingDevices.length > 0 && (
+        <Card padding={4}>
+          <VStack gap={3}>
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <VStack gap={0}>
+                <Heading level={3}>
+                  Pending Hardware Approvals ({pendingDevices.length})
+                </Heading>
+                <Text type="supporting" color="secondary">
+                  Unregistered eSSL terminals detected on LAN — quarantined (HTTP 403) until you approve and bind their gate &amp; role.
+                </Text>
+              </VStack>
+              <Badge label="QUARANTINED" variant="yellow" />
+            </HStack>
+
+            <Table hasHover density="compact">
+              <TableHeader>
+                <TableRow>
+                  <TableHeaderCell>Serial Number</TableHeaderCell>
+                  <TableHeaderCell>Detected IP &amp; MAC</TableHeaderCell>
+                  <TableHeaderCell>ADMS Polls</TableHeaderCell>
+                  <TableHeaderCell>Last Seen</TableHeaderCell>
+                  <TableHeaderCell>Actions</TableHeaderCell>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {pendingDevices.map((p) => (
+                  <TableRow key={p.id}>
+                    <TableCell>
+                      <Text type="code" weight="semibold">
+                        {p.serial_number}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Text type="code" color="secondary">
+                        {p.last_known_ip ?? "Unknown IP"} · MAC:{" "}
+                        {p.mac_address ?? "Probe on Approve"}
+                      </Text>
+                    </TableCell>
+                    <TableCell>
+                      <Badge label={`${p.seen_count} polls`} variant="yellow" />
+                    </TableCell>
+                    <TableCell>
+                      {formatIstTimestamp(p.last_seen_at)}
+                    </TableCell>
+                    <TableCell>
+                      <HStack gap={1}>
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          label="Approve & Bind"
+                          onClick={() => openApprovePendingDialog(p)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label="Dismiss"
+                          onClick={() =>
+                            void handleConfirmRemoveDevice(p.serial_number)
+                          }
+                        />
+                      </HStack>
+                    </TableCell>
+                  </TableRow>
+                ))}
+              </TableBody>
+            </Table>
+          </VStack>
+        </Card>
+      )}
+
+      {/* Gate filter toggles */}
       <HStack gap={1.5} wrap="wrap">
         <ToggleButton
           label={`All Gates (${devices.length})`}
@@ -305,7 +854,7 @@ export function DevicesAndQueuesTab({
           size="sm"
           onPressedChange={() => setGateFilter("ALL")}
         />
-        {STATION_GATES.map((g) => {
+        {availableGateIds.map((g) => {
           const count = devices.filter((d) => d.gate_id === g).length;
           return (
             <ToggleButton
@@ -319,32 +868,24 @@ export function DevicesAndQueuesTab({
         })}
       </HStack>
 
+      {/* FRTs grouped by Gate */}
       <VStack gap={3}>
         {gateGroups.map(({ gateId, items }) => (
           <Card key={gateId} padding={4}>
             <VStack gap={3}>
-              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                <VStack gap={0}>
-                  <Heading level={3}>{humanGateLabel(gateId)}</Heading>
-                  <Text type="supporting" color="secondary">
-                    {humanGateDescription(gateId)}
-                  </Text>
-                </VStack>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<TvIcon width={14} height={14} />}
-                  label={`Open ${gateId} Wall`}
-                  onClick={() => onOpenWall(gateId)}
-                />
-              </HStack>
+              <VStack gap={0}>
+                <Heading level={3}>{humanGateLabel(gateId)}</Heading>
+                <Text type="supporting" color="secondary">
+                  {humanGateDescription(gateId)}
+                </Text>
+              </VStack>
 
               <Table hasHover density="compact">
                 <TableHeader>
                   <TableRow>
-                    <TableHeaderCell>Terminal &amp; Serial</TableHeaderCell>
-                    <TableHeaderCell>Operational Mode</TableHeaderCell>
-                    <TableHeaderCell>Dock &amp; Cooldown</TableHeaderCell>
+                    <TableHeaderCell>Terminal, IP &amp; MAC</TableHeaderCell>
+                    <TableHeaderCell>Operational Mode &amp; Sync</TableHeaderCell>
+                    <TableHeaderCell>Scan Cooldown</TableHeaderCell>
                     <TableHeaderCell>Last Heartbeat</TableHeaderCell>
                     <TableHeaderCell>ADMS Queue</TableHeaderCell>
                     <TableHeaderCell>Actions</TableHeaderCell>
@@ -364,24 +905,37 @@ export function DevicesAndQueuesTab({
                             <VStack gap={0}>
                               <Text weight="semibold">{dev.display_name}</Text>
                               <Text type="code" color="secondary">
-                                {dev.serial_number} · {dev.last_known_ip ?? "Offline / Dock"}
+                                {dev.serial_number} ·{" "}
+                                {dev.last_known_ip ?? "Offline / Dock"}
+                              </Text>
+                              <Text type="code" color="secondary">
+                                MAC: {dev.mac_address ?? "Unbound"}
                               </Text>
                             </VStack>
                           </HStack>
                         </TableCell>
                         <TableCell>
-                          <Badge
-                            label={OPERATIONAL_MODE_META[dev.operational_mode].label}
-                            variant={
-                              dev.operational_mode === "DORMANT_STANDBY"
-                                ? "neutral"
-                                : "info"
-                            }
-                          />
+                          <VStack gap={1}>
+                            <Badge
+                              label={
+                                OPERATIONAL_MODE_META[dev.operational_mode].label
+                              }
+                              variant={
+                                dev.operational_mode === "DORMANT_STANDBY"
+                                  ? "neutral"
+                                  : "info"
+                              }
+                            />
+                            {dev.sync_pending_gate_purge && (
+                              <Badge
+                                label="SYNC PENDING — PUNCHES HELD"
+                                variant="yellow"
+                              />
+                            )}
+                          </VStack>
                         </TableCell>
                         <TableCell>
                           <Text type="supporting">
-                            {DOCK_STATE_LABELS[dev.dock_state]} ·{" "}
                             {dev.duplicate_cooldown_sec}s
                           </Text>
                         </TableCell>
@@ -391,27 +945,35 @@ export function DevicesAndQueuesTab({
                             : "No sync yet"}
                         </TableCell>
                         <TableCell>
-                          <HStack gap={1} wrap="wrap">
-                            <Badge
-                              label={`Q:${q?.pending_count ?? 0}`}
-                              variant={
-                                (q?.pending_count ?? 0) > 0 ? "yellow" : "neutral"
-                              }
-                            />
-                            <Badge
-                              label={`ACK:${q?.acked_ok_count ?? 0}`}
-                              variant="green"
-                            />
-                            {(q?.failed_count ?? 0) > 0 && (
+                          <VStack gap={1}>
+                            <HStack gap={1} wrap="wrap">
                               <Badge
-                                label={`ERR:${q?.failed_count ?? 0}`}
-                                variant="red"
+                                label={`Q:${q?.pending_count ?? 0}`}
+                                variant={
+                                  (q?.pending_count ?? 0) > 0 ? "yellow" : "neutral"
+                                }
                               />
+                              <Badge
+                                label={`ACK:${q?.acked_ok_count ?? 0}`}
+                                variant="green"
+                              />
+                              {(q?.failed_count ?? 0) > 0 && (
+                                <Badge
+                                  label={`ERR:${q?.failed_count ?? 0}`}
+                                  variant="red"
+                                />
+                              )}
+                            </HStack>
+                            {(q?.failed_count ?? 0) > 0 && q?.last_error_detail && (
+                              <Text type="supporting" color="primary">
+                                {q.last_error_verb ? `${q.last_error_verb}: ` : ""}
+                                {q.last_error_detail}
+                              </Text>
                             )}
-                          </HStack>
+                          </VStack>
                         </TableCell>
                         <TableCell>
-                          <HStack gap={1}>
+                          <HStack gap={1} wrap="wrap">
                             <Button
                               size="sm"
                               variant="secondary"
@@ -421,7 +983,7 @@ export function DevicesAndQueuesTab({
                             <Button
                               size="sm"
                               variant="ghost"
-                              label="Resync Spare"
+                              label="Resync"
                               onClick={() =>
                                 setBioAction({
                                   kind: "RESYNC_SPARE",
@@ -429,6 +991,25 @@ export function DevicesAndQueuesTab({
                                 })
                               }
                             />
+                            {(isMasterAdmin || (q?.failed_count ?? 0) > 0) && (
+                              <Button
+                                size="sm"
+                                variant={(q?.failed_count ?? 0) > 0 ? "secondary" : "ghost"}
+                                label="Queue Logs"
+                                onClick={() =>
+                                  void openQueueLogsDialog(dev.serial_number)
+                                }
+                              />
+                            )}
+                            {isMasterAdmin && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                icon={<TrashIcon width={14} height={14} />}
+                                label="Remove"
+                                onClick={() => setRemovingDevice(dev)}
+                              />
+                            )}
                           </HStack>
                         </TableCell>
                       </TableRow>
@@ -439,118 +1020,469 @@ export function DevicesAndQueuesTab({
             </VStack>
           </Card>
         ))}
+        {gateGroups.length === 0 && (
+          <Card padding={4}>
+            <Text color="secondary">
+              No registered FRT terminals matched this gate filter.
+            </Text>
+          </Card>
+        )}
       </VStack>
 
-      {(me.role === "MASTER_ADMIN" || me.role === "PASS_AUTHORIZER") && (
-        <Card padding={4}>
-          <VStack gap={3}>
-            <Heading level={3}>
-              55" HDMI-2 Gate Smart TV Kiosk Provisioning
-            </Heading>
-            <Text type="supporting" color="secondary">
-              Mint a dedicated read-only WALL_KIOSK display URL for Ubuntu/Mint Firefox fullscreen kiosks at G2 Main or G5 Technical gates.
-            </Text>
-
-            <Grid columns={{ minWidth: 240, max: 3 }} gap={2}>
-              <Selector
-                label="Target Display Gate"
-                value={kioskGate}
-                onChange={setKioskGate}
-                options={STATION_GATES.map((g) => ({
-                  label: humanGateLabel(g),
-                  value: g,
-                }))}
-              />
-              <TextInput
-                label="Workstation / TV Label"
-                value={kioskLabel}
-                onChange={setKioskLabel}
-              />
-              <NumberInput
-                label="Token Validity (Days)"
-                value={kioskTtlDays}
-                onChange={setKioskTtlDays}
-                min={1}
-                max={365}
-                isIntegerOnly
-              />
-            </Grid>
-
-            <HStack hAlign="end">
-              <Button
-                variant="primary"
-                icon={<TvIcon width={14} height={14} />}
-                label="Mint WALL_KIOSK Token (Biometric Seal)"
-                onClick={() => setBioAction({ kind: "MINT_KIOSK_TOKEN" })}
-              />
+      {/* Station Workstations & Edge Nodes */}
+      <Card padding={4}>
+        <VStack gap={3}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <HStack gap={2} vAlign="center">
+              <ServerStackIcon width={18} height={18} />
+              <VStack gap={0}>
+                <Heading level={3}>
+                  Station Workstations ({workstations.length})
+                </Heading>
+                <Text type="supporting" color="secondary">
+                  Assign workstation roles (Pass Section, Main Gate, Tech Gate, Data Feeding), bind IP/MAC hardware identity, and add or remove nodes.
+                </Text>
+              </VStack>
             </HStack>
+            {isMasterAdmin && (
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<PlusIcon width={14} height={14} />}
+                label="Add Workstation"
+                onClick={openAddWorkstationDialog}
+              />
+            )}
+          </HStack>
 
-            {mintedKiosk && kioskUrl && (
-              <Banner
-                status="success"
-                title={`Kiosk URL Ready for ${humanGateLabel(mintedKiosk.gate_id)}`}
-                description={kioskUrl}
-                collapsible={false}
-                endContent={
-                  <HStack gap={1.5}>
+          {mintedWksToken && (
+            <Banner
+              status="success"
+              title={`Workstation ${mintedWksToken.workstation_code} Registered`}
+              description={`AFS_EDGE_EDGE_NODE_TOKEN=${mintedWksToken.edge_node_token}`}
+              collapsible={false}
+              endContent={
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Copy Token"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(
+                      mintedWksToken.edge_node_token
+                    );
+                    setStatusMsg("Copied EDGE_NODE token to clipboard.");
+                  }}
+                />
+              }
+            />
+          )}
+
+          <Table hasHover density="compact">
+            <TableHeader>
+              <TableRow>
+                <TableHeaderCell>Workstation &amp; Code</TableHeaderCell>
+                <TableHeaderCell>Assigned Role</TableHeaderCell>
+                <TableHeaderCell>Gate, IP &amp; MAC</TableHeaderCell>
+                <TableHeaderCell>Connected USB Peripherals</TableHeaderCell>
+                <TableHeaderCell>Sync State</TableHeaderCell>
+                <TableHeaderCell>Last Heartbeat</TableHeaderCell>
+                <TableHeaderCell>Actions</TableHeaderCell>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {workstations.map((wks) => {
+                const baMeta = wks.adb_ba_enabled
+                  ? formatBaPeripheralBadge(
+                      wks.adb_ba_state,
+                      wks.adb_ba_serial,
+                      wks.adb_ba_model,
+                      wks.adb_ba_battery_level
+                    )
+                  : null;
+                return (
+                <TableRow key={wks.id}>
+                  <TableCell>
+                    <HStack gap={1.5} vAlign="center">
+                      <StatusDot
+                        variant={wks.is_enabled ? "success" : "warning"}
+                        label={wks.is_enabled ? "Enabled" : "Disabled"}
+                      />
+                      <VStack gap={0}>
+                        <Text weight="semibold">{wks.display_name}</Text>
+                        <Text type="code" color="secondary">
+                          {wks.workstation_code} · v{wks.software_version}
+                        </Text>
+                      </VStack>
+                    </HStack>
+                  </TableCell>
+                  <TableCell>
+                    <HStack gap={1} wrap="wrap">
+                      <Badge
+                        variant="info"
+                        label={
+                          wks.workstation_role
+                            ? WORKSTATION_ROLE_META[wks.workstation_role]
+                                ?.label ?? wks.workstation_role
+                            : "Unassigned Role"
+                        }
+                      />
+                      {wks.is_hot_standby && (
+                        <Badge variant="green" label="Hot Standby HA" />
+                      )}
+                    </HStack>
+                  </TableCell>
+                  <TableCell>
+                    <VStack gap={0}>
+                      <Text type="supporting">
+                        {humanGateLabel(wks.assigned_gate_id)}
+                      </Text>
+                      <Text type="code" color="secondary">
+                        {wks.lan_ip_address ?? "Dynamic IP"} · MAC:{" "}
+                        {wks.mac_address ?? "Auto-Bind"}
+                      </Text>
+                    </VStack>
+                  </TableCell>
+                  <TableCell>
+                    <VStack gap={0.5}>
+                      <HStack gap={1} wrap="wrap">
+                        {baMeta ? (
+                          <Badge label={baMeta.label} variant={baMeta.variant} />
+                        ) : (
+                          <Badge label="No USB BA Bridge" variant="neutral" />
+                        )}
+                        {wks.qr_reader_enabled && (
+                          <Badge label="QR Ready" variant="info" />
+                        )}
+                        {wks.anpr_enabled && (
+                          <Badge label="ANPR" variant="info" />
+                        )}
+                      </HStack>
+                      {wks.adb_ba_detail && (
+                        <Text size="sm" color="secondary">
+                          {wks.adb_ba_detail}
+                        </Text>
+                      )}
+                    </VStack>
+                  </TableCell>
+                  <TableCell>
+                    <HStack gap={1} wrap="wrap">
+                      <Badge
+                        variant={
+                          wks.operating_mode === "ONLINE_SYNCED"
+                            ? "green"
+                            : wks.operating_mode === "ISLAND_AUTONOMOUS"
+                            ? "yellow"
+                            : "neutral"
+                        }
+                        label={wks.operating_mode}
+                      />
+                      {wks.outbox_pending_count > 0 && (
+                        <Badge
+                          variant="yellow"
+                          label={`Outbox:${wks.outbox_pending_count}`}
+                        />
+                      )}
+                    </HStack>
+                  </TableCell>
+                  <TableCell>
+                    {wks.last_heartbeat_at
+                      ? formatIstTimestamp(wks.last_heartbeat_at)
+                      : "No heartbeat"}
+                  </TableCell>
+                  <TableCell>
+                    {isMasterAdmin && (
+                      <HStack gap={1}>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          label="Configure"
+                          onClick={() => openWorkstationEditor(wks)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<TrashIcon width={14} height={14} />}
+                          label="Remove"
+                          onClick={() => setRemovingWks(wks)}
+                        />
+                      </HStack>
+                    )}
+                  </TableCell>
+                </TableRow>
+                );
+              })}
+              {workstations.length === 0 && (
+                <TableRow>
+                  <TableCell colSpan={7}>
+                    <Text color="secondary">
+                      No workstations registered yet.
+                    </Text>
+                  </TableCell>
+                </TableRow>
+              )}
+            </TableBody>
+          </Table>
+        </VStack>
+      </Card>
+
+      {/* Add / Approve FRT Dialog */}
+      <Dialog
+        isOpen={addFrtOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setAddFrtOpen(false);
+            setApprovingPending(null);
+          }
+        }}
+        aria-label={
+          approvingPending ? "Approve Pending FRT" : "Add FRT Terminal"
+        }
+        width={560}
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={
+                  approvingPending
+                    ? `Approve & Bind ${approvingPending.serial_number}`
+                    : "Register New FRT Terminal"
+                }
+                subtitle={
+                  approvingPending
+                    ? `Detected at ${approvingPending.last_known_ip ?? "LAN"} · Assign gate, role, and MAC binding`
+                    : "Assign static IP, fetch ARP MAC, and bind operational gate/role"
+                }
+                onOpenChange={(open) => {
+                  if (!open) {
+                    setAddFrtOpen(false);
+                    setApprovingPending(null);
+                  }
+                }}
+              />
+            </LayoutHeader>
+          }
+          content={<LayoutContent>
+            <VStack gap={3}>
+              {!approvingPending && (
+                <VStack gap={2}>
+                  <HStack gap={2} vAlign="end">
+                    <TextInput
+                      label="Terminal LAN IP"
+                      value={newFrtIp}
+                      onChange={setNewFrtIp}
+                      placeholder="e.g. 192.168.137.202"
+                    />
                     <Button
                       size="sm"
                       variant="secondary"
-                      label="Copy URL"
-                      onClick={() => {
-                        void navigator.clipboard?.writeText(kioskUrl);
-                        setStatusMsg("Copied WALL_KIOSK URL to clipboard.");
-                      }}
-                    />
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      label="Launch Wall Now"
-                      onClick={() => {
-                        setStoredKioskToken(
-                          mintedKiosk.gate_id,
-                          mintedKiosk.kiosk_token
-                        );
-                        onOpenWall(mintedKiosk.gate_id);
-                      }}
+                      label="Fetch Serial & MAC"
+                      isLoading={probingMac}
+                      onClick={() =>
+                        void probeMacFromIp(
+                          "/api/v1/devices/probe-mac",
+                          newFrtIp,
+                          setNewFrtMac,
+                          (res) => {
+                            if (res.serial_number) {
+                              setNewFrtSerial(res.serial_number);
+                              if (!newFrtName.trim()) {
+                                setNewFrtName(`Terminal ${res.serial_number.slice(-4)}`);
+                              }
+                            }
+                          }
+                        )
+                      }
                     />
                   </HStack>
-                }
+                  <TextInput
+                    label="Hardware Serial Number"
+                    value={newFrtSerial}
+                    onChange={setNewFrtSerial}
+                    placeholder="Auto-filled from IP/ADMS (or leave blank to bind by MAC)"
+                    isOptional
+                  />
+                </VStack>
+              )}
+              <TextInput
+                label="Display Name"
+                value={newFrtName}
+                onChange={setNewFrtName}
+                placeholder="e.g. Main Gate Lane 1"
+                isRequired
               />
-            )}
-          </VStack>
-        </Card>
-      )}
+              <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                <Selector
+                  placement="below"
+                  label="Assigned Gate / Location"
+                  value={newFrtGateId}
+                  onChange={(v) => {
+                    if (v) setNewFrtGateId(v);
+                  }}
+                  options={ALL_ASSIGNABLE_GATES.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  }))}
+                />
+                <Selector
+                  placement="below"
+                  label="Lane Type"
+                  value={newFrtLaneType}
+                  onChange={(v) => {
+                    if (v) setNewFrtLaneType(v as LaneType);
+                  }}
+                  options={(Object.keys(LANE_TYPE_LABELS) as LaneType[]).map(
+                    (l) => ({
+                      label: LANE_TYPE_LABELS[l],
+                      value: l,
+                    })
+                  )}
+                />
+              </Grid>
+              <Selector
+                placement="below"
+                label="Operational Mode (Role)"
+                value={newFrtMode}
+                onChange={(v) => {
+                  if (v) setNewFrtMode(v as DeviceOperationalMode);
+                }}
+                options={(
+                  Object.keys(OPERATIONAL_MODE_META) as DeviceOperationalMode[]
+                ).map((m) => ({
+                  label: OPERATIONAL_MODE_META[m].label,
+                  value: m,
+                }))}
+              />
+              {approvingPending && (
+                <HStack gap={2} vAlign="end">
+                  <TextInput
+                    label="Terminal LAN IP"
+                    value={newFrtIp}
+                    onChange={setNewFrtIp}
+                    placeholder="e.g. 192.168.137.202"
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="Fetch Serial & MAC"
+                    isLoading={probingMac}
+                    onClick={() =>
+                      void probeMacFromIp(
+                        "/api/v1/devices/probe-mac",
+                        newFrtIp,
+                        setNewFrtMac
+                      )
+                    }
+                  />
+                </HStack>
+              )}
+              <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                <TextInput
+                  label="Hardware MAC Address"
+                  value={newFrtMac}
+                  onChange={setNewFrtMac}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                />
+                <NumberInput
+                  label="Duplicate Scan Cooldown (seconds)"
+                  value={newFrtCooldownSec}
+                  onChange={setNewFrtCooldownSec}
+                  min={10}
+                  max={3600}
+                  isIntegerOnly
+                />
+              </Grid>
+            </VStack>
+          </LayoutContent>}
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => {
+                    setAddFrtOpen(false);
+                    setApprovingPending(null);
+                  }}
+                />
+                <Button
+                  variant="primary"
+                  label={
+                    approvingPending
+                      ? "Approve, Bind & Sync Users"
+                      : "Register Terminal"
+                  }
+                  onClick={() => void handleSubmitAddOrApproveFrt()}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
 
+      {/* Configure Existing FRT Dialog */}
       <Dialog
         isOpen={editingDevice !== null}
         onOpenChange={(open) => {
           if (!open) setEditingDevice(null);
         }}
         aria-label="Configure Terminal"
-        width={520}
+        width={560}
       >
-        <Layout>
-          <DialogHeader
-            title={
-              editingDevice
-                ? `Configure ${editingDevice.serial_number}`
-                : "Configure Terminal"
-            }
-            subtitle={editingDevice ? humanGateLabel(editingDevice.gate_id) : undefined}
-            onOpenChange={(open) => {
-              if (!open) setEditingDevice(null);
-            }}
-          />
-          <LayoutContent>
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={
+                  editingDevice
+                    ? `Configure ${editingDevice.serial_number}`
+                    : "Configure Terminal"
+                }
+                subtitle={editingDevice ? humanGateLabel(editingDevice.gate_id) : undefined}
+                onOpenChange={(open) => {
+                  if (!open) setEditingDevice(null);
+                }}
+              />
+            </LayoutHeader>
+          }
+          content={<LayoutContent>
             <VStack gap={3}>
               <TextInput
                 label="Display Name"
                 value={editDisplayName}
                 onChange={setEditDisplayName}
               />
+              <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                <Selector
+                  placement="below"
+                  label="Assigned Gate / Location"
+                  value={editGateId}
+                  onChange={(v) => {
+                    if (v) setEditGateId(v);
+                  }}
+                  options={availableGateIds.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  }))}
+                />
+                <Selector
+                  placement="below"
+                  label="Lane Type"
+                  value={editLaneType}
+                  onChange={(v) => {
+                    if (v) setEditLaneType(v as LaneType);
+                  }}
+                  options={(Object.keys(LANE_TYPE_LABELS) as LaneType[]).map(
+                    (l) => ({
+                      label: LANE_TYPE_LABELS[l],
+                      value: l,
+                    })
+                  )}
+                />
+              </Grid>
               <Selector
-                label="Operational Mode"
+                placement="below"
+                label="Operational Mode (Biometric Lock on Change)"
                 value={editMode}
                 onChange={(v) => setEditMode(v as DeviceOperationalMode)}
                 options={(
@@ -560,63 +1492,553 @@ export function DevicesAndQueuesTab({
                   value: m,
                 }))}
               />
-              <Selector
-                label="Mounting / Dock State"
-                value={editDockState}
-                onChange={(v) => setEditDockState(v as DeviceDockState)}
-                options={(Object.keys(DOCK_STATE_LABELS) as DeviceDockState[]).map(
-                  (d) => ({
-                    label: DOCK_STATE_LABELS[d],
-                    value: d,
-                  })
+              <HStack gap={2} vAlign="end">
+                <TextInput
+                  label="Terminal LAN IP"
+                  value={editIp}
+                  onChange={setEditIp}
+                  placeholder="e.g. 192.168.137.201"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Fetch MAC from IP"
+                  isLoading={probingMac}
+                  onClick={() =>
+                    void probeMacFromIp(
+                      "/api/v1/devices/probe-mac",
+                      editIp,
+                      setEditMac
+                    )
+                  }
+                />
+              </HStack>
+              <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                <TextInput
+                  label="Hardware MAC Address"
+                  value={editMac}
+                  onChange={setEditMac}
+                  placeholder="AA:BB:CC:DD:EE:FF"
+                />
+                <NumberInput
+                  label="Duplicate Scan Cooldown (seconds)"
+                  value={editCooldownSec}
+                  onChange={setEditCooldownSec}
+                  min={10}
+                  max={3600}
+                  isIntegerOnly
+                />
+              </Grid>
+              {editingDevice &&
+                (editGateId !== editingDevice.gate_id ||
+                  editMode !== editingDevice.operational_mode) && (
+                  <Banner
+                    status="warning"
+                    collapsible={false}
+                    title="Gate / Role Change Safety Barrier"
+                    description="Changing gate location or operational mode will purge prior unauthorized users and queue authorized users for the new gate. Punches on this FRT are held until the terminal finishes syncing."
+                  />
                 )}
-              />
-              <NumberInput
-                label="Duplicate Scan Cooldown (seconds)"
-                value={editCooldownSec}
-                onChange={setEditCooldownSec}
-                min={10}
-                max={3600}
-                isIntegerOnly
-              />
               <Switch
                 label="Terminal Enabled in Active Polling"
                 value={editEnabled}
                 onChange={setEditEnabled}
               />
             </VStack>
-          </LayoutContent>
-          <LayoutFooter>
-            <HStack hAlign="end" gap={2}>
-              <Button
-                variant="secondary"
-                label="Cancel"
-                onClick={() => setEditingDevice(null)}
+          </LayoutContent>}
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => setEditingDevice(null)}
+                />
+                <Button
+                  variant="primary"
+                  label="Save Terminal Configuration"
+                  onClick={handleSaveDeviceConfig}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
+
+      {/* Confirm Remove FRT Dialog */}
+      <Dialog
+        isOpen={removingDevice !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemovingDevice(null);
+        }}
+        aria-label="Remove Terminal"
+        width={440}
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={`Remove Terminal ${removingDevice?.serial_number ?? ""}?`}
+                subtitle={removingDevice?.display_name}
+                onOpenChange={(open) => {
+                  if (!open) setRemovingDevice(null);
+                }}
               />
-              <Button
-                variant="primary"
-                label="Save Terminal Configuration"
-                onClick={handleSaveDeviceConfig}
+            </LayoutHeader>
+          }
+          content={
+            <LayoutContent>
+              <Text color="secondary">
+                This removes the terminal from the registry, supersedes any pending ADMS commands, and blocks further connections until re-approved.
+              </Text>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => setRemovingDevice(null)}
+                />
+                <Button
+                  variant="primary"
+                  label="Confirm Remove"
+                  onClick={() =>
+                    removingDevice &&
+                    void handleConfirmRemoveDevice(removingDevice.serial_number)
+                  }
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
+
+      {/* ADMS Queue Logs Inspector Dialog */}
+      <Dialog
+        isOpen={inspectQueueSerial !== null}
+        onOpenChange={(open) => {
+          if (!open) setInspectQueueSerial(null);
+        }}
+        aria-label="ADMS Queue Logs"
+        width={720}
+        maxHeight="85dvh"
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={`ADMS Queue Logs · ${inspectQueueSerial ?? ""}`}
+                subtitle="Recent terminal synchronization commands and return codes"
+                onOpenChange={(open) => {
+                  if (!open) setInspectQueueSerial(null);
+                }}
               />
-            </HStack>
-          </LayoutFooter>
-        </Layout>
+            </LayoutHeader>
+          }
+          content={
+            <LayoutContent>
+              {loadingQueueLogs ? (
+                <Text color="secondary">Loading command logs...</Text>
+              ) : queueLogs.length === 0 ? (
+                <Text color="secondary">
+                  No ADMS queue commands recorded for this terminal yet.
+                </Text>
+              ) : (
+                <Table density="compact" hasHover>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Cmd ID</TableHeaderCell>
+                      <TableHeaderCell>Command</TableHeaderCell>
+                      <TableHeaderCell>Status</TableHeaderCell>
+                      <TableHeaderCell>Return / Error</TableHeaderCell>
+                      <TableHeaderCell>Queued At</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {queueLogs.map((row) => (
+                      <TableRow key={row.cmd_id}>
+                        <TableCell>
+                          <Text type="code">{row.cmd_id}</Text>
+                        </TableCell>
+                        <TableCell>
+                          <Text type="code">{row.command_verb}</Text>
+                        </TableCell>
+                        <TableCell>
+                          <Badge
+                            label={row.status}
+                            variant={
+                              row.status === "ACKED_OK"
+                                ? "green"
+                                : row.status === "FAILED_TERMINAL"
+                                ? "red"
+                                : row.status === "PENDING" || row.status === "SENT"
+                                ? "yellow"
+                                : "neutral"
+                            }
+                          />
+                        </TableCell>
+                        <TableCell>
+                          <Text
+                            type="supporting"
+                            color={
+                              row.status === "FAILED_TERMINAL"
+                                ? "primary"
+                                : "secondary"
+                            }
+                          >
+                            {row.error_detail ??
+                              (row.last_return_code !== null &&
+                              row.last_return_code !== undefined
+                                ? `Return=${row.last_return_code}`
+                                : "Pending ACK")}
+                          </Text>
+                        </TableCell>
+                        <TableCell>
+                          <Text type="supporting">
+                            {formatIstTimestamp(row.queued_at)}
+                          </Text>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              )}
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack
+                hAlign={isMasterAdmin ? "between" : "end"}
+                gap={2}
+                width="100%"
+              >
+                {isMasterAdmin && (
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    label="Clear Failed Rows"
+                    onClick={() =>
+                      inspectQueueSerial &&
+                      void handleClearFailedQueue(inspectQueueSerial)
+                    }
+                  />
+                )}
+                <Button
+                  size="sm"
+                  variant="primary"
+                  label="Close"
+                  onClick={() => setInspectQueueSerial(null)}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
+
+      {/* Add Workstation Dialog */}
+      <Dialog
+        isOpen={addWksOpen}
+        onOpenChange={(open) => {
+          if (!open) setAddWksOpen(false);
+        }}
+        aria-label="Add Workstation"
+        width={540}
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title="Register Station Workstation"
+                subtitle="Bind workstation IP/MAC, assign operational role & mint EDGE_NODE credential"
+                onOpenChange={(open) => {
+                  if (!open) setAddWksOpen(false);
+                }}
+              />
+            </LayoutHeader>
+          }
+          content={<LayoutContent>
+            <VStack gap={3}>
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <TextInput
+                  label="Workstation Code"
+                  value={newWksCode}
+                  onChange={setNewWksCode}
+                  placeholder="e.g. WKS-PASS-01"
+                  isRequired
+                />
+                <TextInput
+                  label="Display Name"
+                  value={newWksName}
+                  onChange={setNewWksName}
+                  placeholder="e.g. Pass Section Counter PC"
+                  isRequired
+                />
+              </Grid>
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <Selector
+                  placement="below"
+                  label="Workstation Role"
+                  value={newWksRole}
+                  onChange={(v) => {
+                    if (v) setNewWksRole(v as WorkstationRole);
+                  }}
+                  options={(
+                    Object.keys(WORKSTATION_ROLE_META) as WorkstationRole[]
+                  ).map((r) => ({
+                    label: WORKSTATION_ROLE_META[r].label,
+                    value: r,
+                  }))}
+                />
+                <Selector
+                  placement="below"
+                  label="Assigned Gate / Counter"
+                  value={newWksGateId}
+                  onChange={(v) => {
+                    if (v) setNewWksGateId(v);
+                  }}
+                  options={ALL_ASSIGNABLE_GATES.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  }))}
+                />
+              </Grid>
+              <HStack gap={2} vAlign="end">
+                <TextInput
+                  label="Workstation LAN IP"
+                  value={newWksIp}
+                  onChange={setNewWksIp}
+                  placeholder="e.g. 192.168.137.20"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Fetch MAC from IP"
+                  isLoading={probingMac}
+                  onClick={() =>
+                    void probeMacFromIp(
+                      "/api/v1/edge-sync/nodes/probe-mac",
+                      newWksIp,
+                      setNewWksMac
+                    )
+                  }
+                />
+              </HStack>
+              <TextInput
+                label="Hardware MAC Address"
+                value={newWksMac}
+                onChange={setNewWksMac}
+                placeholder="AA:BB:CC:DD:EE:FF"
+              />
+              <Switch
+                label="Hot Standby Failover Mirror Node"
+                value={newWksHotStandby}
+                onChange={setNewWksHotStandby}
+              />
+            </VStack>
+          </LayoutContent>}
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => setAddWksOpen(false)}
+                />
+                <Button
+                  variant="primary"
+                  label="Register & Mint Token"
+                  onClick={handleSubmitAddWorkstation}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
+
+      {/* Configure Workstation Dialog */}
+      <Dialog
+        isOpen={editingWks !== null}
+        onOpenChange={(open) => {
+          if (!open) setEditingWks(null);
+        }}
+        aria-label="Configure Workstation"
+        width={540}
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={
+                  editingWks
+                    ? `Configure ${editingWks.workstation_code}`
+                    : "Configure Workstation"
+                }
+                subtitle={
+                  editingWks ? humanGateLabel(editingWks.assigned_gate_id) : undefined
+                }
+                onOpenChange={(open) => {
+                  if (!open) setEditingWks(null);
+                }}
+              />
+            </LayoutHeader>
+          }
+          content={<LayoutContent>
+            <VStack gap={3}>
+              <TextInput
+                label="Display Name"
+                value={editWksName}
+                onChange={setEditWksName}
+              />
+              <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
+                <Selector
+                  placement="below"
+                  label="Workstation Role (Biometric Lock on Change)"
+                  value={editWksRole}
+                  onChange={(v) => {
+                    if (v) setEditWksRole(v as WorkstationRole);
+                  }}
+                  options={(
+                    Object.keys(WORKSTATION_ROLE_META) as WorkstationRole[]
+                  ).map((r) => ({
+                    label: WORKSTATION_ROLE_META[r].label,
+                    value: r,
+                  }))}
+                />
+                <Selector
+                  placement="below"
+                  label="Assigned Gate / Location"
+                  value={editWksGateId}
+                  onChange={(v) => {
+                    if (v) setEditWksGateId(v);
+                  }}
+                  options={ALL_ASSIGNABLE_GATES.map((g) => ({
+                    label: humanGateLabel(g),
+                    value: g,
+                  }))}
+                />
+              </Grid>
+              <HStack gap={2} vAlign="end">
+                <TextInput
+                  label="Workstation LAN IP"
+                  value={editWksIp}
+                  onChange={setEditWksIp}
+                  placeholder="e.g. 192.168.137.20"
+                />
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  label="Fetch MAC from IP"
+                  isLoading={probingMac}
+                  onClick={() =>
+                    void probeMacFromIp(
+                      "/api/v1/edge-sync/nodes/probe-mac",
+                      editWksIp,
+                      setEditWksMac
+                    )
+                  }
+                />
+              </HStack>
+              <TextInput
+                label="Hardware MAC Address"
+                value={editWksMac}
+                onChange={setEditWksMac}
+                placeholder="AA:BB:CC:DD:EE:FF"
+              />
+              <Switch
+                label="Hot Standby Failover Mirror Node"
+                value={editWksHotStandby}
+                onChange={setEditWksHotStandby}
+              />
+              <Switch
+                label="Workstation Enabled"
+                value={editWksEnabled}
+                onChange={setEditWksEnabled}
+              />
+            </VStack>
+          </LayoutContent>}
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => setEditingWks(null)}
+                />
+                <Button
+                  variant="primary"
+                  label="Save Workstation Configuration"
+                  onClick={handleSaveWorkstationConfig}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
+
+      {/* Confirm Remove Workstation Dialog */}
+      <Dialog
+        isOpen={removingWks !== null}
+        onOpenChange={(open) => {
+          if (!open) setRemovingWks(null);
+        }}
+        aria-label="Remove Workstation"
+        width={440}
+      >
+        <Layout
+          header={
+            <LayoutHeader hasDivider>
+              <DialogHeader
+                title={`Remove Workstation ${removingWks?.workstation_code ?? ""}?`}
+                subtitle={removingWks?.display_name}
+                onOpenChange={(open) => {
+                  if (!open) setRemovingWks(null);
+                }}
+              />
+            </LayoutHeader>
+          }
+          content={
+            <LayoutContent>
+              <Text color="secondary">
+                This revokes edge sync access for the workstation. If historical outbox events exist, the workstation record is archived safely while releasing its MAC binding.
+              </Text>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" gap={2} width="100%">
+                <Button
+                  variant="secondary"
+                  label="Cancel"
+                  onClick={() => setRemovingWks(null)}
+                />
+                <Button
+                  variant="primary"
+                  label="Confirm Remove"
+                  onClick={() =>
+                    removingWks &&
+                    void handleConfirmRemoveWorkstation(removingWks.workstation_code)
+                  }
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
       </Dialog>
 
       <BiometricApproverModal
         isOpen={bioAction !== null}
         actionLabel={
           bioAction?.kind === "RESYNC_SPARE"
-            ? `Resync Spare Terminal ${bioAction.serial}`
-            : bioAction?.kind === "MINT_KIOSK_TOKEN"
-            ? `Mint Scoped WALL_KIOSK Token (${humanGateLabel(kioskGate)})`
+            ? `Resync Terminal ${bioAction.serial}`
+            : bioAction?.kind === "REGISTER_WORKSTATION"
+            ? "Register Station Workstation"
+            : bioAction?.kind === "UPDATE_WORKSTATION"
+            ? `Modify Workstation Role (${bioAction.workstationCode})`
             : `Modify Terminal Mode (${bioAction?.serial ?? ""})`
         }
-        expectedAction={
-          bioAction?.kind === "MINT_KIOSK_TOKEN"
-            ? "POLICY_GOVERNANCE_MUTATION"
-            : "DEVICE_MODE_CHANGE"
-        }
+        expectedAction="DEVICE_MODE_CHANGE"
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}

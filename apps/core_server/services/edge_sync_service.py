@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core_server.logging_guard import scrub_sensitive_identifiers, scrub_value
 from core_server.models.device import DeviceRecord, GateAccessWindow
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.transaction import GateTransaction
 from core_server.models.vehicle import VehicleGateLog, VehicleRecord
 from core_server.models.visitor_rfid import (
     BreathalyzerCheck,
@@ -32,6 +33,7 @@ from core_server.security.auth_rbac import (
 )
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
+from core_server.services.network_probe import lookup_kernel_arp_mac, normalize_mac
 from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import cascade_owner_vehicles_in_session
@@ -50,6 +52,7 @@ from shared_contracts.enums import (
     VehicleCategory,
     VerificationMethod,
     VisitorPassStatus,
+    WorkstationRole,
 )
 from shared_contracts.schemas import (
     ApprovalLineageSummary,
@@ -70,12 +73,16 @@ from shared_contracts.schemas import (
     OfflineManualCheckoutPayload,
     OfflineVehicleAnprPayload,
     OfflineVisitorCheckoutPayload,
+    RecentFrtPunchesResponse,
+    RecentFrtPunchItem,
     RfidCardResponse,
     VehicleEdgeCacheItem,
     VisitorPassEdgeCacheItem,
+    WorkstationNodeDeleteResponse,
     WorkstationNodeRegisterRequest,
     WorkstationNodeResponse,
     WorkstationNodeTokenResponse,
+    WorkstationNodeUpdateRequest,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -91,6 +98,10 @@ class EdgeSyncForbiddenError(PermissionError):
 
 class EdgeSyncValidationError(ValueError):
     """Raised when pagination cursor or reconciliation parameters are invalid."""
+
+
+class EdgeSyncConflictError(ValueError):
+    """Raised when workstation MAC address or state conflicts with an existing node."""
 
 
 def _ensure_utc(dt: datetime) -> datetime:
@@ -172,14 +183,18 @@ class EdgeSyncService:
         self._tx_logger = tx_logger
         self._policy_service = policy_service
         self._adms_orchestrator = adms_orchestrator
+        self._node_peripherals: dict[str, dict[str, Any]] = {}
 
     def _to_node_response(self, node: WorkstationNode) -> WorkstationNodeResponse:
+        periph = self._node_peripherals.get(node.workstation_code, {})
         return WorkstationNodeResponse(
             id=node.id,
             workstation_code=node.workstation_code,
             display_name=node.display_name,
             assigned_gate_id=node.assigned_gate_id,
             lan_ip_address=node.lan_ip_address,
+            mac_address=node.mac_address,
+            workstation_role=node.workstation_role,
             is_hot_standby=node.is_hot_standby,
             operating_mode=node.operating_mode,
             software_version=node.software_version,
@@ -192,10 +207,67 @@ class EdgeSyncService:
             last_mirrored_backup_id=node.last_mirrored_backup_id,
             last_mirrored_at=_ensure_utc_opt(node.last_mirrored_at),
             is_enabled=node.is_enabled,
+            is_archived=node.is_archived,
             registered_by_service_no=node.registered_by_service_no,
             created_at=_ensure_utc(node.created_at),
             updated_at=_ensure_utc(node.updated_at),
+            adb_ba_enabled=bool(periph.get("adb_ba_enabled", False)),
+            adb_ba_state=periph.get("adb_ba_state"),
+            adb_ba_serial=periph.get("adb_ba_serial"),
+            adb_ba_model=periph.get("adb_ba_model"),
+            adb_ba_battery_level=periph.get("adb_ba_battery_level"),
+            adb_ba_usb_powered=periph.get("adb_ba_usb_powered"),
+            adb_ba_detail=periph.get("adb_ba_detail"),
+            qr_reader_enabled=bool(periph.get("qr_reader_enabled", False)),
+            anpr_enabled=bool(periph.get("anpr_enabled", False)),
         )
+
+    async def get_active_node(
+        self,
+        session: AsyncSession,
+        workstation_code: str,
+    ) -> WorkstationNode:
+        """Fetch an active (non-archived) workstation node by code or raise 404."""
+        normalized_code = workstation_code.strip().upper()
+        node = (
+            await session.execute(
+                select(WorkstationNode)
+                .where(
+                    WorkstationNode.workstation_code == normalized_code,
+                    WorkstationNode.is_archived.is_(False),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if node is None:
+            raise EdgeSyncNotFoundError(f"Workstation node {normalized_code} not found")
+        return node
+
+    async def _ensure_mac_unbound(
+        self,
+        session: AsyncSession,
+        *,
+        mac_address: str | None,
+        owner_code: str,
+    ) -> None:
+        if mac_address is None:
+            return
+        conflict = (
+            await session.execute(
+                select(WorkstationNode)
+                .where(
+                    WorkstationNode.mac_address == mac_address,
+                    WorkstationNode.workstation_code != owner_code,
+                    WorkstationNode.is_archived.is_(False),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if conflict is not None:
+            raise EdgeSyncConflictError(
+                f"MAC address {mac_address} is already bound to workstation "
+                f"{conflict.workstation_code}"
+            )
 
     async def verify_enabled_node(
         self,
@@ -209,6 +281,9 @@ class EdgeSyncService:
         self,
         session: AsyncSession,
         principal: WorkstationNodePrincipal,
+        *,
+        reported_mac: str | None = None,
+        client_ip: str | None = None,
     ) -> WorkstationNode:
         node = (
             await session.execute(
@@ -220,10 +295,52 @@ class EdgeSyncService:
                 .limit(1)
             )
         ).scalar_one_or_none()
-        if node is None or not node.is_enabled:
+        if node is None or not node.is_enabled or node.is_archived:
             raise EdgeSyncForbiddenError(
                 f"Workstation node {principal.workstation_code} is disabled or unregistered"
             )
+
+        norm_reported = normalize_mac(reported_mac)
+        arp_mac, _ = lookup_kernel_arp_mac(client_ip) if client_ip is not None else (None, None)
+        effective_mac = norm_reported or arp_mac
+
+        if effective_mac is not None:
+            foreign = (
+                await session.execute(
+                    select(WorkstationNode)
+                    .where(
+                        WorkstationNode.mac_address == effective_mac,
+                        WorkstationNode.id != node.id,
+                        WorkstationNode.is_archived.is_(False),
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if foreign is not None or (
+                node.mac_address is not None and effective_mac != node.mac_address
+            ):
+                await self._audit_service.record_event(
+                    session,
+                    actor_id=None,
+                    actor_service_no=node.workstation_code,
+                    actor_role="EDGE_NODE",
+                    action_type="WORKSTATION_MAC_SPOOF_DETECTED",
+                    target_type="workstation_nodes",
+                    target_id=node.workstation_code,
+                    before_state={"bound_mac": node.mac_address},
+                    after_state={
+                        "claimed_mac": effective_mac,
+                        "client_ip": client_ip,
+                        "conflict_workstation": foreign.workstation_code if foreign else None,
+                    },
+                )
+                await session.commit()
+                raise EdgeSyncForbiddenError(
+                    f"Workstation {node.workstation_code} failed hardware MAC binding verification"
+                )
+            if node.mac_address is None:
+                node.mac_address = effective_mac
+
         return node
 
     async def register_node(
@@ -236,6 +353,15 @@ class EdgeSyncService:
     ) -> WorkstationNodeTokenResponse:
         """Register or update a workstation node and mint a scoped EDGE_NODE token."""
         now_utc = datetime.now(UTC)
+        resolved_mac = payload.mac_address
+        if resolved_mac is None and payload.lan_ip_address is not None:
+            resolved_mac, _ = lookup_kernel_arp_mac(payload.lan_ip_address)
+        await self._ensure_mac_unbound(
+            session,
+            mac_address=resolved_mac,
+            owner_code=payload.workstation_code,
+        )
+
         existing = (
             await session.execute(
                 select(WorkstationNode)
@@ -251,11 +377,14 @@ class EdgeSyncService:
                 display_name=payload.display_name,
                 assigned_gate_id=payload.assigned_gate_id,
                 lan_ip_address=payload.lan_ip_address,
+                mac_address=resolved_mac,
+                workstation_role=payload.workstation_role,
                 is_hot_standby=payload.is_hot_standby,
                 operating_mode=EdgeOperatingMode.DEGRADED_BOOTSTRAPPING,
                 software_version=payload.software_version,
                 outbox_pending_count=0,
                 is_enabled=True,
+                is_archived=False,
                 registered_by_service_no=actor.service_no,
                 created_at=now_utc,
                 updated_at=now_utc,
@@ -269,17 +398,26 @@ class EdgeSyncService:
                 "display_name": existing.display_name,
                 "assigned_gate_id": existing.assigned_gate_id,
                 "lan_ip_address": existing.lan_ip_address,
+                "mac_address": existing.mac_address,
+                "workstation_role": (
+                    existing.workstation_role.value if existing.workstation_role else None
+                ),
                 "is_hot_standby": existing.is_hot_standby,
                 "software_version": existing.software_version,
                 "is_enabled": existing.is_enabled,
+                "is_archived": existing.is_archived,
             }
             existing.display_name = payload.display_name
             existing.assigned_gate_id = payload.assigned_gate_id
             if payload.lan_ip_address is not None:
                 existing.lan_ip_address = payload.lan_ip_address
+            if resolved_mac is not None:
+                existing.mac_address = resolved_mac
+            existing.workstation_role = payload.workstation_role
             existing.is_hot_standby = payload.is_hot_standby
             existing.software_version = payload.software_version
             existing.is_enabled = True
+            existing.is_archived = False
             existing.registered_by_service_no = actor.service_no
             existing.updated_at = now_utc
             node = existing
@@ -309,6 +447,11 @@ class EdgeSyncService:
                 "workstation_code": node.workstation_code,
                 "display_name": node.display_name,
                 "assigned_gate_id": node.assigned_gate_id,
+                "lan_ip_address": node.lan_ip_address,
+                "mac_address": node.mac_address,
+                "workstation_role": (
+                    node.workstation_role.value if node.workstation_role else None
+                ),
                 "is_hot_standby": node.is_hot_standby,
                 "software_version": node.software_version,
                 "ttl_days": payload.ttl_days,
@@ -324,17 +467,162 @@ class EdgeSyncService:
             workstation_code=node.workstation_code,
             display_name=node.display_name,
             assigned_gate_id=node.assigned_gate_id,
+            workstation_role=node.workstation_role or WorkstationRole.MAIN_GATE_WORKSTATION,
+            mac_address=node.mac_address,
             is_hot_standby=node.is_hot_standby,
             edge_node_token=edge_token,
             expires_at=expires_at,
         )
 
+    async def update_node(
+        self,
+        session: AsyncSession,
+        *,
+        workstation_code: str,
+        payload: WorkstationNodeUpdateRequest,
+        actor: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord | None = None,
+    ) -> WorkstationNodeResponse:
+        """Update workstation display name, gate location, IP/MAC binding, role, or status."""
+        node = await self.get_active_node(session, workstation_code)
+        resolved_mac = payload.mac_address
+        if resolved_mac is None and payload.lan_ip_address is not None and node.mac_address is None:
+            resolved_mac, _ = lookup_kernel_arp_mac(payload.lan_ip_address)
+        await self._ensure_mac_unbound(
+            session,
+            mac_address=resolved_mac,
+            owner_code=node.workstation_code,
+        )
+
+        before_state = {
+            "display_name": node.display_name,
+            "assigned_gate_id": node.assigned_gate_id,
+            "lan_ip_address": node.lan_ip_address,
+            "mac_address": node.mac_address,
+            "workstation_role": node.workstation_role.value if node.workstation_role else None,
+            "is_hot_standby": node.is_hot_standby,
+            "is_enabled": node.is_enabled,
+        }
+        now_utc = datetime.now(UTC)
+
+        if payload.display_name is not None:
+            node.display_name = payload.display_name
+        if payload.assigned_gate_id is not None:
+            node.assigned_gate_id = payload.assigned_gate_id
+        if payload.lan_ip_address is not None:
+            node.lan_ip_address = payload.lan_ip_address
+        if resolved_mac is not None:
+            node.mac_address = resolved_mac
+        if payload.workstation_role is not None:
+            node.workstation_role = payload.workstation_role
+        if payload.is_hot_standby is not None:
+            node.is_hot_standby = payload.is_hot_standby
+        if payload.is_enabled is not None:
+            node.is_enabled = payload.is_enabled
+        node.updated_at = now_utc
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type=(
+                "WORKSTATION_NODE_ROLE_CHANGED"
+                if approver_stamp is not None
+                else "WORKSTATION_NODE_UPDATED"
+            ),
+            target_type="workstation_nodes",
+            target_id=node.workstation_code,
+            before_state=before_state,
+            after_state={
+                "display_name": node.display_name,
+                "assigned_gate_id": node.assigned_gate_id,
+                "lan_ip_address": node.lan_ip_address,
+                "mac_address": node.mac_address,
+                "workstation_role": (
+                    node.workstation_role.value if node.workstation_role else None
+                ),
+                "is_hot_standby": node.is_hot_standby,
+                "is_enabled": node.is_enabled,
+            },
+            approver_stamp=approver_stamp,
+            recorded_at=now_utc,
+        )
+        await session.commit()
+        return self._to_node_response(node)
+
+    async def delete_node(
+        self,
+        session: AsyncSession,
+        *,
+        workstation_code: str,
+        actor: OperatorPrincipal,
+    ) -> WorkstationNodeDeleteResponse:
+        """Delete a workstation node (or archive/disable it if historical outbox rows exist)."""
+        node = await self.get_active_node(session, workstation_code)
+        now_utc = datetime.now(UTC)
+        before_state = {
+            "node_id": str(node.id),
+            "workstation_code": node.workstation_code,
+            "display_name": node.display_name,
+            "assigned_gate_id": node.assigned_gate_id,
+            "lan_ip_address": node.lan_ip_address,
+            "mac_address": node.mac_address,
+            "workstation_role": node.workstation_role.value if node.workstation_role else None,
+            "is_hot_standby": node.is_hot_standby,
+        }
+
+        has_history = (
+            await session.execute(
+                select(EdgeReconciledEvent.outbox_event_id)
+                .where(EdgeReconciledEvent.node_id == node.id)
+                .limit(1)
+            )
+        ).scalar_one_or_none() is not None
+
+        if has_history:
+            node.is_enabled = False
+            node.is_archived = True
+            node.mac_address = None
+            node.updated_at = now_utc
+            archived_for_history = True
+            detail = (
+                f"Workstation {node.workstation_code} disabled and archived "
+                "(reconciled event history preserved)."
+            )
+        else:
+            await session.delete(node)
+            archived_for_history = False
+            detail = f"Workstation {node.workstation_code} permanently removed."
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="WORKSTATION_NODE_REMOVED",
+            target_type="workstation_nodes",
+            target_id=workstation_code.strip().upper(),
+            before_state=before_state,
+            after_state={"archived_for_history": archived_for_history},
+            recorded_at=now_utc,
+        )
+        await session.commit()
+        return WorkstationNodeDeleteResponse(
+            workstation_code=workstation_code.strip().upper(),
+            removed=True,
+            archived_for_history=archived_for_history,
+            detail=detail,
+        )
+
     async def list_nodes(self, session: AsyncSession) -> list[WorkstationNodeResponse]:
-        """Return all registered workstation nodes ordered by gate and code."""
+        """Return all active (non-archived) workstation nodes ordered by gate and code."""
         rows = (
             (
                 await session.execute(
-                    select(WorkstationNode).order_by(
+                    select(WorkstationNode)
+                    .where(WorkstationNode.is_archived.is_(False))
+                    .order_by(
                         WorkstationNode.assigned_gate_id.asc(),
                         WorkstationNode.workstation_code.asc(),
                     )
@@ -351,9 +639,16 @@ class EdgeSyncService:
         *,
         principal: WorkstationNodePrincipal,
         payload: EdgeHeartbeatRequest,
+        reported_mac: str | None = None,
+        client_ip: str | None = None,
     ) -> EdgeHeartbeatResponse:
-        """Update workstation telemetry heartbeat and reject disabled nodes."""
-        node = await self._require_enabled_node(session, principal)
+        """Update workstation telemetry heartbeat and reject disabled or spoofed nodes."""
+        node = await self._require_enabled_node(
+            session,
+            principal,
+            reported_mac=reported_mac,
+            client_ip=client_ip,
+        )
         now_utc = datetime.now(UTC)
 
         node.operating_mode = payload.operating_mode
@@ -380,6 +675,17 @@ class EdgeSyncService:
             node.lan_ip_address = payload.lan_ip_address
         node.last_heartbeat_at = now_utc
         node.updated_at = now_utc
+        self._node_peripherals[node.workstation_code] = {
+            "adb_ba_enabled": payload.adb_ba_enabled,
+            "adb_ba_state": payload.adb_ba_state,
+            "adb_ba_serial": payload.adb_ba_serial,
+            "adb_ba_model": payload.adb_ba_model,
+            "adb_ba_battery_level": payload.adb_ba_battery_level,
+            "adb_ba_usb_powered": payload.adb_ba_usb_powered,
+            "adb_ba_detail": payload.adb_ba_detail,
+            "qr_reader_enabled": payload.qr_reader_enabled,
+            "anpr_enabled": payload.anpr_enabled,
+        }
         await session.commit()
 
         return EdgeHeartbeatResponse(
@@ -1478,3 +1784,83 @@ class EdgeSyncService:
             applied_count=applied_count,
             duplicate_skipped_count=duplicate_skipped_count,
         )
+
+    async def list_recent_frt_punches(
+        self,
+        session: AsyncSession,
+        *,
+        limit: int = 15,
+        gate_id: str | None = None,
+    ) -> RecentFrtPunchesResponse:
+        """Return newest real FRT gate punches enriched with IdentityProfile metadata."""
+        now_utc = datetime.now(UTC)
+        stmt = (
+            select(GateTransaction)
+            .where(GateTransaction.identity_id.is_not(None))
+            .order_by(GateTransaction.event_time.desc())
+            .limit(max(limit * 4, 40))
+        )
+        if gate_id and gate_id.strip():
+            stmt = stmt.where(GateTransaction.gate_id == gate_id.strip().upper())
+        tx_rows = (await session.execute(stmt)).scalars().all()
+
+        identity_ids = {row.identity_id for row in tx_rows if row.identity_id is not None}
+        identities_by_id: dict[UUID, IdentityProfile] = {}
+        if identity_ids:
+            id_rows = (
+                (
+                    await session.execute(
+                        select(IdentityProfile).where(IdentityProfile.id.in_(identity_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            identities_by_id = {person.id: person for person in id_rows}
+
+        seen_identities: set[UUID] = set()
+        items: list[RecentFrtPunchItem] = []
+        for tx in tx_rows:
+            if tx.identity_id is None or tx.identity_id in seen_identities:
+                continue
+            seen_identities.add(tx.identity_id)
+            person = identities_by_id.get(tx.identity_id)
+            pass_code = (
+                person.display_pass_code
+                if person is not None
+                else (tx.service_no_snapshot or f"PIN-{tx.device_pin}")
+            )
+            full_name = (
+                person.full_name
+                if person is not None
+                else (tx.full_name_snapshot or f"User #{tx.device_pin}")
+            )
+            device_pin = (
+                person.device_pin
+                if person is not None and person.device_pin is not None
+                else tx.device_pin
+            )
+            items.append(
+                RecentFrtPunchItem(
+                    tx_id=tx.id,
+                    event_time=_ensure_utc(tx.event_time),
+                    gate_id=tx.gate_id,
+                    device_serial=tx.device_serial,
+                    device_display_name=tx.device_display_name,
+                    device_pin=device_pin,
+                    identity_id=tx.identity_id,
+                    display_pass_code=pass_code,
+                    full_name=full_name,
+                    rank_or_title=person.rank_or_title if person is not None else None,
+                    category=(
+                        person.category.value if person is not None else tx.category_snapshot
+                    ),
+                    decision=tx.decision,
+                    resulting_presence=tx.resulting_presence,
+                    employee_id=str(device_pin) if device_pin > 0 else pass_code,
+                )
+            )
+            if len(items) >= limit:
+                break
+
+        return RecentFrtPunchesResponse(items=items, server_time_utc=now_utc)

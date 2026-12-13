@@ -1,12 +1,13 @@
 """System operator identity and RBAC credentials ORM model."""
 
 from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID, uuid4
 
 from sqlalchemy import Boolean, DateTime, Enum, Integer, String
 from sqlalchemy.orm import Mapped, mapped_column
 
-from core_server.models.base import Base
+from core_server.models.base import Base, PortableJSON
 from shared_contracts.enums import SystemRole
 
 
@@ -27,6 +28,12 @@ class SystemOperator(Base):
     can_approve_passes: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     device_pin: Mapped[int | None] = mapped_column(Integer, unique=True, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    form_template_key: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    custom_metadata: Mapped[dict[str, Any]] = mapped_column(
+        PortableJSON,
+        default=dict,
+        nullable=False,
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         default=lambda: datetime.now(UTC),

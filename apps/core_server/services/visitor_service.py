@@ -20,6 +20,10 @@ from core_server.models.visitor_rfid import (
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
+from core_server.services.form_template_service import (
+    FormTemplateService,
+    FormTemplateValidationError,
+)
 from core_server.services.offline_qr_parser import OfflineQrParseError, parse_offline_visitor_qr
 from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.transaction_logger import TransactionLogger
@@ -27,6 +31,7 @@ from core_server.services.vehicle_service import cascade_owner_vehicles_in_sessi
 from shared_contracts.enums import (
     BreathalyzerResult,
     EdgeSyncAction,
+    FormTargetScope,
     IdentityStatus,
     PresenceState,
     PunchDecision,
@@ -42,7 +47,10 @@ from shared_contracts.schemas import (
     ApprovalLineageSummary,
     ApproverStampRecord,
     BreathalyzerCheckCreateRequest,
+    BreathalyzerCheckLogItem,
     BreathalyzerCheckResponse,
+    BreathalyzerGateSummary,
+    BreathalyzerRegisterResponse,
     EdgeDeviceSyncDirective,
     RfidCardResponse,
     RfidCardStatusUpdateRequest,
@@ -129,11 +137,13 @@ class VisitorService:
         audit_service: AuditService,
         tx_logger: TransactionLogger,
         policy_service: PolicyGovernanceService | None = None,
+        form_service: FormTemplateService | None = None,
     ) -> None:
         self._vault = vault
         self._audit_service = audit_service
         self._tx_logger = tx_logger
         self._policy_service = policy_service
+        self._form_service = form_service
 
     async def _get_identity_or_404(
         self,
@@ -318,6 +328,8 @@ class VisitorService:
             status=visitor_pass.status,
             approval_lineage=approval_lineage,
             printable_pass_summary=printable_summary,
+            form_template_key=visitor_pass.form_template_key,
+            custom_metadata=dict(visitor_pass.custom_metadata or {}),
             created_at=_ensure_aware_utc(visitor_pass.created_at),
             updated_at=_ensure_aware_utc(visitor_pass.updated_at),
         )
@@ -459,6 +471,7 @@ class VisitorService:
         payload: VisitorPassCreateRequest,
         principal: OperatorPrincipal,
         approver_stamp: ApproverStampRecord,
+        skip_binary_custom_fields: bool = False,
     ) -> VisitorPassResponse:
         """Issue a short-term visitor pass enforcing RAM-only QR redaction, escort, and RFID."""
         if self._policy_service is not None:
@@ -564,6 +577,52 @@ class VisitorService:
             await session.refresh(card)
             assigned_card = card
 
+        resolved_host_quarter = (
+            payload.host_quarter_or_unit
+            or host.quarter_or_address
+            or host.unit_or_org
+            or "Station Quarters"
+        )
+        resolved_purpose = payload.purpose_of_visit or "Official / Station Visit"
+
+        form_template_key: str | None = payload.form_template_key
+        validated_meta = dict(payload.custom_metadata or {})
+        attachment_ids_to_bind: list[UUID] = []
+        if self._form_service is not None:
+            builtin_values: dict[str, Any] = {
+                "visitor_full_name": visitor_full_name,
+                "visitor_phone": payload.visitor_phone,
+                "locality_summary": locality_summary,
+                "assigned_zone": payload.assigned_zone.value,
+                "granular_subzones": ",".join(payload.granular_subzones),
+                "host_identity_id": str(host.id),
+                "host_quarter_or_unit": payload.host_quarter_or_unit,
+                "escort_identity_id": (
+                    str(payload.escort_identity_id)
+                    if payload.escort_identity_id is not None
+                    else None
+                ),
+                "purpose_of_visit": payload.purpose_of_visit,
+                "checked_in_gate_id": payload.checked_in_gate_id,
+                "rfid_card_number": payload.rfid_card_number,
+            }
+            try:
+                (
+                    tpl,
+                    validated_meta,
+                    attachment_ids_to_bind,
+                ) = await self._form_service.validate_submission(
+                    session,
+                    base_target=FormTargetScope.VISITOR_PASS,
+                    template_key=payload.form_template_key,
+                    builtin_values=builtin_values,
+                    custom_metadata=validated_meta,
+                    skip_binary_custom_fields=skip_binary_custom_fields,
+                )
+            except FormTemplateValidationError as exc:
+                raise VisitorValidationError(str(exc)) from exc
+            form_template_key = tpl.template_key
+
         visitor_photo_encrypted = (
             self._vault.encrypt_str(photo_b64, aad_context=f"visitor_photo:{pass_id}")
             if photo_b64 is not None
@@ -584,20 +643,30 @@ class VisitorService:
             assigned_zone=payload.assigned_zone,
             granular_subzones=list(payload.granular_subzones),
             host_identity_id=host.id,
-            host_quarter_or_unit=payload.host_quarter_or_unit,
+            host_quarter_or_unit=resolved_host_quarter,
             escort_identity_id=escort.id if escort is not None else None,
             rfid_card_number=assigned_card.card_number if assigned_card is not None else None,
-            purpose_of_visit=payload.purpose_of_visit,
+            purpose_of_visit=resolved_purpose,
             checked_in_gate_id=payload.checked_in_gate_id,
             valid_from=valid_from_utc,
             valid_until=valid_until_utc,
             status=VisitorPassStatus.CHECKED_IN_ACTIVE,
             created_approver_stamp=stamp_dict,
+            form_template_key=form_template_key,
+            custom_metadata=scrub_value(validated_meta),
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(visitor_pass)
         await session.flush()
+
+        if self._form_service is not None and attachment_ids_to_bind:
+            await self._form_service.bind_attachments_to_entity(
+                session,
+                attachment_ids=attachment_ids_to_bind,
+                target_scope=FormTargetScope.VISITOR_PASS,
+                entity_id=visitor_pass.id,
+            )
 
         lineage = ApprovalLineageSummary(
             created_approval=approver_stamp,
@@ -934,4 +1003,196 @@ class VisitorService:
             subject_new_status=subject_new_status,
             subject_status_reason=subject_status_reason,
             edge_directives=edge_directives,
+        )
+
+    async def list_breathalyzer_checks(
+        self,
+        session: AsyncSession,
+        *,
+        gate_id: str | None = None,
+        result: BreathalyzerResult | None = None,
+        analyzer_serial_no: str | None = None,
+        auto_suspended_only: bool = False,
+        search: str | None = None,
+        checked_from: datetime | None = None,
+        checked_to: datetime | None = None,
+        limit: int = 100,
+        offset: int = 0,
+    ) -> BreathalyzerRegisterResponse:
+        """List Breathalyzer register rows enriched with subject metadata and KPI totals."""
+        stmt = select(BreathalyzerCheck).order_by(BreathalyzerCheck.checked_at.desc())
+        if gate_id and gate_id.strip():
+            stmt = stmt.where(BreathalyzerCheck.gate_id == gate_id.strip().upper())
+        if result is not None:
+            stmt = stmt.where(BreathalyzerCheck.result == result)
+        if analyzer_serial_no and analyzer_serial_no.strip():
+            stmt = stmt.where(
+                BreathalyzerCheck.analyzer_serial_no == analyzer_serial_no.strip().upper()
+            )
+        if auto_suspended_only:
+            stmt = stmt.where(BreathalyzerCheck.auto_suspended_access.is_(True))
+        if checked_from is not None:
+            stmt = stmt.where(BreathalyzerCheck.checked_at >= _ensure_aware_utc(checked_from))
+        if checked_to is not None:
+            stmt = stmt.where(BreathalyzerCheck.checked_at <= _ensure_aware_utc(checked_to))
+
+        rows = list((await session.execute(stmt)).scalars().all())
+
+        identity_ids = {
+            row.subject_identity_id for row in rows if row.subject_identity_id is not None
+        }
+        visitor_ids = {
+            row.subject_visitor_pass_id for row in rows if row.subject_visitor_pass_id is not None
+        }
+
+        identities_by_id: dict[UUID, IdentityProfile] = {}
+        if identity_ids:
+            id_rows = (
+                (
+                    await session.execute(
+                        select(IdentityProfile).where(IdentityProfile.id.in_(identity_ids))
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            identities_by_id = {rec.id: rec for rec in id_rows}
+
+        visitors_by_id: dict[UUID, VisitorPass] = {}
+        if visitor_ids:
+            vp_rows = (
+                (await session.execute(select(VisitorPass).where(VisitorPass.id.in_(visitor_ids))))
+                .scalars()
+                .all()
+            )
+            visitors_by_id = {rec.id: rec for rec in vp_rows}
+
+        search_norm = search.strip().lower() if search and search.strip() else None
+        enriched_all: list[BreathalyzerCheckLogItem] = []
+
+        for row in rows:
+            identity = (
+                identities_by_id.get(row.subject_identity_id)
+                if row.subject_identity_id is not None
+                else None
+            )
+            visitor = (
+                visitors_by_id.get(row.subject_visitor_pass_id)
+                if row.subject_visitor_pass_id is not None
+                else None
+            )
+
+            if identity is not None:
+                subject_kind: Any = "IDENTITY"
+                subject_code = identity.display_pass_code
+                subject_name = identity.full_name
+                subject_rank = identity.rank_or_title
+                subject_cat = identity.category.value
+                subject_status = identity.status.value
+            elif visitor is not None:
+                subject_kind = "VISITOR_PASS"
+                subject_code = visitor.pass_number
+                subject_name = visitor.visitor_full_name
+                subject_rank = None
+                subject_cat = visitor.assigned_zone.value
+                subject_status = visitor.status.value
+            else:
+                subject_kind = "IDENTITY" if row.subject_identity_id else "VISITOR_PASS"
+                subject_code = str(row.subject_identity_id or row.subject_visitor_pass_id or row.id)
+                subject_name = "Unknown Subject"
+                subject_rank = None
+                subject_cat = "UNKNOWN"
+                subject_status = None
+
+            if search_norm is not None:
+                haystack = " ".join(
+                    [
+                        subject_code,
+                        subject_name,
+                        subject_rank or "",
+                        subject_cat,
+                        row.analyzer_serial_no,
+                        row.gate_id,
+                        row.device_serial or "",
+                        row.conducted_by_service_no,
+                        row.notes or "",
+                        row.result.value,
+                    ]
+                ).lower()
+                if search_norm not in haystack:
+                    continue
+
+            enriched_all.append(
+                BreathalyzerCheckLogItem(
+                    id=row.id,
+                    checked_at=_ensure_aware_utc(row.checked_at),
+                    gate_id=row.gate_id,
+                    device_serial=row.device_serial,
+                    analyzer_serial_no=row.analyzer_serial_no,
+                    subject_kind=subject_kind,
+                    subject_identity_id=row.subject_identity_id,
+                    subject_visitor_pass_id=row.subject_visitor_pass_id,
+                    subject_code=subject_code,
+                    subject_name=subject_name,
+                    subject_rank_or_title=subject_rank,
+                    subject_category_or_zone=subject_cat,
+                    subject_current_status=subject_status,
+                    bac_mg_per_100ml=row.bac_mg_per_100ml,
+                    result=row.result,
+                    auto_suspended_access=row.auto_suspended_access,
+                    conducted_by_service_no=row.conducted_by_service_no,
+                    notes=row.notes,
+                )
+            )
+
+        pass_count = 0
+        fail_positive_count = 0
+        refused_count = 0
+        auto_suspended_count = 0
+        highest_bac = 0.0
+        analyzers: set[str] = set()
+        gate_buckets: dict[str, dict[str, int]] = {}
+
+        for item in enriched_all:
+            analyzers.add(item.analyzer_serial_no)
+            if item.bac_mg_per_100ml > highest_bac:
+                highest_bac = item.bac_mg_per_100ml
+            if item.auto_suspended_access:
+                auto_suspended_count += 1
+            bucket = gate_buckets.setdefault(
+                item.gate_id,
+                {"total": 0, "pass": 0, "fail": 0, "refused": 0},
+            )
+            bucket["total"] += 1
+            if item.result is BreathalyzerResult.PASS_ZERO_BAC:
+                pass_count += 1
+                bucket["pass"] += 1
+            elif item.result is BreathalyzerResult.FAIL_POSITIVE_BAC:
+                fail_positive_count += 1
+                bucket["fail"] += 1
+            elif item.result is BreathalyzerResult.REFUSED_TEST:
+                refused_count += 1
+                bucket["refused"] += 1
+
+        by_gate = [
+            BreathalyzerGateSummary(
+                gate_id=g_id,
+                total_checks=counts["total"],
+                pass_count=counts["pass"],
+                fail_positive_count=counts["fail"],
+                refused_count=counts["refused"],
+            )
+            for g_id, counts in sorted(gate_buckets.items())
+        ]
+
+        return BreathalyzerRegisterResponse(
+            items=enriched_all[offset : offset + limit],
+            total_count=len(enriched_all),
+            pass_count=pass_count,
+            fail_positive_count=fail_positive_count,
+            refused_count=refused_count,
+            auto_suspended_count=auto_suspended_count,
+            highest_bac_observed=round(highest_bac, 3),
+            known_analyzer_serials=sorted(analyzers),
+            by_gate=by_gate,
         )

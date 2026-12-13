@@ -44,9 +44,12 @@ import {
   type DeviceResponse,
   type EdgeHardwareDeviceState,
   type EdgeHardwareLiveEvent,
+  type FormTemplateResponse,
   type LocalQrDecodeResponse,
   type OperatorMeResponse,
   type ParsedOfflineVisitorDemographics,
+  type RecentFrtPunchesResponse,
+  type RecentFrtPunchItem,
   type RfidCardColorBatch,
   type RfidCardResponse,
   type RfidPoolSeedResponse,
@@ -57,7 +60,12 @@ import {
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import {
+  DynamicCustomSections,
+  SchemaAdaptableField,
+} from "../components/DynamicFormFields";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import {
   PrinterIcon,
@@ -75,11 +83,21 @@ import {
   SECURITY_ZONE_META,
   VISITOR_STATUS_LABELS,
 } from "../utils/humanLabels";
+import {
+  collectDefaultCustomValues,
+  getBuiltinFieldLabel,
+  getBuiltinFieldPlaceholder,
+  isBuiltinFieldRequired,
+  isBuiltinFieldVisible,
+  sanitizeCustomMetadataForSubmit,
+  validateSchemaCustomFields,
+} from "../utils/formTemplates";
 
 interface VisitorRfidAndBaTabProps {
   me: OperatorMeResponse;
   token: string;
   activePolicy: StationPolicyPayload | null;
+  formTemplates?: FormTemplateResponse[];
   refreshSignal?: number;
   onInspectEntity?: (entity: InspectedEntity) => void;
 }
@@ -145,11 +163,15 @@ export function VisitorRfidAndBaTab({
   me,
   token,
   activePolicy,
+  formTemplates,
   refreshSignal = 0,
   onInspectEntity,
 }: VisitorRfidAndBaTabProps) {
   const [workspaceTab, setWorkspaceTab] =
     useState<VisitorWorkspaceTab>("VISITOR_DESK");
+  const [fetchedFormTemplates, setFetchedFormTemplates] = useState<FormTemplateResponse[]>([]);
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState<string>("VISITOR_PASS");
+  const [customValues, setCustomValues] = useState<Record<string, unknown>>({});
 
   const [rfidCards, setRfidCards] = useState<RfidCardResponse[]>([]);
   const [visitorPasses, setVisitorPasses] = useState<VisitorPassResponse[]>([]);
@@ -205,6 +227,7 @@ export function VisitorRfidAndBaTab({
   const [adbStatus, setAdbStatus] =
     useState<AdbBreathalyzerStatusResponse | null>(null);
   const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
+  const [recentPunches, setRecentPunches] = useState<RecentFrtPunchItem[]>([]);
 
   const escortRequiredZones = useMemo(
     () => activePolicy?.visitor_escort_zones ?? ["TECHNICAL_RED"],
@@ -212,10 +235,59 @@ export function VisitorRfidAndBaTab({
   );
   const requiresEscort = escortRequiredZones.includes(assignedZone);
 
+  const effectiveTemplates = useMemo(
+    () => (formTemplates !== undefined ? formTemplates : fetchedFormTemplates),
+    [formTemplates, fetchedFormTemplates]
+  );
+
+  const visitorTemplates = useMemo(
+    () =>
+      effectiveTemplates.filter(
+        (t) => t.is_active && t.base_target === "VISITOR_PASS"
+      ),
+    [effectiveTemplates]
+  );
+
+  const activeVisitorTemplate = useMemo<FormTemplateResponse | null>(() => {
+    if (visitorTemplates.length === 0) return null;
+    return (
+      visitorTemplates.find((t) => t.template_key === selectedTemplateKey) ??
+      visitorTemplates[0] ??
+      null
+    );
+  }, [visitorTemplates, selectedTemplateKey]);
+
+  const activeSchema = activeVisitorTemplate?.schema_payload ?? null;
+
+  useEffect(() => {
+    if (formTemplates !== undefined) return;
+    let active = true;
+    apiRequest<FormTemplateResponse[]>("/api/v1/forms/templates", {
+      token,
+      params: { active_only: true },
+    })
+      .then((rows) => {
+        if (active && Array.isArray(rows)) {
+          setFetchedFormTemplates(rows);
+        }
+      })
+      .catch(() => {
+        // Fallback smoothly in standalone unit tests
+      });
+    return () => {
+      active = false;
+    };
+  }, [formTemplates, token, refreshSignal]);
+
+  useEffect(() => {
+    if (!activeSchema) return;
+    setCustomValues((prev) => collectDefaultCustomValues(activeSchema, prev));
+  }, [activeSchema]);
+
   const loadAll = useCallback(async () => {
     setLoadingLists(true);
     try {
-      const [cards, passes, devs, hw] = await Promise.all([
+      const [cards, passes, devs, hw, punchesResp] = await Promise.all([
         apiRequest<RfidCardResponse[]>("/api/v1/visitors/rfid-cards", {
           token,
         }).catch(() => []),
@@ -225,11 +297,19 @@ export function VisitorRfidAndBaTab({
         }).catch(() => []),
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
         fetchEdgeHardwareCapabilities(token),
+        apiRequest<RecentFrtPunchesResponse>(
+          "/api/v1/edge-sync/recent-punches",
+          {
+            token,
+            params: { limit: 10 },
+          }
+        ).catch(() => ({ items: [], server_time_utc: "" })),
       ]);
       setRfidCards(cards);
       setVisitorPasses(passes);
       setDevices(devs);
       setEdgeHw(hw);
+      setRecentPunches(punchesResp.items ?? []);
       if (hw?.capabilities.adb_ba_enabled) {
         try {
           const baStatus =
@@ -454,20 +534,71 @@ export function VisitorRfidAndBaTab({
       );
       return;
     }
-    if (!hostIdentityId.trim() || !hostQuarterOrUnit.trim()) {
+    if (
+      isBuiltinFieldRequired(activeSchema, "visitor_phone", false) &&
+      !visitorPhone.trim()
+    ) {
+      setErrorMsg(
+        `Form field "${getBuiltinFieldLabel(activeSchema, "visitor_phone", "Visitor Mobile")}" is mandatory.`
+      );
+      return;
+    }
+    if (
+      isBuiltinFieldRequired(activeSchema, "locality_summary", false) &&
+      !localitySummary.trim()
+    ) {
+      setErrorMsg(
+        `Form field "${getBuiltinFieldLabel(activeSchema, "locality_summary", "City / Locality Summary")}" is mandatory.`
+      );
+      return;
+    }
+    const hostQuarterVisible = isBuiltinFieldVisible(
+      activeSchema,
+      "host_quarter_or_unit",
+      true
+    );
+    if (
+      !hostIdentityId.trim() ||
+      (hostQuarterVisible &&
+        isBuiltinFieldRequired(activeSchema, "host_quarter_or_unit", true) &&
+        !hostQuarterOrUnit.trim())
+    ) {
       setErrorMsg(
         "Host Identity UUID and Host Quarter / Unit are required before issuing a visitor pass."
       );
       return;
     }
-    if (requiresEscort && !escortIdentityId.trim()) {
+    if (
+      (requiresEscort ||
+        isBuiltinFieldRequired(activeSchema, "escort_identity_id", false)) &&
+      !escortIdentityId.trim()
+    ) {
       setErrorMsg(
         `Mandatory Escort Required: ${SECURITY_ZONE_META[assignedZone].label} requires linking an authorised Escort Identity UUID.`
       );
       return;
     }
-    if (!purposeOfVisit.trim()) {
+    if (
+      isBuiltinFieldVisible(activeSchema, "purpose_of_visit", true) &&
+      isBuiltinFieldRequired(activeSchema, "purpose_of_visit", true) &&
+      !purposeOfVisit.trim()
+    ) {
       setErrorMsg("Enter a brief Purpose of Visit.");
+      return;
+    }
+    if (
+      isBuiltinFieldVisible(activeSchema, "rfid_card_number", true) &&
+      isBuiltinFieldRequired(activeSchema, "rfid_card_number", false) &&
+      selectedRfidCard === null
+    ) {
+      setErrorMsg(
+        `Form field "${getBuiltinFieldLabel(activeSchema, "rfid_card_number", "Physical RFID Card #")}" is mandatory.`
+      );
+      return;
+    }
+    const customErr = validateSchemaCustomFields(activeSchema, customValues);
+    if (customErr) {
+      setErrorMsg(customErr);
       return;
     }
     setPendingBioKind("ISSUE_VISITOR_PASS");
@@ -482,6 +613,7 @@ export function VisitorRfidAndBaTab({
 
     try {
       if (pendingBioKind === "ISSUE_VISITOR_PASS") {
+        const cleanedCustom = sanitizeCustomMetadataForSubmit(activeSchema, customValues);
         const created = await apiRequest<VisitorPassResponse>(
           "/api/v1/visitors/passes",
           {
@@ -491,18 +623,30 @@ export function VisitorRfidAndBaTab({
             body: {
               offline_qr_payload: offlineQrPayload.trim() || null,
               visitor_full_name: visitorFullName.trim() || null,
-              visitor_phone: visitorPhone.trim() || null,
-              locality_summary: localitySummary.trim() || null,
+              visitor_phone: isBuiltinFieldVisible(activeSchema, "visitor_phone", true)
+                ? visitorPhone.trim() || null
+                : null,
+              locality_summary: isBuiltinFieldVisible(activeSchema, "locality_summary", true)
+                ? localitySummary.trim() || null
+                : null,
               id_verification_source: parsedQr ? "OFFLINE_QR_SCAN" : "MANUAL_GOVT_ID",
               visitor_photo_b64: parsedQr?.embedded_photo_b64 ?? null,
               assigned_zone: assignedZone,
-              granular_subzones: selectedSubzones,
+              granular_subzones: isBuiltinFieldVisible(
+                activeSchema,
+                "granular_subzones",
+                true
+              )
+                ? selectedSubzones
+                : [],
               host_identity_id: hostIdentityId.trim(),
-              host_quarter_or_unit: hostQuarterOrUnit.trim(),
+              host_quarter_or_unit: hostQuarterOrUnit.trim() || "Station Host",
               escort_identity_id: escortIdentityId.trim() || null,
               rfid_card_number: selectedRfidCard,
-              purpose_of_visit: purposeOfVisit.trim(),
+              purpose_of_visit: purposeOfVisit.trim() || "Official / Domestic Visit",
               checked_in_gate_id: checkedInGate,
+              form_template_key: activeVisitorTemplate?.template_key ?? null,
+              custom_metadata: cleanedCustom,
             },
           }
         );
@@ -519,6 +663,7 @@ export function VisitorRfidAndBaTab({
         setVisitorPhone("");
         setLocalitySummary("");
         setSelectedRfidCard(null);
+        setCustomValues({});
         void loadAll();
         return;
       }
@@ -572,6 +717,47 @@ export function VisitorRfidAndBaTab({
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Visitor checkout failed"));
     }
+  }
+
+  async function handleSelectRecentPunchForBa(punch: RecentFrtPunchItem) {
+    if (!punch.identity_id) {
+      setErrorMsg("Selected FRT punch does not resolve to an enrolled identity.");
+      return;
+    }
+    setErrorMsg(null);
+    setWarningMsg(null);
+    setBaSubjectKind("IDENTITY");
+    setBaIdentityId(punch.identity_id);
+    if (STATION_GATES.includes(punch.gate_id as (typeof STATION_GATES)[number])) {
+      setBaGateId(punch.gate_id);
+    }
+    if (edgeHw?.capabilities.adb_ba_enabled) {
+      try {
+        const armResp = await edgeHardwareRequest<{ speech_text: string }>(
+          edgeHw.baseUrl,
+          "/api/v1/edge/hardware/ba/arm",
+          {
+            method: "POST",
+            token,
+            body: {
+              identity_id: punch.identity_id,
+              employee_id: punch.employee_id,
+              employee_name: punch.rank_or_title
+                ? `${punch.rank_or_title} ${punch.full_name}`
+                : punch.full_name,
+              gate_id: punch.gate_id,
+            },
+          }
+        );
+        setStatusMsg(armResp.speech_text);
+        return;
+      } catch {
+        // Fallback to local selection without aborting
+      }
+    }
+    setStatusMsg(
+      `Selected recent FRT user ${punch.full_name} (${punch.display_pass_code}) for BA check.`
+    );
   }
 
   async function handleRefreshAdbBaStatus() {
@@ -752,6 +938,12 @@ export function VisitorRfidAndBaTab({
             isLoading={loadingLists}
             onClick={() => void loadAll()}
           />
+          <ExcelTemplateToolbar
+            templateKey={activeVisitorTemplate?.template_key ?? "VISITOR_PASS"}
+            templateTitle={activeVisitorTemplate?.title ?? "Visitor Pass Desk"}
+            token={token}
+            onImportCompleted={loadAll}
+          />
         </HStack>
       </HStack>
 
@@ -771,8 +963,31 @@ export function VisitorRfidAndBaTab({
               <Card padding={4}>
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={1.5}>
-                    <Heading level={3}>1. Offline ID / QR Reception</Heading>
-                    <HStack gap={1}>
+                    <VStack gap={0.5}>
+                      <Heading level={3}>
+                        {activeVisitorTemplate && activeVisitorTemplate.version_no > 1
+                          ? activeVisitorTemplate.title
+                          : "1. Offline ID / QR Reception"}
+                      </Heading>
+                      {activeVisitorTemplate && (
+                        <Text type="supporting" color="secondary">
+                          {activeVisitorTemplate.form_type_label}
+                        </Text>
+                      )}
+                    </VStack>
+                    <HStack gap={1} vAlign="center" wrap="wrap">
+                      {visitorTemplates.length > 1 && (
+                        <Selector
+                          placement="below"
+                          label="Visitor Form Variant"
+                          value={activeVisitorTemplate?.template_key ?? "VISITOR_PASS"}
+                          onChange={(v) => v && setSelectedTemplateKey(v)}
+                          options={visitorTemplates.map((t) => ({
+                            label: t.title,
+                            value: t.template_key,
+                          }))}
+                        />
+                      )}
                       {edgeHw?.capabilities.qr_reader_enabled && (
                         <Badge
                           label={`Local PC RAM (${edgeHw.capabilities.workstation_code})`}
@@ -814,31 +1029,45 @@ export function VisitorRfidAndBaTab({
 
                   <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
                     <TextInput
-                      label="Visitor Full Name"
+                      label={getBuiltinFieldLabel(
+                        activeSchema,
+                        "visitor_full_name",
+                        "Visitor Full Name"
+                      )}
                       value={visitorFullName}
                       onChange={setVisitorFullName}
                       isRequired={!offlineQrPayload.trim()}
-                      placeholder="Full name"
+                      placeholder={
+                        getBuiltinFieldPlaceholder(
+                          activeSchema,
+                          "visitor_full_name",
+                          "Full name"
+                        ) ?? "Full name"
+                      }
                     />
-                    <TextInput
-                      label="Visitor Mobile"
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="visitor_phone"
+                      fallbackLabel="Visitor Mobile"
+                      fallbackPlaceholder="10-digit mobile"
                       value={visitorPhone}
                       onChange={setVisitorPhone}
-                      isOptional
-                      placeholder="10-digit mobile"
                     />
-                    <TextInput
-                      label="City / Locality Summary"
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="locality_summary"
+                      fallbackLabel="City / Locality Summary"
+                      fallbackPlaceholder="e.g., Sulur, Coimbatore"
                       value={localitySummary}
                       onChange={setLocalitySummary}
-                      isOptional
-                      placeholder="e.g., Sulur, Coimbatore"
                     />
-                    <TextInput
-                      label="Purpose of Visit"
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="purpose_of_visit"
+                      fallbackLabel="Purpose of Visit"
+                      fallbackRequired
                       value={purposeOfVisit}
                       onChange={setPurposeOfVisit}
-                      isRequired
                     />
                   </Grid>
                 </VStack>
@@ -882,34 +1111,44 @@ export function VisitorRfidAndBaTab({
                     />
                   )}
 
-                  <VStack gap={1}>
-                    <Text type="supporting" weight="semibold">
-                      Granular Enclave Subzones
-                    </Text>
-                    <HStack gap={1.5} wrap="wrap">
-                      {SUBZONES.map((sz) => {
-                        const active = selectedSubzones.includes(sz.code);
-                        return (
-                          <ToggleButton
-                            key={sz.code}
-                            label={sz.label}
-                            isPressed={active}
-                            size="sm"
-                            onPressedChange={(sel) =>
-                              setSelectedSubzones((prev) =>
-                                sel
-                                  ? [...new Set([...prev, sz.code])]
-                                  : prev.filter((item) => item !== sz.code)
-                              )
-                            }
-                          />
-                        );
-                      })}
-                    </HStack>
-                  </VStack>
+                  {isBuiltinFieldVisible(activeSchema, "granular_subzones", true) && (
+                    <VStack gap={1}>
+                      <Text type="supporting" weight="semibold">
+                        {getBuiltinFieldLabel(
+                          activeSchema,
+                          "granular_subzones",
+                          "Granular Enclave Subzones"
+                        )}
+                      </Text>
+                      <HStack gap={1.5} wrap="wrap">
+                        {SUBZONES.map((sz) => {
+                          const active = selectedSubzones.includes(sz.code);
+                          return (
+                            <ToggleButton
+                              key={sz.code}
+                              label={sz.label}
+                              isPressed={active}
+                              size="sm"
+                              onPressedChange={(sel) =>
+                                setSelectedSubzones((prev) =>
+                                  sel
+                                    ? [...new Set([...prev, sz.code])]
+                                    : prev.filter((item) => item !== sz.code)
+                                )
+                              }
+                            />
+                          );
+                        })}
+                      </HStack>
+                    </VStack>
+                  )}
 
                   <IdentityPickerField
-                    label="Host Identity UUID"
+                    label={getBuiltinFieldLabel(
+                      activeSchema,
+                      "host_identity_id",
+                      "Host Identity UUID"
+                    )}
                     value={hostIdentityId}
                     onChange={(idVal, picked) => {
                       setHostIdentityId(idVal);
@@ -926,15 +1165,37 @@ export function VisitorRfidAndBaTab({
                   />
 
                   <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
-                    <TextInput
-                      label="Host Quarter or Unit"
-                      value={hostQuarterOrUnit}
-                      onChange={setHostQuarterOrUnit}
-                      isRequired
-                      placeholder="e.g., Qtr 14-B or 43 Wing Ops"
-                    />
+                    {isBuiltinFieldVisible(activeSchema, "host_quarter_or_unit", true) && (
+                      <TextInput
+                        label={getBuiltinFieldLabel(
+                          activeSchema,
+                          "host_quarter_or_unit",
+                          "Host Quarter or Unit"
+                        )}
+                        value={hostQuarterOrUnit}
+                        onChange={setHostQuarterOrUnit}
+                        isRequired={isBuiltinFieldRequired(
+                          activeSchema,
+                          "host_quarter_or_unit",
+                          true
+                        )}
+                        isOptional={
+                          !isBuiltinFieldRequired(
+                            activeSchema,
+                            "host_quarter_or_unit",
+                            true
+                          )
+                        }
+                        placeholder="e.g., Qtr 14-B or 43 Wing Ops"
+                      />
+                    )}
                     <Selector
-                      label="Check-In Gate Corridor"
+                      placement="below"
+                      label={getBuiltinFieldLabel(
+                        activeSchema,
+                        "checked_in_gate_id",
+                        "Check-In Gate Corridor"
+                      )}
                       value={checkedInGate}
                       onChange={setCheckedInGate}
                       options={STATION_GATES.map((g) => ({
@@ -944,17 +1205,40 @@ export function VisitorRfidAndBaTab({
                     />
                   </Grid>
 
-                  <IdentityPickerField
-                    label={
-                      requiresEscort
-                        ? "Mandatory Authorised Escort Identity UUID"
-                        : "Escort Identity UUID"
+                  {(requiresEscort ||
+                    isBuiltinFieldVisible(activeSchema, "escort_identity_id", true)) && (
+                    <IdentityPickerField
+                      label={
+                        requiresEscort
+                          ? "Mandatory Authorised Escort Identity UUID"
+                          : getBuiltinFieldLabel(
+                              activeSchema,
+                              "escort_identity_id",
+                              "Escort Identity UUID"
+                            )
+                      }
+                      value={escortIdentityId}
+                      onChange={(idVal) => setEscortIdentityId(idVal)}
+                      token={token}
+                      isRequired={
+                        requiresEscort ||
+                        isBuiltinFieldRequired(activeSchema, "escort_identity_id", false)
+                      }
+                      isOptional={
+                        !requiresEscort &&
+                        !isBuiltinFieldRequired(activeSchema, "escort_identity_id", false)
+                      }
+                    />
+                  )}
+
+                  <DynamicCustomSections
+                    schema={activeSchema}
+                    values={customValues}
+                    onChangeValue={(fieldKey, nextVal) =>
+                      setCustomValues((prev) => ({ ...prev, [fieldKey]: nextVal }))
                     }
-                    value={escortIdentityId}
-                    onChange={(idVal) => setEscortIdentityId(idVal)}
                     token={token}
-                    isRequired={requiresEscort}
-                    isOptional={!requiresEscort}
+                    targetScope="VISITOR_PASS"
                   />
                 </VStack>
               </Card>
@@ -1144,9 +1428,14 @@ export function VisitorRfidAndBaTab({
                           </div>
                         )}
                         <div>
-                          <strong>Valid IST:</strong>{" "}
-                          {printablePass.printable_pass_summary.valid_from_ist} →{" "}
-                          {printablePass.printable_pass_summary.valid_until_ist}
+                          <strong>Valid IST (24H):</strong>{" "}
+                          {formatIstTimestamp(
+                            printablePass.printable_pass_summary.valid_from_ist
+                          )}{" "}
+                          →{" "}
+                          {formatIstTimestamp(
+                            printablePass.printable_pass_summary.valid_until_ist
+                          )}
                         </div>
                         <div style={{ fontSize: "0.78rem", opacity: 0.85 }}>
                           <strong>Sealed By:</strong>{" "}
@@ -1328,7 +1617,7 @@ export function VisitorRfidAndBaTab({
                       </Text>
                       <Text type="supporting" color="secondary">
                         {adbStatus?.device_model
-                          ? `Device ${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})`
+                          ? `Device ${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})${adbStatus.battery_level !== null && adbStatus.battery_level !== undefined ? ` · Battery ${adbStatus.battery_level}%` : ""}`
                           : "Pull latest BAC measurement directly over wired USB ADB and enforce gate rules"}
                       </Text>
                     </VStack>
@@ -1343,8 +1632,52 @@ export function VisitorRfidAndBaTab({
                 </Card>
               )}
 
+              <Card padding={3} variant="muted">
+                <VStack gap={2}>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <Text weight="semibold">
+                      Recently Punched FRT Users ({recentPunches.length})
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Reload Punches"
+                      onClick={() => void loadAll()}
+                    />
+                  </HStack>
+                  {recentPunches.length === 0 ? (
+                    <Text type="supporting" color="secondary">
+                      No FRT gate punches recorded yet. As soon as a user scans at FRT #1 or FRT #2, they appear here and on the SC806 BA screen.
+                    </Text>
+                  ) : (
+                    <HStack gap={1.5} wrap="wrap">
+                      {recentPunches.slice(0, 6).map((punch) => {
+                        const selected =
+                          baSubjectKind === "IDENTITY" &&
+                          baIdentityId === punch.identity_id;
+                        const label = punch.rank_or_title
+                          ? `${punch.rank_or_title} ${punch.full_name}`
+                          : punch.full_name;
+                        return (
+                          <Button
+                            key={punch.tx_id}
+                            size="sm"
+                            variant={selected ? "primary" : "secondary"}
+                            label={`${label} (${punch.display_pass_code} · ${humanGateLabel(punch.gate_id)})`}
+                            onClick={() =>
+                              void handleSelectRecentPunchForBa(punch)
+                            }
+                          />
+                        );
+                      })}
+                    </HStack>
+                  )}
+                </VStack>
+              </Card>
+
               <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
                 <Selector
+                  placement="below"
                   label="Gate Location"
                   value={baGateId}
                   onChange={setBaGateId}
@@ -1387,6 +1720,7 @@ export function VisitorRfidAndBaTab({
                 />
               ) : (
                 <Selector
+                  placement="below"
                   label="Active Visitor Pass"
                   value={baVisitorPassId}
                   onChange={setBaVisitorPassId}
@@ -1477,6 +1811,7 @@ export function VisitorRfidAndBaTab({
 
               <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
                 <Selector
+                  placement="below"
                   label="Target FRT Reader Serial"
                   value={overrideDeviceSerial}
                   onChange={setOverrideDeviceSerial}
@@ -1486,10 +1821,11 @@ export function VisitorRfidAndBaTab({
                           label: `${d.serial_number} (${humanGateLabel(d.gate_id)})`,
                           value: d.serial_number,
                         }))
-                      : [{ label: "ESSL-SULUR-001", value: "ESSL-SULUR-001" }]
+                      : [{ label: "No FRT terminals registered yet", value: "" }]
                   }
                 />
                 <Selector
+                  placement="below"
                   label="Forced Direction"
                   value={overrideDirection}
                   onChange={(v) => setOverrideDirection(v as "IN" | "OUT")}
@@ -1532,11 +1868,7 @@ export function VisitorRfidAndBaTab({
             ? `Override 60s Cooldown (${overrideDirection}) on ${overrideDeviceSerial}`
             : `Issue Visitor Pass (${SECURITY_ZONE_META[assignedZone].label})`
         }
-        expectedAction={
-          pendingBioKind === "COOLDOWN_OVERRIDE"
-            ? "SENTRY_COOLDOWN_OVERRIDE"
-            : "VISITOR_PASS_ISSUE"
-        }
+        expectedAction="PASS_APPROVAL"
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometric}

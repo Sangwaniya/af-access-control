@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, date, datetime, timedelta
-from typing import Any
+from datetime import UTC, date, datetime, time, timedelta
+from typing import Any, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -22,6 +22,11 @@ from core_server.models.identity import (
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
 from core_server.services.dual_id_allocator import DualIdAllocator
+from core_server.services.form_template_service import (
+    FormTemplateService,
+    FormTemplateValidationError,
+    target_scope_for_module,
+)
 from core_server.services.policy_governance_service import (
     PolicyGovernanceService,
     PolicyValidationError,
@@ -55,6 +60,8 @@ from shared_contracts.schemas import (
     IdentityDetailResponse,
     IdentityEnrollRequest,
     IdentityRenewRequest,
+    IdentityUpdateRequest,
+    LinkSpouseRequest,
     MasterPersonnelEnrollRequest,
     SchoolEnrollRequest,
     SchoolEnrollResponse,
@@ -62,6 +69,7 @@ from shared_contracts.schemas import (
     SchoolVeteranEnrollRequest,
     SponsorSummaryView,
     StationPolicyPayload,
+    parse_time_24h_to_time,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -117,9 +125,37 @@ def _identity_snapshot(identity: IdentityProfile) -> dict[str, Any]:
         "status": identity.status.value,
         "full_name": identity.full_name,
         "valid_from": identity.valid_from.isoformat(),
+        "valid_from_time": (
+            identity.valid_from_time.strftime("%H:%M")
+            if getattr(identity, "valid_from_time", None) is not None
+            else "00:00"
+        ),
         "valid_until": identity.valid_until.isoformat(),
+        "valid_until_time": (
+            identity.valid_until_time.strftime("%H:%M")
+            if getattr(identity, "valid_until_time", None) is not None
+            else "23:59"
+        ),
         "presence_state": identity.presence_state.value,
         "pv_status": identity.pv_status.value,
+    }
+
+
+def _identity_audit_state(identity: IdentityProfile) -> dict[str, Any]:
+    return {
+        **_identity_snapshot(identity),
+        "service_or_emp_no": identity.service_or_emp_no,
+        "rank_or_title": identity.rank_or_title,
+        "unit_or_org": identity.unit_or_org,
+        "trade_or_branch": identity.trade_or_branch,
+        "residency_type": identity.residency_type.value,
+        "quarter_or_address": identity.quarter_or_address,
+        "phone": identity.phone,
+        "rfid_card_no": identity.rfid_card_no,
+        "is_govt_employee": identity.is_govt_employee,
+        "gov_id_verified_offline": identity.gov_id_verified_offline,
+        "gov_id_type": identity.gov_id_type,
+        "pv_reference_no": identity.pv_reference_no,
     }
 
 
@@ -133,11 +169,13 @@ class IdentityService:
         audit_service: AuditService,
         tx_logger: TransactionLogger,
         policy_service: PolicyGovernanceService | None = None,
+        form_service: FormTemplateService | None = None,
     ) -> None:
         self._allocator = allocator
         self._audit_service = audit_service
         self._tx_logger = tx_logger
         self._policy_service = policy_service
+        self._form_service = form_service
 
     async def _enforce_policy_on_enrollment(
         self,
@@ -216,7 +254,24 @@ class IdentityService:
         self,
         session: AsyncSession,
         approver_stamp: ApproverStampRecord,
-    ) -> DeviceRecord:
+    ) -> DeviceRecord | None:
+        if approver_stamp.device_serial in {"BOOTSTRAP-PASSWORD", "EXCEL-BULK-IMPORT"}:
+            stmt_desk = (
+                select(DeviceRecord)
+                .where(
+                    DeviceRecord.is_enabled.is_(True),
+                    DeviceRecord.operational_mode.in_(
+                        [
+                            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                            DeviceOperationalMode.ENROLLMENT_DESK,
+                        ]
+                    ),
+                )
+                .order_by(DeviceRecord.created_at.asc())
+                .limit(1)
+            )
+            return (await session.execute(stmt_desk)).scalar_one_or_none()
+
         stmt = (
             select(DeviceRecord)
             .where(DeviceRecord.serial_number == approver_stamp.device_serial)
@@ -381,12 +436,17 @@ class IdentityService:
                 ]
                 service_no = payload.service_or_emp_no
             else:
-                if payload.service_or_emp_no is None:  # pragma: no cover - schema guarded
-                    raise IdentityValidationError("Top-level contractor requires service_or_emp_no")
-                code = self._allocator.build_contractor_top_pass_code(
-                    org_prefix=payload.org_prefix,
-                    code=payload.service_or_emp_no,
-                )
+                if payload.service_or_emp_no:
+                    code = self._allocator.build_contractor_top_pass_code(
+                        org_prefix=payload.org_prefix,
+                        code=payload.service_or_emp_no,
+                    )
+                else:
+                    code = await self._allocator.allocate_prefixed_non_serving_code(
+                        session,
+                        category=payload.category,
+                        org_prefix=payload.org_prefix,
+                    )
                 drafts = []
                 service_no = code
 
@@ -406,9 +466,15 @@ class IdentityService:
             raise TypeError(f"Unsupported enrollment payload type: {type(payload)!r}")
         if payload.category is StationCategory.EX_SERVICEMAN:
             raw_esm = payload.echs_or_ppo_no or payload.service_or_emp_no
-            if raw_esm is None:  # pragma: no cover - schema guarded
-                raise IdentityValidationError("EX_SERVICEMAN requires echs_or_ppo_no")
-            code = self._allocator.build_esm_pass_code(raw_esm)
+            if raw_esm:
+                code = self._allocator.build_esm_pass_code(raw_esm)
+            else:
+                code = await self._allocator.allocate_prefixed_non_serving_code(
+                    session,
+                    category=StationCategory.EX_SERVICEMAN,
+                    org_prefix="ESM",
+                )
+                raw_esm = code
             return _EnrollmentResolution(
                 display_pass_code=code,
                 service_or_emp_no=code,
@@ -628,12 +694,42 @@ class IdentityService:
             if identity.last_renewal_approver_stamp is not None
             else None
         )
+        dep_link_rows = (
+            await session.execute(
+                select(IdentitySponsorLink, IdentityProfile)
+                .join(IdentityProfile, IdentityProfile.id == IdentitySponsorLink.child_identity_id)
+                .where(
+                    IdentitySponsorLink.sponsor_identity_id == identity.id,
+                    IdentitySponsorLink.is_active.is_(True),
+                )
+                .order_by(IdentitySponsorLink.linked_at.desc())
+            )
+        ).all()
+        linked_dependents: list[SponsorSummaryView] = [
+            SponsorSummaryView(
+                link_id=link.id,
+                sponsor_identity_id=child.id,
+                sponsor_display_pass_code=child.display_pass_code,
+                sponsor_service_or_emp_no=child.service_or_emp_no,
+                sponsor_full_name=child.full_name,
+                sponsor_rank_or_title=child.rank_or_title,
+                sponsor_type=link.sponsor_type,
+                relationship_label=link.relationship_label,
+                quarter_no=link.quarter_no,
+                is_primary_sponsor=link.is_primary_sponsor,
+                is_active=link.is_active,
+                linked_at=_ensure_aware_utc(link.linked_at) or datetime.now(UTC),
+            )
+            for link, child in dep_link_rows
+        ]
+
         approval_lineage = ApprovalLineageSummary(
             created_approval=created_stamp,
             last_renewal_approval=renewal_stamp,
             sponsor_service_no=primary_sponsor_service,
             sponsor_full_name=primary_sponsor_name,
             active_sponsors=active_sponsors,
+            linked_dependents=linked_dependents,
         )
 
         gate_rows = (
@@ -714,13 +810,24 @@ class IdentityService:
             gov_id_verified_offline=identity.gov_id_verified_offline,
             gov_id_type=identity.gov_id_type,
             valid_from=identity.valid_from,
+            valid_from_time=(
+                identity.valid_from_time.strftime("%H:%M")
+                if getattr(identity, "valid_from_time", None) is not None
+                else "00:00"
+            ),
             valid_until=identity.valid_until,
+            valid_until_time=(
+                identity.valid_until_time.strftime("%H:%M")
+                if getattr(identity, "valid_until_time", None) is not None
+                else "23:59"
+            ),
             presence_state=identity.presence_state,
             last_accepted_punch_at=_ensure_aware_utc(identity.last_accepted_punch_at),
             last_gate_id=identity.last_gate_id,
             last_device_serial=identity.last_device_serial,
             enrolled_at_device_serial=identity.enrolled_at_device_serial,
             enrolled_at_device_name=identity.enrolled_at_device_name,
+            form_template_key=identity.form_template_key,
             custom_metadata=safe_metadata if isinstance(safe_metadata, dict) else {},
             approval_lineage=approval_lineage,
             gate_permissions=gate_views,
@@ -734,9 +841,14 @@ class IdentityService:
         session: AsyncSession,
         *,
         identity: IdentityProfile,
-        device: DeviceRecord,
+        device: DeviceRecord | None,
         approver_stamp: ApproverStampRecord,
     ) -> None:
+        if device is None or approver_stamp.device_serial in {
+            "BOOTSTRAP-PASSWORD",
+            "EXCEL-BULK-IMPORT",
+        }:
+            return
         is_pass_section = device.gate_id == "PASS_SECTION" or device.operational_mode in {
             DeviceOperationalMode.PASS_GATE_ENROLL_IN,
             DeviceOperationalMode.ENROLLMENT_DESK,
@@ -775,6 +887,8 @@ class IdentityService:
         payload: IdentityEnrollRequest,
         principal: OperatorPrincipal,
         approver_stamp: ApproverStampRecord,
+        skip_binary_custom_fields: bool = False,
+        commit: bool = True,
     ) -> IdentityDetailResponse:
         """Enroll an identity across any of the 5 modules with optional Pass Gate auto-IN."""
         resolved = await self._resolve_module_enrollment(session, payload)
@@ -791,6 +905,90 @@ class IdentityService:
             check_custom_fields=True,
             for_renewal=False,
         )
+        form_template_key: str | None = payload.form_template_key
+        attachment_ids_to_bind: list[UUID] = []
+        if self._form_service is not None:
+            builtin_values: dict[str, Any] = {
+                "category": payload.category.value,
+                "full_name": payload.full_name,
+                "service_or_emp_no": resolved.service_or_emp_no,
+                "rank_or_title": payload.rank_or_title,
+                "unit_or_org": payload.unit_or_org,
+                "trade_or_branch": payload.trade_or_branch,
+                "residency_type": payload.residency_type.value,
+                "quarter_or_address": payload.quarter_or_address,
+                "phone": payload.phone,
+                "rfid_card_no": payload.rfid_card_no,
+                "gov_id_verified_offline": payload.gov_id_verified_offline,
+                "gov_id_type": payload.gov_id_type,
+                "valid_from": payload.valid_from.isoformat(),
+                "valid_until": payload.valid_until.isoformat(),
+                "pv_status": resolved.pv_status.value,
+                "pv_reference_no": resolved.pv_reference_no,
+                "pv_valid_until": (
+                    effective_pv_valid_until.isoformat()
+                    if effective_pv_valid_until is not None
+                    else None
+                ),
+            }
+            if isinstance(payload, DependentFamilyEnrollRequest):
+                builtin_values.update(
+                    {
+                        "sponsor_identity_id": str(payload.sponsor_identity_id),
+                        "relationship_label": payload.relationship_label,
+                        "quarter_no": payload.quarter_no,
+                        "is_govt_employee": payload.is_govt_employee,
+                    }
+                )
+            elif isinstance(payload, DomesticGuestEnrollRequest):
+                primary_sponsor = payload.sponsors[0]
+                builtin_values.update(
+                    {
+                        "sponsor_identity_id": str(primary_sponsor.sponsor_identity_id),
+                        "sponsor_type": primary_sponsor.sponsor_type.value,
+                        "relationship_label": primary_sponsor.relationship_label,
+                        "quarter_no": primary_sponsor.quarter_no,
+                    }
+                )
+            elif isinstance(payload, ContractorInstitutionalEnrollRequest):
+                builtin_values.update(
+                    {
+                        "parent_contractor_id": (
+                            str(payload.parent_contractor_id)
+                            if payload.parent_contractor_id is not None
+                            else None
+                        ),
+                        "org_prefix": payload.org_prefix,
+                        "is_org_anchor_only": payload.is_org_anchor_only,
+                        "relationship_label": payload.relationship_label,
+                    }
+                )
+            elif isinstance(payload, SchoolVeteranEnrollRequest):
+                builtin_values.update(
+                    {
+                        "school_code": payload.school_code,
+                        "student_roll": payload.student_roll,
+                        "student_class_section": payload.student_class_section,
+                        "dormant_student": payload.dormant_student,
+                        "echs_or_ppo_no": payload.echs_or_ppo_no,
+                    }
+                )
+            try:
+                (
+                    tpl,
+                    validated_meta,
+                    attachment_ids_to_bind,
+                ) = await self._form_service.validate_submission(
+                    session,
+                    base_target=target_scope_for_module(payload.enrollment_module),
+                    template_key=payload.form_template_key,
+                    builtin_values=builtin_values,
+                    custom_metadata=validated_meta,
+                    skip_binary_custom_fields=skip_binary_custom_fields,
+                )
+            except FormTemplateValidationError as exc:
+                raise IdentityValidationError(str(exc)) from exc
+            form_template_key = tpl.template_key
         device = await self._resolve_enrollment_device(session, approver_stamp)
         await self._ensure_unique_pass_code(session, resolved.display_pass_code)
 
@@ -800,9 +998,17 @@ class IdentityService:
             and resolved.dormant_student
         )
         dormant_flag = resolved.dormant_student and not require_student_bio
-        allocated_pin = (
-            None if dormant_flag else await self._allocator.allocate_next_device_pin(session)
+        org_anchor_only = (
+            isinstance(payload, ContractorInstitutionalEnrollRequest) and payload.is_org_anchor_only
         )
+        allocated_pin = (
+            None
+            if (dormant_flag or org_anchor_only)
+            else await self._allocator.allocate_next_device_pin(session)
+        )
+        if org_anchor_only:
+            validated_meta = dict(validated_meta)
+            validated_meta["org_anchor_only"] = True
 
         now_utc = datetime.now(UTC)
         stamp_dict = scrub_value(approver_stamp.model_dump(mode="json"))
@@ -828,17 +1034,41 @@ class IdentityService:
             gov_id_verified_offline=payload.gov_id_verified_offline,
             gov_id_type=payload.gov_id_type,
             valid_from=payload.valid_from,
+            valid_from_time=parse_time_24h_to_time(
+                payload.valid_from_time,
+                default=time(0, 0),
+            ),
             valid_until=payload.valid_until,
+            valid_until_time=parse_time_24h_to_time(
+                payload.valid_until_time,
+                default=time(23, 59),
+            ),
             presence_state=PresenceState.OUTSIDE,
             created_approver_stamp=stamp_dict,
-            enrolled_at_device_serial=device.serial_number,
-            enrolled_at_device_name=device.display_name,
+            enrolled_at_device_serial=(
+                device.serial_number if device is not None else approver_stamp.device_serial
+            ),
+            enrolled_at_device_name=(
+                device.display_name if device is not None else approver_stamp.device_display_name
+            ),
+            form_template_key=form_template_key,
             custom_metadata=scrub_value(validated_meta),
             created_at=now_utc,
             updated_at=now_utc,
         )
         session.add(identity)
         await session.flush()
+
+        if self._form_service is not None and attachment_ids_to_bind:
+            try:
+                await self._form_service.bind_attachments_to_entity(
+                    session,
+                    attachment_ids=attachment_ids_to_bind,
+                    target_scope=target_scope_for_module(payload.enrollment_module),
+                    entity_id=identity.id,
+                )
+            except FormTemplateValidationError as exc:
+                raise IdentityValidationError(str(exc)) from exc
 
         for draft in resolved.sponsor_drafts:
             session.add(
@@ -913,7 +1143,10 @@ class IdentityService:
             after_state=_identity_snapshot(identity),
             approver_stamp=approver_stamp,
         )
-        await session.commit()
+        if commit:
+            await session.commit()
+        else:
+            await session.flush()
         return await self._build_detail_response(session, identity)
 
     async def enroll_school_batch(
@@ -971,8 +1204,12 @@ class IdentityService:
             valid_until=payload.valid_until,
             presence_state=PresenceState.OUTSIDE,
             created_approver_stamp=stamp_dict,
-            enrolled_at_device_serial=device.serial_number,
-            enrolled_at_device_name=device.display_name,
+            enrolled_at_device_serial=(
+                device.serial_number if device is not None else approver_stamp.device_serial
+            ),
+            enrolled_at_device_name=(
+                device.display_name if device is not None else approver_stamp.device_display_name
+            ),
             custom_metadata={
                 **scrub_value(validated_meta),
                 "school_role": "STUDENT",
@@ -1040,8 +1277,14 @@ class IdentityService:
                 valid_until=g_until,
                 presence_state=PresenceState.OUTSIDE,
                 created_approver_stamp=stamp_dict,
-                enrolled_at_device_serial=device.serial_number,
-                enrolled_at_device_name=device.display_name,
+                enrolled_at_device_serial=(
+                    device.serial_number if device is not None else approver_stamp.device_serial
+                ),
+                enrolled_at_device_name=(
+                    device.display_name
+                    if device is not None
+                    else approver_stamp.device_display_name
+                ),
                 custom_metadata={
                     "school_role": "GUARDIAN",
                     "school_name": payload.school_name,
@@ -1204,10 +1447,26 @@ class IdentityService:
     ) -> IdentityDetailResponse:
         """Extend pass validity while preserving created_approver_stamp forever."""
         identity = await self._get_identity_or_404(session, identity_id)
+        effective_valid_from = (
+            payload.valid_from if payload.valid_from is not None else identity.valid_from
+        )
+        effective_from_time = parse_time_24h_to_time(
+            payload.valid_from_time,
+            default=getattr(identity, "valid_from_time", time(0, 0)),
+        )
+        effective_until_time = parse_time_24h_to_time(
+            payload.valid_until_time,
+            default=getattr(identity, "valid_until_time", time(23, 59)),
+        )
         today_ist = datetime.now(_IST_TZ).date()
-        anchor_date = max(identity.valid_from, today_ist)
-        if payload.valid_until < identity.valid_from:
+        anchor_date = max(effective_valid_from, today_ist)
+        if payload.valid_until < effective_valid_from or (
+            payload.valid_until == effective_valid_from
+            and effective_until_time < effective_from_time
+        ):
             raise IdentityValidationError("valid_until must be on or after valid_from")
+        identity.valid_from = effective_valid_from
+        identity.valid_from_time = effective_from_time
         if (payload.valid_until - anchor_date).days > _MAX_RENEWAL_SPAN_DAYS:
             raise IdentityValidationError(
                 f"Renewal valid_until cannot exceed {_MAX_RENEWAL_SPAN_DAYS} days (5 years)"
@@ -1239,6 +1498,7 @@ class IdentityService:
 
         before_state = _identity_snapshot(identity)
         identity.valid_until = payload.valid_until
+        identity.valid_until_time = effective_until_time
         if identity.status in {
             IdentityStatus.EXPIRED,
             IdentityStatus.SOFT_DELETED,
@@ -1280,6 +1540,246 @@ class IdentityService:
         )
         await session.commit()
         return await self._build_detail_response(session, identity)
+
+    async def update_identity_profile(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+        payload: IdentityUpdateRequest,
+        principal: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord,
+    ) -> IdentityDetailResponse:
+        """Edit mutable demographic, PV, or validity fields while keeping UID/PIN fixed."""
+        identity = await self._get_identity_or_404(session, identity_id)
+        if self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=principal,
+                capability_key=capability_for_enrollment_module(identity.enrollment_module),
+            )
+
+        fields_set = payload.model_fields_set
+        valid_from_changed = "valid_from" in fields_set and payload.valid_from is not None
+        valid_until_changed = "valid_until" in fields_set and payload.valid_until is not None
+        new_valid_from = (
+            payload.valid_from
+            if valid_from_changed and payload.valid_from is not None
+            else identity.valid_from
+        )
+        new_valid_until = (
+            payload.valid_until
+            if valid_until_changed and payload.valid_until is not None
+            else identity.valid_until
+        )
+        new_from_time = parse_time_24h_to_time(
+            payload.valid_from_time,
+            default=getattr(identity, "valid_from_time", time(0, 0)),
+        )
+        new_until_time = parse_time_24h_to_time(
+            payload.valid_until_time,
+            default=getattr(identity, "valid_until_time", time(23, 59)),
+        )
+        if new_valid_until < new_valid_from or (
+            new_valid_until == new_valid_from and new_until_time < new_from_time
+        ):
+            raise IdentityValidationError("valid_until must be on or after valid_from")
+
+        pv_changed = ("pv_status" in fields_set and payload.pv_status is not None) or (
+            "pv_valid_until" in fields_set
+        )
+        new_pv_status = (
+            payload.pv_status
+            if "pv_status" in fields_set and payload.pv_status is not None
+            else identity.pv_status
+        )
+        requested_pv_until = (
+            payload.pv_valid_until
+            if "pv_valid_until" in fields_set
+            else (
+                None
+                if payload.pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE
+                else identity.pv_valid_until
+            )
+        )
+        new_meta = (
+            dict(payload.custom_metadata)
+            if "custom_metadata" in fields_set and payload.custom_metadata is not None
+            else dict(identity.custom_metadata)
+        )
+        effective_pv_valid_until = requested_pv_until
+        validated_meta = new_meta
+        if (
+            valid_from_changed
+            or valid_until_changed
+            or pv_changed
+            or ("custom_metadata" in fields_set)
+        ):
+            effective_pv_valid_until, validated_meta, _ = await self._enforce_policy_on_enrollment(
+                session,
+                module=identity.enrollment_module,
+                category=identity.category,
+                valid_from=new_valid_from,
+                valid_until=new_valid_until,
+                pv_status=new_pv_status,
+                pv_valid_until=requested_pv_until,
+                custom_metadata=new_meta,
+                principal=principal,
+                check_custom_fields=("custom_metadata" in fields_set),
+                for_renewal=not valid_from_changed,
+            )
+
+        before_state = _identity_audit_state(identity)
+
+        if "full_name" in fields_set and payload.full_name is not None:
+            identity.full_name = payload.full_name
+        if "residency_type" in fields_set and payload.residency_type is not None:
+            identity.residency_type = payload.residency_type
+        if "is_govt_employee" in fields_set and payload.is_govt_employee is not None:
+            identity.is_govt_employee = payload.is_govt_employee
+        if "gov_id_verified_offline" in fields_set and payload.gov_id_verified_offline is not None:
+            identity.gov_id_verified_offline = payload.gov_id_verified_offline
+
+        for nullable_field in (
+            "rank_or_title",
+            "unit_or_org",
+            "trade_or_branch",
+            "service_or_emp_no",
+            "quarter_or_address",
+            "phone",
+            "rfid_card_no",
+            "gov_id_type",
+            "pv_reference_no",
+        ):
+            if nullable_field in fields_set:
+                setattr(identity, nullable_field, getattr(payload, nullable_field))
+
+        identity.valid_from = new_valid_from
+        identity.valid_from_time = new_from_time
+        identity.valid_until = new_valid_until
+        identity.valid_until_time = new_until_time
+        identity.pv_status = new_pv_status
+        if pv_changed:
+            identity.pv_valid_until = effective_pv_valid_until
+        if "custom_metadata" in fields_set:
+            identity.custom_metadata = scrub_value(validated_meta)
+
+        now_utc = datetime.now(UTC)
+        today_ist = now_utc.astimezone(_IST_TZ).date()
+        if (
+            (valid_until_changed or valid_from_changed)
+            and identity.status is IdentityStatus.EXPIRED
+            and identity.valid_until >= today_ist
+        ):
+            identity.status = IdentityStatus.ACTIVE
+        if identity.status is IdentityStatus.ACTIVE and identity.valid_until >= today_ist:
+            await reinstate_owner_vehicles_in_session(
+                session,
+                owner_identity_id=identity.id,
+                today_ist=today_ist,
+                now_utc=now_utc,
+            )
+        identity.updated_at = now_utc
+
+        after_state = _identity_audit_state(identity)
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="IDENTITY_PROFILE_UPDATED",
+            target_type="identities",
+            target_id=identity.display_pass_code,
+            before_state=scrub_value(before_state),
+            after_state=scrub_value(after_state),
+            approver_stamp=approver_stamp,
+        )
+        await session.commit()
+        return await self._build_detail_response(session, identity)
+
+    async def link_mutual_spouses(
+        self,
+        session: AsyncSession,
+        *,
+        primary_identity_id: UUID,
+        payload: LinkSpouseRequest,
+        principal: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord,
+    ) -> IdentityDetailResponse:
+        """Create or reactivate bidirectional spouse links between two active station identities."""
+        if primary_identity_id == payload.spouse_identity_id:
+            raise IdentityValidationError("Cannot link an identity to itself as a spouse")
+        primary = await self._get_identity_or_404(session, primary_identity_id)
+        spouse = await self._get_identity_or_404(session, payload.spouse_identity_id)
+        for member in (primary, spouse):
+            if member.status is not IdentityStatus.ACTIVE:
+                raise IdentityValidationError(
+                    f"Spouse link target {member.display_pass_code} is "
+                    f"{member.status.value}, not ACTIVE"
+                )
+
+        now_utc = datetime.now(UTC)
+        shared_quarter = (
+            payload.quarter_no or primary.quarter_or_address or spouse.quarter_or_address
+        )
+        category_sponsor_map = {
+            StationCategory.ALLIED_FORCE_DRDO: SponsorType.ALLIED_DRDO,
+            StationCategory.DSC_PERSONNEL: SponsorType.DSC_MES,
+            StationCategory.COMMERCIAL_SHOP_MESS: SponsorType.SHOPKEEPER,
+            StationCategory.PARTNER_AGENCY: SponsorType.PARTNER_ORG,
+            StationCategory.MES_WORKER: SponsorType.LABOUR_SUPERVISOR,
+        }
+        for child_obj, sponsor_obj in ((primary, spouse), (spouse, primary)):
+            resolved_sponsor_type = category_sponsor_map.get(
+                sponsor_obj.category, SponsorType.AF_PERSONNEL
+            )
+            existing = (
+                await session.execute(
+                    select(IdentitySponsorLink)
+                    .where(
+                        IdentitySponsorLink.child_identity_id == child_obj.id,
+                        IdentitySponsorLink.sponsor_identity_id == sponsor_obj.id,
+                    )
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if existing is None:
+                session.add(
+                    IdentitySponsorLink(
+                        child_identity_id=child_obj.id,
+                        sponsor_identity_id=sponsor_obj.id,
+                        sponsor_type=resolved_sponsor_type,
+                        relationship_label=payload.relationship_label,
+                        quarter_no=shared_quarter,
+                        is_primary_sponsor=False,
+                        is_active=True,
+                        linked_at=now_utc,
+                    )
+                )
+            else:
+                existing.sponsor_type = resolved_sponsor_type
+                existing.relationship_label = payload.relationship_label
+                existing.quarter_no = shared_quarter
+                existing.is_active = True
+                existing.linked_at = now_utc
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="MUTUAL_SPOUSE_LINKED",
+            target_type="identities",
+            target_id=primary.display_pass_code,
+            after_state={
+                "primary_pass_code": primary.display_pass_code,
+                "spouse_pass_code": spouse.display_pass_code,
+                "relationship_label": payload.relationship_label,
+            },
+            approver_stamp=approver_stamp,
+        )
+        await session.commit()
+        return await self._build_detail_response(session, primary)
 
     async def add_servant_sponsor(
         self,
@@ -1493,6 +1993,9 @@ class IdentityService:
         status: IdentityStatus | None = None,
         presence_state: PresenceState | None = None,
         enrollment_module: EnrollmentModule | None = None,
+        sort_by: Literal[
+            "recent_added", "recent_updated", "pass_code", "expiry_soon"
+        ] = "recent_added",
         limit: int = 50,
         offset: int = 0,
     ) -> list[IdentityDetailResponse]:
@@ -1519,8 +2022,18 @@ class IdentityService:
         if enrollment_module is not None:
             stmt = stmt.where(IdentityProfile.enrollment_module == enrollment_module)
 
+        order_clauses: dict[str, tuple[Any, ...]] = {
+            "recent_added": (IdentityProfile.created_at.desc(), IdentityProfile.display_pass_code),
+            "recent_updated": (
+                IdentityProfile.updated_at.desc(),
+                IdentityProfile.created_at.desc(),
+                IdentityProfile.display_pass_code,
+            ),
+            "pass_code": (IdentityProfile.display_pass_code.asc(),),
+            "expiry_soon": (IdentityProfile.valid_until.asc(), IdentityProfile.display_pass_code),
+        }
         stmt = (
-            stmt.order_by(IdentityProfile.created_at.desc(), IdentityProfile.display_pass_code)
+            stmt.order_by(*order_clauses.get(sort_by, order_clauses["recent_added"]))
             .limit(limit)
             .offset(offset)
         )

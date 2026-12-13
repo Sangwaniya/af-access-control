@@ -41,7 +41,7 @@ class Settings(BaseSettings):
     )
 
     APP_ENV: str = "development"
-    APP_VERSION: str = "0.1.0"
+    APP_VERSION: str = "1.0.0"
     STATION_CODE: str = "AFS-SULUR-43WG"
     TIMEZONE: str = "Asia/Kolkata"
     TIMEZONE_OFFSET_MIN: int = 330
@@ -63,6 +63,8 @@ class Settings(BaseSettings):
     BACKUP_VAULT_DIR: str = "/var/lib/afs-sulur/backup-vault"
     BACKUP_RETENTION_DAYS: int = Field(default=200, ge=185, le=3650)
     AUTO_BOOT_RECONCILE: bool = False
+    RELEASE_STAGING_DIR: str = "/var/lib/afs-sulur/release-staging"
+    RELEASE_ED25519_PUBKEY_B64: str | None = None
 
     @field_validator("TIMEZONE")
     @classmethod

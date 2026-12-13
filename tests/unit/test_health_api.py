@@ -61,7 +61,7 @@ async def test_health_endpoint_states_and_security_headers(
 
     body = response.json()
     assert body["station_code"] == "AFS-SULUR-43WG"
-    assert body["version"] == "0.1.0"
+    assert body["version"] == "1.0.0"
     assert body["air_gapped_mode"] is True
     assert body["timezone"] == "Asia/Kolkata"
     assert body["postgres_connected"] is pg_ok

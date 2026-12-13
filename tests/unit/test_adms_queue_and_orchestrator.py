@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 import pytest
+from pydantic import ValidationError
 from sqlalchemy import create_engine, inspect, select, text
 
 import core_server.models  # noqa: F401
@@ -24,6 +25,7 @@ from core_server.models.biometric import BiometricCredential
 from core_server.models.device import DeviceRecord
 from core_server.models.identity import IdentityProfile
 from core_server.models.operator import SystemOperator
+from core_server.models.transaction import GateTransaction
 from core_server.security.crypto_vault import CryptoVault, VaultIntegrityError
 from core_server.services.adms_sync_orchestrator import (
     AdmsSyncOrchestrator,
@@ -50,7 +52,9 @@ from shared_contracts.schemas import (
     APPROVER_ACTION_ACCESS_WINDOW,
     APPROVER_ACTION_DEVICE_MODE,
     APPROVER_ACTION_PASS,
+    DeviceCreateRequest,
     EdgeDeviceSyncDirective,
+    GatePermissionInput,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -160,7 +164,7 @@ async def queue_env(
                     serial_number="ESSL-SULUR-027",
                     mac_address="02:43:53:00:00:1B",
                     display_name="DSC QRT Handheld 01",
-                    gate_id="QRT_HANDHELD",
+                    gate_id="G2_MAIN",
                     lane_type=LaneType.QRT_MOBILE,
                     operational_mode=DeviceOperationalMode.HANDHELD_ROAMING,
                     last_known_ip="10.43.10.27",
@@ -638,7 +642,7 @@ async def test_adms_admin_and_wire_edge_guards(
     desk_punch = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-002", "table": "ATTLOG"},
-        content=f"{dsc_pin}\t2026-12-07 23:00:00\t0\t15\t0\t0",
+        content=f"{dsc_pin}\t{today_ist.isoformat()} 23:00:00\t0\t15\t0\t0",
     )
     assert desk_punch.status_code == 200
     assert (await client.get(f"/api/v1/identities/{dsc_id}", headers=admin_hdrs)).json()[
@@ -649,7 +653,7 @@ async def test_adms_admin_and_wire_edge_guards(
     night_punch = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "42"},
-        content=f"{dsc_pin}\t2026-12-07 23:15:00\t0\t15\t0\t0",
+        content=f"{dsc_pin}\t{today_ist.isoformat()} 23:15:00\t0\t15\t0\t0",
     )
     assert night_punch.status_code == 200
     assert (await client.get(f"/api/v1/identities/{dsc_id}", headers=admin_hdrs)).json()[
@@ -660,7 +664,7 @@ async def test_adms_admin_and_wire_edge_guards(
     unk_punch = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-003", "table": "ATTLOG"},
-        content="999888\t2026-12-07 23:16:00\t0\t15\t0\t0",
+        content=f"999888\t{today_ist.isoformat()} 23:16:00\t0\t15\t0\t0",
     )
     assert unk_punch.status_code == 200
     assert (
@@ -675,7 +679,7 @@ async def test_adms_admin_and_wire_edge_guards(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-002", "table": "OPERLOG", "Stamp": "99"},
         content=(
-            f"OPLOG 3\t1\t2026-12-07 10:00:00\t0\t0\t0\t0\n"
+            f"OPLOG 3\t1\t{today_ist.isoformat()} 10:00:00\t0\t0\t0\t0\n"
             f"USER PIN={dsc_pin}\tName=NK BALAN\n"
             f"FP PIN={dsc_pin}\tFID=0\tSize=210\tValid=1\tTMP={fp_b64}\n"
             f"USERPIC PIN={dsc_pin}\tSize=160\tContent={pic_b64}\n"
@@ -738,7 +742,7 @@ async def test_adms_admin_and_wire_edge_guards(
     exp_punch = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-003", "table": "ATTLOG"},
-        content=f"{dsc_pin}\t2026-12-07 23:20:00\t0\t15\t0\t0",
+        content=f"{dsc_pin}\t{today_ist.isoformat()} 23:20:00\t0\t15\t0\t0",
     )
     assert exp_punch.status_code == 200
     assert (
@@ -750,6 +754,123 @@ async def test_adms_admin_and_wire_edge_guards(
     queues = await client.get("/api/v1/adms/queues", headers=admin_hdrs)
     assert queues.status_code == 200
     assert len(queues.json()) == 8
+
+
+async def test_qrt_handheld_gate_scoped_sync_and_rejection(
+    queue_env: tuple[httpx.AsyncClient, InfraManager, AdmsSyncOrchestrator, CryptoVault],
+) -> None:
+    """QRT handhelds assign to real gates (G1-G7), reject QRT_HANDHELD, and sync per gate."""
+    client, infra, _, _ = queue_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    with pytest.raises(ValidationError, match="QRT_HANDHELD"):
+        DeviceCreateRequest(
+            serial_number="ESSL-QRT-BAD",
+            display_name="Invalid QRT Gate",
+            gate_id="QRT_HANDHELD",
+            lane_type=LaneType.QRT_MOBILE,
+            operational_mode=DeviceOperationalMode.HANDHELD_ROAMING,
+        )
+    with pytest.raises(ValidationError, match="QRT_HANDHELD"):
+        GatePermissionInput(gate_id="QRT_HANDHELD")
+
+    add_qrt = await client.post(
+        "/api/v1/devices",
+        headers=admin_hdrs,
+        json={
+            "serial_number": "ESSL-QRT-G5",
+            "mac_address": "02:43:53:00:00:55",
+            "display_name": "Tech QRT Handheld",
+            "gate_id": "G5_TECH",
+            "lane_type": LaneType.QRT_MOBILE.value,
+            "operational_mode": DeviceOperationalMode.HANDHELD_ROAMING.value,
+            "last_known_ip": "10.43.10.55",
+        },
+    )
+    assert add_qrt.status_code == 201, add_qrt.text
+
+    t_en = await _mint_ticket(client, admin_hdrs)
+    en_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_en},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "QRT-G2-1",
+            "rank_or_title": "Sqn Ldr",
+            "full_name": "G2 ONLY OFFICER",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=90)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert en_resp.status_code == 201, en_resp.text
+    uid = UUID(en_resp.json()["id"])
+    pin = int(en_resp.json()["device_pin"])
+
+    async with infra.session_factory() as session:
+        g2_qrt_cmds = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-027",
+                    DeviceCommandQueue.identity_id == uid,
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_UPSERT,
+                )
+            )
+        ).all()
+        g5_qrt_cmds = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-QRT-G5",
+                    DeviceCommandQueue.identity_id == uid,
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_UPSERT,
+                )
+            )
+        ).all()
+        assert len(g2_qrt_cmds) == 1
+        assert len(g5_qrt_cmds) == 0
+
+    # Unauthorized punch on G5 QRT handheld denies G2-only user instead of allowing all gates
+    punch_ts = f"{today_ist.isoformat()} 10:00:00"
+    r_punch = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-QRT-G5", "table": "ATTLOG"},
+        content=f"{pin}\t{punch_ts}\t0\t15\t0\t0",
+    )
+    assert r_punch.status_code == 200
+    async with infra.session_factory() as session:
+        tx = (
+            await session.scalars(
+                select(GateTransaction).where(
+                    GateTransaction.device_serial == "ESSL-QRT-G5",
+                    GateTransaction.identity_id == uid,
+                )
+            )
+        ).first()
+        assert tx is not None
+        assert tx.decision is PunchDecision.DENIED_GATE_UNAUTHORIZED
+
+    # Moving ESSL-QRT-G5 to G2_MAIN syncs G2-authorized user onto the handheld
+    t_mv = await _mint_ticket(client, admin_hdrs, action=APPROVER_ACTION_DEVICE_MODE)
+    r_mv = await client.patch(
+        "/api/v1/devices/ESSL-QRT-G5",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_mv},
+        json={"gate_id": "G2_MAIN"},
+    )
+    assert r_mv.status_code == 200, r_mv.text
+    async with infra.session_factory() as session:
+        synced = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-QRT-G5",
+                    DeviceCommandQueue.identity_id == uid,
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_UPSERT,
+                )
+            )
+        ).all()
+        assert len(synced) >= 1
 
 
 def test_alembic_0006_upgrade_and_downgrade_on_sqlite(tmp_path: Path) -> None:

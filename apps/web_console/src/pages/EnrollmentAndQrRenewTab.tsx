@@ -31,8 +31,9 @@ import {
 } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
+import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest } from "../api/client";
+import { apiRequest, formatValidityWindow24h } from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
@@ -40,9 +41,12 @@ import {
   type CustomFieldDefinition,
   type DeviceResponse,
   type EnrollmentModule,
+  type FormTargetScope,
+  type FormTemplateResponse,
   type GateAccessWindowResponse,
   type GatePermissionInput,
   type IdentityDetailResponse,
+  type IdentitySortBy,
   type OperatorMeResponse,
   type PoliceVerificationStatus,
   type ResidencyType,
@@ -52,18 +56,30 @@ import {
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import {
+  DynamicCustomSections,
+  SchemaAdaptableField,
+} from "../components/DynamicFormFields";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
+import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import {
   CameraIcon,
   ClockIcon,
   IdBadgeIcon,
+  PrinterIcon,
   QrCodeIcon,
   RefreshIcon,
 } from "../components/Icons";
 import { IdentityPickerField } from "../components/IdentityPickerField";
 import { OfflineQrFetchDialog } from "../components/OfflineQrFetchDialog";
+import {
+  PassAttachedVehicleSection,
+  draftsToAttachedVehiclePayload,
+  type AttachedVehicleDraft,
+} from "../components/PassAttachedVehicleSection";
 import { ShiftManagerDialog } from "../components/ShiftManagerDialog";
+import { StationPassCardModal } from "../components/StationPassCardModal";
 import {
   SupportingDocsPanel,
   type StagedSupportingDocument,
@@ -88,12 +104,24 @@ import {
   RESIDENCY_LABELS,
   SPONSOR_TYPE_LABELS,
   toIsoDateString,
+  toIsoTimeString,
 } from "../utils/humanLabels";
+import {
+  collectDefaultCustomValues,
+  getBuiltinFieldLabel,
+  getBuiltinFieldPlaceholder,
+  getCustomFieldsFromSchema,
+  isBuiltinFieldRequired,
+  isBuiltinFieldVisible,
+  sanitizeCustomMetadataForSubmit,
+  validateSchemaCustomFields,
+} from "../utils/formTemplates";
 
 interface EnrollmentAndQrRenewTabProps {
   me: OperatorMeResponse;
   token: string;
   activePolicy: StationPolicyPayload | null;
+  formTemplates?: FormTemplateResponse[];
   refreshSignal?: number;
   onInspectEntity?: (entity: InspectedEntity) => void;
 }
@@ -116,6 +144,22 @@ const ALL_MODULES: EnrollmentModule[] = [
   "CONTRACTOR_INSTITUTIONAL",
   "SCHOOL_AND_VETERAN",
 ];
+
+const MODULE_TO_TARGET: Record<EnrollmentModule, FormTargetScope> = {
+  MASTER_PERSONNEL: "PASS_MASTER_PERSONNEL",
+  DEPENDENT_FAMILY: "PASS_DEPENDENT_FAMILY",
+  DOMESTIC_AND_GUEST: "PASS_DOMESTIC_AND_GUEST",
+  CONTRACTOR_INSTITUTIONAL: "PASS_CONTRACTOR_INSTITUTIONAL",
+  SCHOOL_AND_VETERAN: "PASS_SCHOOL_AND_VETERAN",
+};
+
+const TARGET_TO_MODULE: Partial<Record<FormTargetScope, EnrollmentModule>> = {
+  PASS_MASTER_PERSONNEL: "MASTER_PERSONNEL",
+  PASS_DEPENDENT_FAMILY: "DEPENDENT_FAMILY",
+  PASS_DOMESTIC_AND_GUEST: "DOMESTIC_AND_GUEST",
+  PASS_CONTRACTOR_INSTITUTIONAL: "CONTRACTOR_INSTITUTIONAL",
+  PASS_SCHOOL_AND_VETERAN: "SCHOOL_AND_VETERAN",
+};
 
 const MODULE_CATEGORIES: Record<EnrollmentModule, StationCategory[]> = {
   MASTER_PERSONNEL: [
@@ -142,6 +186,34 @@ const FAMILY_RELATION_PRESETS = [
   { value: "MOTHER", label: "Mother" },
   { value: "OTHER_DEPENDENT", label: "Other Dependent / Relative" },
 ] as const;
+
+const DOMESTIC_RELATION_PRESETS = [
+  { value: "DOMESTIC_HELPER", label: "Domestic Helper / Maid" },
+  { value: "COOK", label: "Cook / Caretaker" },
+  { value: "DRIVER", label: "Driver / Chauffeur" },
+  { value: "GARDENER", label: "Gardener / Maintenance" },
+  { value: "SHOP_STAFF_HELPER", label: "Shop / Commercial Helper" },
+  { value: "QUARTER_GUEST", label: "Quarter / Family Guest" },
+] as const;
+
+const CONTRACTOR_BRANCH_ROLES = [
+  { value: "CONTRACT_WORKER", label: "Worker / Skilled Labour" },
+  { value: "SITE_SUPERVISOR", label: "Site Supervisor / Foreman" },
+  { value: "TECHNICIAN", label: "Technician / Electrician" },
+  { value: "SHOP_HELPER", label: "Shop Counter / Canteen Helper" },
+  { value: "MESS_STAFF", label: "Mess / Kitchen Staff" },
+  { value: "DELIVERY_STAFF", label: "Supply / Delivery Staff" },
+] as const;
+
+function inferSponsorTypeFromCategory(cat: StationCategory): SponsorType {
+  if (cat === "COMMERCIAL_SHOP_MESS") return "SHOPKEEPER";
+  if (cat === "PARTNER_AGENCY") return "PARTNER_ORG";
+  if (cat === "MES_WORKER") return "LABOUR_SUPERVISOR";
+  if (cat === "DSC_PERSONNEL") return "DSC_MES";
+  if (cat === "ALLIED_FORCE_DRDO") return "ALLIED_DRDO";
+  if (cat === "SCHOOL_GUARDIAN_STUDENT") return "SCHOOL_ADMIN";
+  return "AF_PERSONNEL";
+}
 
 function todayIso(): string {
   return new Date().toISOString().slice(0, 10);
@@ -181,12 +253,15 @@ export function EnrollmentAndQrRenewTab({
   me,
   token,
   activePolicy,
+  formTemplates,
   refreshSignal = 0,
   onInspectEntity,
 }: EnrollmentAndQrRenewTabProps) {
   const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>("WIZARD");
   const [wizardStep, setWizardStep] = useState<number>(0);
 
+  const [fetchedFormTemplates, setFetchedFormTemplates] = useState<FormTemplateResponse[]>([]);
+  const [selectedTemplateKey, setSelectedTemplateKey] = useState<string>("PASS_MASTER_PERSONNEL");
   const [windows, setWindows] = useState<GateAccessWindowResponse[]>([]);
   const [devices, setDevices] = useState<DeviceResponse[]>([]);
   const [localShifts, setLocalShifts] = useState<SavedShiftDefinition[]>(() =>
@@ -209,7 +284,11 @@ export function EnrollmentAndQrRenewTab({
   const [govIdVerifiedOffline, setGovIdVerifiedOffline] = useState(true);
   const [govIdType, setGovIdType] = useState("Station ID / Offline Verification");
   const [validFrom, setValidFrom] = useState<string>(() => todayIso());
+  const [validFromTime, setValidFromTime] = useState<string>("00:00");
   const [validUntil, setValidUntil] = useState<string>(() => addDaysIso(1827));
+  const [validUntilTime, setValidUntilTime] = useState<string>("23:59");
+  const [attachVehiclesEnabled, setAttachVehiclesEnabled] = useState(false);
+  const [attachedVehicles, setAttachedVehicles] = useState<AttachedVehicleDraft[]>([]);
 
   const [sponsorId, setSponsorId] = useState("");
   const [selectedSponsor, setSelectedSponsor] =
@@ -226,6 +305,13 @@ export function EnrollmentAndQrRenewTab({
   const [pvReferenceNo, setPvReferenceNo] = useState("");
   const [pvValidUntil, setPvValidUntil] = useState<string>(() => addDaysIso(365));
   const [orgPrefix, setOrgPrefix] = useState("");
+  const [contractorMode, setContractorMode] = useState<
+    "LINK_WORKER" | "CREATE_MASTER"
+  >("LINK_WORKER");
+  const [contractorParentId, setContractorParentId] = useState("");
+  const [selectedContractorParent, setSelectedContractorParent] =
+    useState<IdentityDetailResponse | null>(null);
+  const [contractorOrgAnchorOnly, setContractorOrgAnchorOnly] = useState(false);
 
   const [echsOrPpoNo, setEchsOrPpoNo] = useState("");
   const [schoolCode, setSchoolCode] = useState("KVS-SULUR");
@@ -240,8 +326,10 @@ export function EnrollmentAndQrRenewTab({
     defaultGatesForModule("MASTER_PERSONNEL")
   );
 
-  const [selectedDeskSerial, setSelectedDeskSerial] = useState<string>("ESSL-SULUR-001");
+  const [selectedDeskSerial, setSelectedDeskSerial] = useState<string>("");
   const [lastCreatedIdentity, setLastCreatedIdentity] =
+    useState<IdentityDetailResponse | null>(null);
+  const [passCardModalIdentity, setPassCardModalIdentity] =
     useState<IdentityDetailResponse | null>(null);
   const [stagedDocs, setStagedDocs] = useState<StagedSupportingDocument[]>([]);
   const [frtModalFactor, setFrtModalFactor] = useState<"FACE" | "FINGERPRINT" | null>(null);
@@ -252,10 +340,12 @@ export function EnrollmentAndQrRenewTab({
   const [qrResolving, setQrResolving] = useState(false);
   const [scannedQueue, setScannedQueue] = useState<QueuedQrSlip[]>([]);
   const [batchNewValidUntil, setBatchNewValidUntil] = useState<string>(() => addDaysIso(180));
+  const [batchNewValidUntilTime, setBatchNewValidUntilTime] = useState<string>("23:59");
 
   const [dirNameQuery, setDirNameQuery] = useState("");
   const [dirPassQuery, setDirPassQuery] = useState("");
   const [dirCatFilter, setDirCatFilter] = useState<string>("");
+  const [dirSortBy, setDirSortBy] = useState<IdentitySortBy>("recent_added");
   const [directoryRows, setDirectoryRows] = useState<IdentityDetailResponse[]>([]);
   const [dirLoading, setDirLoading] = useState(false);
 
@@ -263,6 +353,11 @@ export function EnrollmentAndQrRenewTab({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [warningMsg, setWarningMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  const isOrgAnchorOnly =
+    module === "CONTRACTOR_INSTITUTIONAL" &&
+    contractorMode === "CREATE_MASTER" &&
+    contractorOrgAnchorOnly;
 
   const policyMaxDays = useMemo(() => {
     const fromPolicy = activePolicy?.max_validity_days_by_category?.[category];
@@ -272,11 +367,57 @@ export function EnrollmentAndQrRenewTab({
     return ENROLLMENT_MODULE_META[module].defaultValidityDays;
   }, [activePolicy, category, module]);
 
-  const activeCustomFields: CustomFieldDefinition[] = useMemo(() => {
-    return (activePolicy?.custom_field_definitions ?? []).filter(
-      (f) => f.is_active && f.applies_to_modules.includes(module)
+  const effectiveTemplates = useMemo(
+    () => (formTemplates !== undefined ? formTemplates : fetchedFormTemplates),
+    [formTemplates, fetchedFormTemplates]
+  );
+
+  const passTemplates = useMemo(
+    () =>
+      effectiveTemplates.filter(
+        (t) => t.is_active && t.base_target.startsWith("PASS_")
+      ),
+    [effectiveTemplates]
+  );
+
+  const vehicleTemplates = useMemo(
+    () =>
+      effectiveTemplates.filter(
+        (t) => t.is_active && t.base_target === "VEHICLE_ENROLLMENT"
+      ),
+    [effectiveTemplates]
+  );
+
+  const activeVehicleTemplate = vehicleTemplates[0] ?? null;
+
+  const customPassTemplates = useMemo(
+    () => passTemplates.filter((t) => !t.is_builtin_default),
+    [passTemplates]
+  );
+
+  const activePassTemplate = useMemo<FormTemplateResponse | null>(() => {
+    if (passTemplates.length === 0) return null;
+    const byKey = passTemplates.find((t) => t.template_key === selectedTemplateKey);
+    if (byKey) return byKey;
+    const byTarget = passTemplates.find(
+      (t) => t.base_target === MODULE_TO_TARGET[module]
     );
-  }, [activePolicy, module]);
+    return byTarget ?? passTemplates[0] ?? null;
+  }, [passTemplates, selectedTemplateKey, module]);
+
+  const activeSchema = activePassTemplate?.schema_payload ?? null;
+
+  const activeCustomFields: CustomFieldDefinition[] = useMemo(() => {
+    const schemaCustomKeys = new Set(
+      getCustomFieldsFromSchema(activeSchema).map((f) => f.field_key)
+    );
+    return (activePolicy?.custom_field_definitions ?? []).filter(
+      (f) =>
+        f.is_active &&
+        f.applies_to_modules.includes(module) &&
+        !schemaCustomKeys.has(f.field_key)
+    );
+  }, [activePolicy, activeSchema, module]);
 
   const deskOptions = useMemo(() => {
     const enrollDevs = devices.filter(
@@ -287,7 +428,7 @@ export function EnrollmentAndQrRenewTab({
     );
     const list = enrollDevs.length > 0 ? enrollDevs : devices;
     if (list.length === 0) {
-      return [{ label: "ESSL-SULUR-001 (Pass Gate Desk)", value: "ESSL-SULUR-001" }];
+      return [{ label: "No FRT terminals approved yet", value: "" }];
     }
     return list.map((d) => ({
       label: `${d.serial_number} · ${d.display_name}`,
@@ -305,14 +446,21 @@ export function EnrollmentAndQrRenewTab({
       ]);
       setWindows(wins);
       setDevices(devs);
-      const firstDesk = devs.find(
-        (d) =>
-          d.is_enabled &&
-          (d.operational_mode === "ENROLLMENT_DESK" ||
-            d.operational_mode === "PASS_GATE_ENROLL_IN")
-      );
+      const firstDesk =
+        devs.find(
+          (d) =>
+            d.is_enabled &&
+            (d.operational_mode === "ENROLLMENT_DESK" ||
+              d.operational_mode === "PASS_GATE_ENROLL_IN")
+        ) ?? devs[0];
       if (firstDesk) {
-        setSelectedDeskSerial((prev) => prev || firstDesk.serial_number);
+        setSelectedDeskSerial((prev) =>
+          prev && devs.some((d) => d.serial_number === prev)
+            ? prev
+            : firstDesk.serial_number
+        );
+      } else {
+        setSelectedDeskSerial("");
       }
     } catch {
       // Non-fatal reference fetch
@@ -328,6 +476,7 @@ export function EnrollmentAndQrRenewTab({
           full_name: dirNameQuery.trim() || undefined,
           display_pass_code: dirPassQuery.trim().toUpperCase() || undefined,
           category: dirCatFilter || undefined,
+          sort_by: dirSortBy,
           limit: 100,
         },
       });
@@ -337,20 +486,51 @@ export function EnrollmentAndQrRenewTab({
     } finally {
       setDirLoading(false);
     }
-  }, [token, dirNameQuery, dirPassQuery, dirCatFilter]);
+  }, [token, dirNameQuery, dirPassQuery, dirCatFilter, dirSortBy]);
 
   useEffect(() => {
     void loadReferenceData();
   }, [loadReferenceData]);
 
   useEffect(() => {
+    if (formTemplates !== undefined) return;
+    let active = true;
+    apiRequest<FormTemplateResponse[]>("/api/v1/forms/templates", {
+      token,
+      params: { active_only: true },
+    })
+      .then((rows) => {
+        if (active && Array.isArray(rows)) {
+          setFetchedFormTemplates(rows);
+        }
+      })
+      .catch(() => {
+        // Fallback smoothly when running standalone or before form templates load
+      });
+    return () => {
+      active = false;
+    };
+  }, [formTemplates, token, refreshSignal]);
+
+  useEffect(() => {
+    if (!activeSchema) return;
+    setCustomValues((prev) => collectDefaultCustomValues(activeSchema, prev));
+  }, [activeSchema]);
+
+  useEffect(() => {
     void loadDirectory();
   }, [loadDirectory, refreshSignal]);
 
-  function handleSelectModule(nextMod: EnrollmentModule) {
+  function handleSelectModule(nextMod: EnrollmentModule, explicitTpl?: FormTemplateResponse) {
     setModule(nextMod);
+    const targetKey = explicitTpl ? explicitTpl.template_key : MODULE_TO_TARGET[nextMod];
+    setSelectedTemplateKey(targetKey);
     const cats = MODULE_CATEGORIES[nextMod];
-    const nextCat = cats[0] ?? "IAF_SERVING";
+    const nextCat =
+      explicitTpl?.default_station_category &&
+      cats.includes(explicitTpl.default_station_category)
+        ? explicitTpl.default_station_category
+        : cats[0] ?? "IAF_SERVING";
     setCategory(nextCat);
 
     const days =
@@ -363,6 +543,10 @@ export function EnrollmentAndQrRenewTab({
     } else if (nextMod === "CONTRACTOR_INSTITUTIONAL") {
       setResidencyType("OUTSIDE_CIVIL");
       setSponsorType("LABOUR_SUPERVISOR");
+      setContractorMode("LINK_WORKER");
+      setContractorParentId("");
+      setSelectedContractorParent(null);
+      setContractorOrgAnchorOnly(false);
       setRelationshipLabel("CONTRACT_WORKER");
       setPvStatus(activePolicy?.provisional_pv_allowed ? "PROVISIONAL_ONLINE" : "VERIFIED");
     } else if (nextMod === "DOMESTIC_AND_GUEST") {
@@ -378,12 +562,18 @@ export function EnrollmentAndQrRenewTab({
       setRankOrTitle("");
       setUnitOrOrg("");
       setTradeOrBranch("");
+      setIsGovtEmployee(false);
       setSponsorType("AF_PERSONNEL");
       setFamilyRelationPreset("SPOUSE");
       setRelationshipLabel("SPOUSE");
     }
 
     setGatePerms(defaultGatesForModule(nextMod));
+  }
+
+  function handleSelectPassTemplate(tpl: FormTemplateResponse) {
+    const mappedModule = TARGET_TO_MODULE[tpl.base_target] ?? "MASTER_PERSONNEL";
+    handleSelectModule(mappedModule, tpl);
   }
 
   function handleSelectCategory(nextCat: StationCategory) {
@@ -394,30 +584,41 @@ export function EnrollmentAndQrRenewTab({
     setValidUntil(addDaysIso(days));
     if (nextCat === "QUARTER_GUEST") {
       setRelationshipLabel("QUARTER_GUEST");
+    } else if (nextCat === "DOMESTIC_SERVANT") {
+      setRelationshipLabel("DOMESTIC_HELPER");
     }
   }
 
   function handleValidateStep0(): string | null {
-    if (module === "DEPENDENT_FAMILY" && !sponsorId.trim()) {
-      return "Search and select the linked Sponsor Employee before continuing.";
+    if (
+      (module === "DEPENDENT_FAMILY" || module === "DOMESTIC_AND_GUEST") &&
+      !sponsorId.trim()
+    ) {
+      return "Search and select the linked Sponsor (Employee, Contractor, or Shop) before continuing.";
     }
     if (module === "DEPENDENT_FAMILY" && !relationshipLabel.trim()) {
       return "Select or specify how the dependent is connected with the employee.";
     }
+    if (
+      module === "CONTRACTOR_INSTITUTIONAL" &&
+      contractorMode === "LINK_WORKER" &&
+      !contractorParentId.trim()
+    ) {
+      return "Search & select the existing Contractor / Shop Master, or click '+ Create New Contractor / Agency / Shop Master Instead'.";
+    }
     if (!fullName.trim()) {
       return "Enter the pass holder's full name before continuing.";
     }
-    if (module === "DEPENDENT_FAMILY" && !quarterOrAddress.trim()) {
-      return "Enter or fetch the dependent's Permanent Address before continuing.";
+    if (
+      module === "DEPENDENT_FAMILY" &&
+      !isGovtEmployee &&
+      isBuiltinFieldVisible(activeSchema, "quarter_or_address", true) &&
+      !quarterOrAddress.trim()
+    ) {
+      return `Enter or fetch the dependent's ${getBuiltinFieldLabel(activeSchema, "quarter_or_address", "Permanent Address")} before continuing.`;
     }
     if (module === "MASTER_PERSONNEL" && !serviceNo.trim()) {
       return "Service Number or Employee ID is mandatory for Station Personnel.";
-    }
-    if (module === "CONTRACTOR_INSTITUTIONAL" && !serviceNo.trim()) {
-      return "Contractor Worker ID / Permit Reference is required for Contractors.";
-    }
-    if (module === "SCHOOL_AND_VETERAN" && category === "EX_SERVICEMAN" && !echsOrPpoNo.trim() && !serviceNo.trim()) {
-      return "Provide ECHS Card / PPO Number or Service Number for Ex-Servicemen.";
     }
     if (
       module === "SCHOOL_AND_VETERAN" &&
@@ -426,6 +627,83 @@ export function EnrollmentAndQrRenewTab({
     ) {
       return "School Code and Student Roll Number are required for KV School passes.";
     }
+
+    const builtinTextChecks: {
+      key: string;
+      val: string;
+      applicable: boolean;
+      fallbackRequired?: boolean;
+    }[] = [
+      { key: "rank_or_title", val: rankOrTitle, applicable: module !== "DEPENDENT_FAMILY" || isGovtEmployee },
+      { key: "unit_or_org", val: unitOrOrg, applicable: module !== "DEPENDENT_FAMILY" || isGovtEmployee },
+      { key: "trade_or_branch", val: tradeOrBranch, applicable: module !== "DEPENDENT_FAMILY" || isGovtEmployee },
+      { key: "quarter_or_address", val: quarterOrAddress, applicable: true },
+      { key: "phone", val: phone, applicable: true },
+      { key: "rfid_card_no", val: rfidCardNo, applicable: true },
+      { key: "gov_id_type", val: govIdType, applicable: true },
+      {
+        key: "quarter_no",
+        val: quarterNo,
+        applicable: module === "DEPENDENT_FAMILY" || module === "DOMESTIC_AND_GUEST",
+      },
+      {
+        key: "pv_reference_no",
+        val: pvReferenceNo,
+        applicable:
+          (module === "DOMESTIC_AND_GUEST" || module === "CONTRACTOR_INSTITUTIONAL") &&
+          pvStatus !== "NOT_REQUIRED",
+      },
+      {
+        key: "echs_or_ppo_no",
+        val: echsOrPpoNo,
+        applicable: module === "SCHOOL_AND_VETERAN" && category === "EX_SERVICEMAN",
+      },
+      {
+        key: "student_class_section",
+        val: studentClassSection,
+        applicable: module === "SCHOOL_AND_VETERAN" && category === "SCHOOL_GUARDIAN_STUDENT",
+      },
+    ];
+    for (const chk of builtinTextChecks) {
+      if (
+        chk.applicable &&
+        isBuiltinFieldRequired(activeSchema, chk.key, chk.fallbackRequired ?? false) &&
+        !chk.val.trim()
+      ) {
+        return `Form field "${getBuiltinFieldLabel(activeSchema, chk.key, chk.key)}" is marked mandatory.`;
+      }
+    }
+
+    if (validUntil < validFrom) {
+      return "Valid Until date must be on or after Valid From date.";
+    }
+    if (validUntil === validFrom && validUntilTime < validFromTime) {
+      return "Until Time (24H) must be on or after From Time (24H) when dates match.";
+    }
+    if (attachVehiclesEnabled) {
+      if (attachedVehicles.length === 0) {
+        return "Add at least one vehicle or turn off Attach Vehicle.";
+      }
+      for (let i = 0; i < attachedVehicles.length; i += 1) {
+        const veh = attachedVehicles[i]!;
+        if (veh.plateNumber.trim().length < 4) {
+          return `Attached Vehicle #${i + 1}: enter a valid License Plate Number (min 4 chars).`;
+        }
+        if (veh.permitValidUntil < veh.permitValidFrom) {
+          return `Attached Vehicle #${i + 1}: Permit Valid Until cannot be earlier than Permit Valid From.`;
+        }
+        if (
+          veh.permitValidUntil === veh.permitValidFrom &&
+          veh.permitValidUntilTime < veh.permitValidFromTime
+        ) {
+          return `Attached Vehicle #${i + 1}: Permit Until Time (24H) must be on or after From Time (24H).`;
+        }
+      }
+    }
+
+    const schemaErr = validateSchemaCustomFields(activeSchema, customValues);
+    if (schemaErr) return schemaErr;
+
     for (const cf of activeCustomFields) {
       if (cf.required) {
         const val = customValues[cf.field_key];
@@ -444,7 +722,7 @@ export function EnrollmentAndQrRenewTab({
       setErrorMsg(issue);
       return;
     }
-    setWizardStep(1);
+    setWizardStep(isOrgAnchorOnly ? 2 : 1);
   }
 
   function handleAdvanceToStep2() {
@@ -460,13 +738,11 @@ export function EnrollmentAndQrRenewTab({
   }
 
   function buildEnrollPayload(): Record<string, unknown> {
-    const cleanedCustom: Record<string, unknown> = {};
-    for (const cf of activeCustomFields) {
-      const val = customValues[cf.field_key];
-      if (val !== undefined && val !== null && String(val).trim() !== "") {
-        cleanedCustom[cf.field_key] = val;
-      }
-    }
+    const cleanedCustom = sanitizeCustomMetadataForSubmit(
+      activeSchema,
+      customValues,
+      activeCustomFields
+    );
 
     const { backendPermissions, localSchedules } =
       resolvePermissionsAndLocalSchedules(
@@ -490,9 +766,21 @@ export function EnrollmentAndQrRenewTab({
       gov_id_verified_offline: govIdVerifiedOffline,
       gov_id_type: govIdType.trim() || null,
       valid_from: validFrom,
+      valid_from_time: validFromTime || "00:00",
       valid_until: validUntil,
+      valid_until_time: validUntilTime || "23:59",
       gate_permissions: backendPermissions,
+      form_template_key: activePassTemplate?.template_key ?? null,
       custom_metadata: cleanedCustom,
+      ...(attachVehiclesEnabled && attachedVehicles.length > 0
+        ? {
+            attached_vehicles: draftsToAttachedVehiclePayload(
+              attachedVehicles,
+              activeVehicleTemplate?.template_key ?? null,
+              activeVehicleTemplate?.schema_payload ?? null
+            ),
+          }
+        : {}),
     };
 
     if (module === "MASTER_PERSONNEL") {
@@ -507,16 +795,18 @@ export function EnrollmentAndQrRenewTab({
     if (module === "DEPENDENT_FAMILY") {
       return {
         ...base,
-        rank_or_title: null,
-        unit_or_org: null,
-        trade_or_branch: null,
+        rank_or_title: isGovtEmployee ? rankOrTitle.trim() || null : null,
+        unit_or_org: isGovtEmployee ? unitOrOrg.trim() || null : null,
+        trade_or_branch: isGovtEmployee ? tradeOrBranch.trim() || null : null,
         enrollment_module: module,
         category: "FAMILY_DEPENDENT",
         sponsor_identity_id: sponsorId.trim(),
         sponsor_type: sponsorType,
         relationship_label: relationshipLabel.trim() || "DEPENDENT",
         quarter_no: quarterNo.trim() || null,
-        service_or_emp_no: null,
+        service_or_emp_no: isGovtEmployee
+          ? serviceNo.trim().toUpperCase() || null
+          : null,
         is_govt_employee: isGovtEmployee,
       };
     }
@@ -543,14 +833,25 @@ export function EnrollmentAndQrRenewTab({
     }
 
     if (module === "CONTRACTOR_INSTITUTIONAL") {
+      const anchorOnly = contractorMode === "CREATE_MASTER" && contractorOrgAnchorOnly;
       return {
         ...base,
         enrollment_module: module,
         category,
+        gate_permissions: anchorOnly ? [] : backendPermissions,
         org_prefix: orgPrefix.trim().toUpperCase() || null,
-        service_or_emp_no: serviceNo.trim().toUpperCase() || null,
+        service_or_emp_no: null,
+        parent_contractor_id:
+          contractorMode === "LINK_WORKER"
+            ? contractorParentId.trim() || null
+            : null,
+        is_org_anchor_only: anchorOnly,
         sponsor_type: sponsorType,
-        relationship_label: relationshipLabel.trim() || "CONTRACT_WORKER",
+        relationship_label:
+          relationshipLabel.trim() ||
+          (contractorMode === "CREATE_MASTER"
+            ? "CONTRACTOR_MASTER"
+            : "CONTRACT_WORKER"),
         pv_status: pvStatus,
         pv_reference_no: pvReferenceNo.trim() || null,
         pv_valid_until: pvStatus === "NOT_REQUIRED" ? null : pvValidUntil || null,
@@ -601,10 +902,24 @@ export function EnrollmentAndQrRenewTab({
             },
           });
         }
+        const enrolledVehicleCount =
+          attachVehiclesEnabled ? attachedVehicles.length : 0;
         setStagedDocs([]);
+        setAttachedVehicles([]);
+        setAttachVehiclesEnabled(false);
         setLastCreatedIdentity(created);
         setStatusMsg(
-          `Pass ${created.display_pass_code} (${created.full_name}) enrolled & counted INSIDE at Pass Section (PIN ${created.device_pin ?? "Pending"}). Timed FRT Capture ready below.`
+          created.device_pin !== null
+            ? `Pass ${created.display_pass_code} (${created.full_name}) enrolled & counted INSIDE at Pass Section (PIN ${created.device_pin})${
+                enrolledVehicleCount > 0
+                  ? ` + ${enrolledVehicleCount} attached vehicle(s) registered`
+                  : ""
+              }. Timed FRT Capture ready below.`
+            : `Organization anchor ${created.display_pass_code} (${created.full_name}) registered (No FRT Gate Access / PIN)${
+                enrolledVehicleCount > 0
+                  ? ` + ${enrolledVehicleCount} attached vehicle(s) registered`
+                  : ""
+              }.`
         );
         setBioAction(null);
         if (created.device_pin !== null) {
@@ -625,11 +940,12 @@ export function EnrollmentAndQrRenewTab({
             body: {
               qr_tokens: scannedQueue.map((item) => item.qr_token),
               new_valid_until: batchNewValidUntil,
+              new_valid_until_time: batchNewValidUntilTime || "23:59",
             },
           }
         );
         setStatusMsg(
-          `Batch renewed ${resp.renewed_count} pass(es) until ${batchNewValidUntil}: ${resp.renewed_pass_codes.join(", ")}`
+          `Batch renewed ${resp.renewed_count} pass(es) until ${batchNewValidUntil} ${batchNewValidUntilTime || "23:59"}: ${resp.renewed_pass_codes.join(", ")}`
         );
         setScannedQueue([]);
         setBioAction(null);
@@ -781,28 +1097,26 @@ export function EnrollmentAndQrRenewTab({
               <Step
                 step={0}
                 label={
-                  module === "DEPENDENT_FAMILY"
-                    ? "Sponsor & Dependent Details"
+                  module === "DEPENDENT_FAMILY" ||
+                  module === "DOMESTIC_AND_GUEST" ||
+                  module === "CONTRACTOR_INSTITUTIONAL"
+                    ? "Sponsor / Firm & Identity"
                     : "Category & Identity"
                 }
                 description={
                   module === "DEPENDENT_FAMILY"
                     ? "Link employee, relationship & address"
-                    : "Select module & pass holder"
+                    : module === "DOMESTIC_AND_GUEST"
+                      ? "Link sponsor (employee / shop) & ID"
+                      : module === "CONTRACTOR_INSTITUTIONAL"
+                        ? "Link branch worker or create firm master"
+                        : "Select module & pass holder"
                 }
               />
               <Step
                 step={1}
-                label={
-                  module === "DEPENDENT_FAMILY"
-                    ? "Gate & Shift Matrix"
-                    : "Sponsor & Gate Matrix"
-                }
-                description={
-                  module === "DEPENDENT_FAMILY"
-                    ? "Permitted gates & shift timings"
-                    : "Quarter link & shift hours"
-                }
+                label="Gate & Shift Matrix"
+                description="Permitted gates & shift timings"
               />
               <Step
                 step={2}
@@ -816,29 +1130,84 @@ export function EnrollmentAndQrRenewTab({
             <VStack gap={3}>
               <Card padding={4}>
                 <VStack gap={3}>
-                  <Text weight="semibold">1. Choose Pass Category Group</Text>
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                    <VStack gap={0.5}>
+                      <Text weight="semibold">1. Choose Pass Category Group</Text>
+                      {activePassTemplate && (
+                        <Text type="supporting" color="secondary">
+                          Active Form: {activePassTemplate.title} · {activePassTemplate.form_type_label}
+                        </Text>
+                      )}
+                    </VStack>
+                    <ExcelTemplateToolbar
+                      templateKey={activePassTemplate?.template_key ?? MODULE_TO_TARGET[module]}
+                      templateTitle={activePassTemplate?.title ?? ENROLLMENT_MODULE_META[module].label}
+                      token={token}
+                      onImportCompleted={loadDirectory}
+                    />
+                  </HStack>
                   <Grid columns={{ minWidth: 230, max: 3 }} gap={2}>
                     {ALL_MODULES.map((mod) => {
                       const meta = ENROLLMENT_MODULE_META[mod];
+                      const builtinKey = MODULE_TO_TARGET[mod];
+                      const builtinTpl = passTemplates.find((t) => t.template_key === builtinKey);
+                      const isSelected =
+                        module === mod &&
+                        (!activePassTemplate || activePassTemplate.is_builtin_default);
+                      const cardLabel =
+                        builtinTpl && builtinTpl.version_no > 1
+                          ? builtinTpl.title
+                          : meta.label;
+                      const cardDesc =
+                        builtinTpl && builtinTpl.version_no > 1 && builtinTpl.description
+                          ? builtinTpl.description
+                          : meta.description;
                       return (
                         <SelectableCard
                           key={mod}
-                          label={meta.label}
-                          isSelected={module === mod}
+                          label={cardLabel}
+                          isSelected={isSelected}
                           onChange={() => handleSelectModule(mod)}
-                          variant={module === mod ? "blue" : "default"}
+                          variant={isSelected ? "blue" : "default"}
                           padding={3}
                         >
                           <VStack gap={1}>
                             <HStack hAlign="between" vAlign="center">
-                              <Text weight="semibold">{meta.label}</Text>
+                              <Text weight="semibold">{cardLabel}</Text>
                               <Badge
                                 label={`${meta.defaultValidityDays}d`}
-                                variant={module === mod ? "info" : "neutral"}
+                                variant={isSelected ? "info" : "neutral"}
                               />
                             </HStack>
                             <Text type="supporting" color="secondary">
-                              {meta.description}
+                              {cardDesc}
+                            </Text>
+                          </VStack>
+                        </SelectableCard>
+                      );
+                    })}
+                    {customPassTemplates.map((tpl) => {
+                      const mappedMod = TARGET_TO_MODULE[tpl.base_target] ?? "MASTER_PERSONNEL";
+                      const isSelected = activePassTemplate?.template_key === tpl.template_key;
+                      return (
+                        <SelectableCard
+                          key={tpl.template_key}
+                          label={tpl.title}
+                          isSelected={isSelected}
+                          onChange={() => handleSelectPassTemplate(tpl)}
+                          variant={isSelected ? "blue" : "default"}
+                          padding={3}
+                        >
+                          <VStack gap={1}>
+                            <HStack hAlign="between" vAlign="center" gap={1}>
+                              <Text weight="semibold">{tpl.title}</Text>
+                              <Badge
+                                label="Custom Form"
+                                variant={isSelected ? "info" : "purple"}
+                              />
+                            </HStack>
+                            <Text type="supporting" color="secondary">
+                              {tpl.description || `${ENROLLMENT_MODULE_META[mappedMod].label} (${tpl.form_type_label})`}
                             </Text>
                           </VStack>
                         </SelectableCard>
@@ -848,33 +1217,47 @@ export function EnrollmentAndQrRenewTab({
                 </VStack>
               </Card>
 
-              {module === "DEPENDENT_FAMILY" && (
+              {(module === "DEPENDENT_FAMILY" || module === "DOMESTIC_AND_GUEST") && (
                 <Card padding={4}>
                   <VStack gap={3}>
                     <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                       <VStack gap={0.5}>
                         <Text weight="semibold">
-                          2. Link to Station Employee (Sponsor Lookup)
+                          2.{" "}
+                          {module === "DEPENDENT_FAMILY"
+                            ? "Link to Station Employee (Sponsor Lookup)"
+                            : "Link Sponsor (Station Employee / Contractor / Shop)"}
                         </Text>
                         <Text type="supporting" color="secondary">
-                          Type the employee&apos;s Service / ID No or name to search live and select who this family member is linked with
+                          {module === "DEPENDENT_FAMILY"
+                            ? "Search the employee by Service / ID No or name to link this family member"
+                            : "Search any active Station Employee, Contractor Master, or Commercial Shop owner sponsoring this helper or guest"}
                         </Text>
                       </VStack>
                       <Badge
-                        label="Rank / Unit / Trade Auto-Inherited"
+                        label={
+                          module === "DEPENDENT_FAMILY"
+                            ? "Rank / Unit / Trade Auto-Inherited"
+                            : "Backend Unique Child Pass (.S / .G)"
+                        }
                         variant="info"
                       />
                     </HStack>
 
                     <IdentityPickerField
                       searchFirstMode
-                      label="Search Employee by ID No or Name"
+                      label={
+                        module === "DEPENDENT_FAMILY"
+                          ? "Search Employee by ID No or Name"
+                          : "Search Sponsor (Employee, Contractor, or Shop)"
+                      }
                       value={sponsorId}
                       selectedIdentity={selectedSponsor}
                       onChange={(v, picked) => {
                         setSponsorId(v);
                         if (picked) {
                           setSelectedSponsor(picked);
+                          setSponsorType(inferSponsorTypeFromCategory(picked.category));
                           if (picked.quarter_or_address && !quarterNo) {
                             setQuarterNo(picked.quarter_or_address);
                           }
@@ -884,45 +1267,246 @@ export function EnrollmentAndQrRenewTab({
                       }}
                       token={token}
                       isRequired
-                      placeholder="Enter Service / Employee ID No (e.g. 11111, IAF-31892) or Name..."
+                      placeholder={
+                        module === "DEPENDENT_FAMILY"
+                          ? "Enter Service / Employee ID No (e.g. 11111, IAF-31892) or Name..."
+                          : "Search Service No, Contractor Code (MES-0001 / SHP-0001), or Name..."
+                      }
                     />
 
                     <Grid columns={{ minWidth: 230, max: 3 }} gap={3}>
-                      <Selector
-                        label="Relationship with Selected Employee"
-                        isRequired
-                        value={familyRelationPreset}
-                        onChange={(v) => {
-                          const nextPreset = v || "SPOUSE";
-                          setFamilyRelationPreset(nextPreset);
-                          if (nextPreset === "OTHER_DEPENDENT") {
-                            setRelationshipLabel("");
+                      {module === "DEPENDENT_FAMILY" ? (
+                        <>
+                          <Selector
+                            placement="below"
+                            label="Relationship with Selected Employee"
+                            isRequired
+                            value={familyRelationPreset}
+                            onChange={(v) => {
+                              const nextPreset = v || "SPOUSE";
+                              setFamilyRelationPreset(nextPreset);
+                              if (nextPreset === "OTHER_DEPENDENT") {
+                                setRelationshipLabel("");
+                              } else {
+                                setRelationshipLabel(nextPreset);
+                              }
+                            }}
+                            options={FAMILY_RELATION_PRESETS.map((opt) => ({
+                              label: opt.label,
+                              value: opt.value,
+                            }))}
+                          />
+                          {familyRelationPreset === "OTHER_DEPENDENT" && (
+                            <TextInput
+                              label="Specify Connection / Relationship"
+                              value={relationshipLabel}
+                              onChange={setRelationshipLabel}
+                              isRequired
+                              placeholder="e.g., SISTER, DEPENDENT GUARDIAN"
+                            />
+                          )}
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="quarter_no"
+                            fallbackLabel="Station Quarter Number"
+                            fallbackPlaceholder="e.g., 14-B (auto-filled if linked)"
+                            value={quarterNo}
+                            onChange={setQuarterNo}
+                          />
+                        </>
+                      ) : (
+                        <>
+                          {isBuiltinFieldVisible(activeSchema, "sponsor_type", true) && (
+                            <Selector
+                              placement="below"
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "sponsor_type",
+                                "Sponsor Classification"
+                              )}
+                              value={sponsorType}
+                              onChange={(v) => setSponsorType(v as SponsorType)}
+                              options={(
+                                Object.keys(SPONSOR_TYPE_LABELS) as SponsorType[]
+                              ).map((st) => ({
+                                label: SPONSOR_TYPE_LABELS[st],
+                                value: st,
+                              }))}
+                            />
+                          )}
+                          {isBuiltinFieldVisible(activeSchema, "relationship_label", true) && (
+                            <Selector
+                              placement="below"
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "relationship_label",
+                                "Engagement / Role Label"
+                              )}
+                              value={relationshipLabel}
+                              onChange={(v) =>
+                                setRelationshipLabel(v || "DOMESTIC_HELPER")
+                              }
+                              options={DOMESTIC_RELATION_PRESETS.map((opt) => ({
+                                label: opt.label,
+                                value: opt.value,
+                              }))}
+                            />
+                          )}
+                          {isBuiltinFieldVisible(activeSchema, "quarter_no", true) && (
+                            <TextInput
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "quarter_no",
+                                "Quarter / Shop Location"
+                              )}
+                              value={quarterNo}
+                              onChange={setQuarterNo}
+                              isRequired={isBuiltinFieldRequired(activeSchema, "quarter_no", false)}
+                              isOptional={!isBuiltinFieldRequired(activeSchema, "quarter_no", false)}
+                              placeholder={
+                                getBuiltinFieldPlaceholder(
+                                  activeSchema,
+                                  "quarter_no",
+                                  "e.g., Qtr 14-B or Shop #3"
+                                ) ?? "e.g., Qtr 14-B or Shop #3"
+                              }
+                            />
+                          )}
+                        </>
+                      )}
+                    </Grid>
+
+                    {module === "DEPENDENT_FAMILY" &&
+                      isBuiltinFieldVisible(activeSchema, "is_govt_employee", true) && (
+                        <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                          <Switch
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "is_govt_employee",
+                              "Government-Employed Spouse"
+                            )}
+                            value={isGovtEmployee}
+                            onChange={setIsGovtEmployee}
+                          />
+                          {isGovtEmployee && (
+                            <Badge
+                              variant="blue"
+                              label="Full Station Personnel fields enabled below"
+                            />
+                          )}
+                        </HStack>
+                      )}
+                  </VStack>
+                </Card>
+              )}
+
+              {module === "CONTRACTOR_INSTITUTIONAL" && (
+                <Card padding={4}>
+                  <VStack gap={3}>
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                      <VStack gap={0.5}>
+                        <Text weight="semibold">
+                          2.{" "}
+                          {contractorMode === "LINK_WORKER"
+                            ? "Link Branch / Worker to Existing Contractor or Shop"
+                            : "Create New Contractor / Agency / Commercial Shop Master"}
+                        </Text>
+                        <Text type="supporting" color="secondary">
+                          {contractorMode === "LINK_WORKER"
+                            ? "Search an enrolled firm or shopkeeper to generate a unique branch pass (.W1, .W2) automatically on the server."
+                            : "Backend auto-assigns a globally unique contractor/shop ID (e.g., MES-0001, AGN-0001, SHP-0001) so workers can link under it."}
+                        </Text>
+                      </VStack>
+                      <Button
+                        size="sm"
+                        variant={
+                          contractorMode === "LINK_WORKER" ? "secondary" : "primary"
+                        }
+                        label={
+                          contractorMode === "LINK_WORKER"
+                            ? "+ Create New Contractor / Agency / Shop Master Instead"
+                            : "Link Branch / Worker to Existing Firm Instead"
+                        }
+                        onClick={() => {
+                          if (contractorMode === "LINK_WORKER") {
+                            setContractorMode("CREATE_MASTER");
+                            setContractorParentId("");
+                            setSelectedContractorParent(null);
+                            setRelationshipLabel("CONTRACTOR_MASTER");
                           } else {
-                            setRelationshipLabel(nextPreset);
+                            setContractorMode("LINK_WORKER");
+                            setContractorOrgAnchorOnly(false);
+                            setRelationshipLabel("CONTRACT_WORKER");
                           }
                         }}
-                        options={FAMILY_RELATION_PRESETS.map((opt) => ({
-                          label: opt.label,
-                          value: opt.value,
-                        }))}
                       />
-                      {familyRelationPreset === "OTHER_DEPENDENT" && (
-                        <TextInput
-                          label="Specify Connection / Relationship"
-                          value={relationshipLabel}
-                          onChange={setRelationshipLabel}
+                    </HStack>
+
+                    {contractorMode === "LINK_WORKER" ? (
+                      <>
+                        <IdentityPickerField
+                          searchFirstMode
+                          label="Search Existing Contractor / Agency / Shop"
+                          value={contractorParentId}
+                          selectedIdentity={selectedContractorParent}
+                          onChange={(v, picked) => {
+                            setContractorParentId(v);
+                            if (picked) {
+                              setSelectedContractorParent(picked);
+                              setSponsorType(
+                                inferSponsorTypeFromCategory(picked.category)
+                              );
+                              if (!unitOrOrg.trim()) {
+                                setUnitOrOrg(
+                                  picked.unit_or_org ?? picked.full_name
+                                );
+                              }
+                            } else if (!v) {
+                              setSelectedContractorParent(null);
+                            }
+                          }}
+                          token={token}
                           isRequired
-                          placeholder="e.g., SISTER, DEPENDENT GUARDIAN"
+                          placeholder="Search by MES-0001, SHP-0001, firm name, or shopkeeper..."
                         />
-                      )}
-                      <TextInput
-                        label="Station Quarter Number"
-                        value={quarterNo}
-                        onChange={setQuarterNo}
-                        isOptional
-                        placeholder="e.g., 14-B (auto-filled if linked)"
-                      />
-                    </Grid>
+                        <Grid columns={{ minWidth: 220, max: 2 }} gap={3}>
+                          <Selector
+                            placement="below"
+                            label="Branch / Worker Role"
+                            value={relationshipLabel}
+                            onChange={(v) =>
+                              setRelationshipLabel(v || "CONTRACT_WORKER")
+                            }
+                            options={CONTRACTOR_BRANCH_ROLES.map((opt) => ({
+                              label: opt.label,
+                              value: opt.value,
+                            }))}
+                          />
+                          <TextInput
+                            label="Custom Role Note (if applicable)"
+                            value={rankOrTitle}
+                            onChange={setRankOrTitle}
+                            isOptional
+                            placeholder="e.g., Electrician, Canteen Boy"
+                          />
+                        </Grid>
+                      </>
+                    ) : (
+                      <Grid columns={{ minWidth: 230, max: 2 }} gap={3}>
+                        <TextInput
+                          label="Firm / Shop Short Prefix (Optional)"
+                          value={orgPrefix}
+                          onChange={setOrgPrefix}
+                          isOptional
+                          placeholder="e.g., APEX, MESB, SHP (Auto-ID assigned on save)"
+                        />
+                        <Switch
+                          label="Org Anchor Only (No FRT Gate Access / PIN)"
+                          value={contractorOrgAnchorOnly}
+                          onChange={setContractorOrgAnchorOnly}
+                        />
+                      </Grid>
+                    )}
                   </VStack>
                 </Card>
               )}
@@ -931,8 +1515,12 @@ export function EnrollmentAndQrRenewTab({
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                     <Text weight="semibold">
-                      {module === "DEPENDENT_FAMILY"
-                        ? "3. Dependent Personal Details & Validity"
+                      {module === "DEPENDENT_FAMILY" ||
+                      module === "DOMESTIC_AND_GUEST" ||
+                      module === "CONTRACTOR_INSTITUTIONAL"
+                        ? isGovtEmployee && module === "DEPENDENT_FAMILY"
+                          ? "3. Government-Employed Spouse — Full Station Personnel Fields"
+                          : "3. Pass Holder Details & Validity"
                         : "2. Identity Details & Validity"}
                     </Text>
                     <HStack gap={2} vAlign="center" wrap="wrap">
@@ -950,157 +1538,264 @@ export function EnrollmentAndQrRenewTab({
                     </HStack>
                   </HStack>
 
-                  {module === "DEPENDENT_FAMILY" ? (
+                  {module === "DEPENDENT_FAMILY" && !isGovtEmployee ? (
                     <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                       <TextInput
-                        label="Full Legal Name"
+                        label={getBuiltinFieldLabel(activeSchema, "full_name", "Full Legal Name")}
                         value={fullName}
                         onChange={setFullName}
                         isRequired
-                        placeholder="As printed on Card / Offline QR"
+                        placeholder={
+                          getBuiltinFieldPlaceholder(
+                            activeSchema,
+                            "full_name",
+                            "As printed on Card / Offline QR"
+                          ) ?? "As printed on Card / Offline QR"
+                        }
                       />
-                      <TextInput
-                        label="Permanent Address"
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="quarter_or_address"
+                        fallbackLabel="Permanent Address"
+                        fallbackPlaceholder="Permanent home address (or Fetch from Card/QR)"
+                        fallbackRequired
                         value={quarterOrAddress}
                         onChange={setQuarterOrAddress}
-                        isRequired
-                        placeholder="Permanent home address (or Fetch from Card/QR)"
                       />
-                      <TextInput
-                        label="Contact Phone"
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="phone"
+                        fallbackLabel="Contact Phone"
+                        fallbackPlaceholder="10-digit station/mobile number"
                         value={phone}
                         onChange={setPhone}
-                        isOptional
-                        placeholder="10-digit station/mobile number"
                       />
                       <DateInput
-                        label="Valid From"
+                        label={getBuiltinFieldLabel(activeSchema, "valid_from", "Valid From")}
                         value={toIsoDateString(validFrom)}
                         onChange={(v) => v && setValidFrom(v)}
                         format="system_date"
                         presentation="native"
                         isRequired
                       />
+                      <TimeInput
+                        label="From Time (24H)"
+                        hourFormat="24h"
+                        presentation="native"
+                        value={toIsoTimeString(validFromTime, "00:00")}
+                        onChange={(v) => setValidFromTime(v ?? "00:00")}
+                        isRequired
+                      />
                       <DateInput
-                        label="Valid Until (Auto-calculated from Policy)"
+                        label={getBuiltinFieldLabel(
+                          activeSchema,
+                          "valid_until",
+                          "Valid Until (Auto-calculated from Policy)"
+                        )}
                         value={toIsoDateString(validUntil)}
                         onChange={(v) => v && setValidUntil(v)}
                         format="system_date"
                         presentation="native"
                         isRequired
                       />
-                      <TextInput
-                        label="Assigned RFID Token (if any)"
+                      <TimeInput
+                        label="Until Time (24H)"
+                        hourFormat="24h"
+                        presentation="native"
+                        value={toIsoTimeString(validUntilTime, "23:59")}
+                        onChange={(v) => setValidUntilTime(v ?? "23:59")}
+                        isRequired
+                      />
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="rfid_card_no"
+                        fallbackLabel="Assigned RFID Token (if any)"
+                        fallbackPlaceholder="Card serial"
                         value={rfidCardNo}
                         onChange={setRfidCardNo}
-                        isOptional
-                        placeholder="Card serial"
                       />
                     </Grid>
                   ) : (
                     <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                      <Selector
-                        label="Station Category"
-                        value={category}
-                        onChange={(v) => handleSelectCategory(v as StationCategory)}
-                        options={MODULE_CATEGORIES[module].map((cat) => ({
-                          label: humanCategoryLabel(cat),
-                          value: cat,
-                        }))}
-                      />
+                      {module !== "DEPENDENT_FAMILY" && (
+                        <Selector
+                          placement="below"
+                          label={getBuiltinFieldLabel(
+                            activeSchema,
+                            "category",
+                            "Station Category"
+                          )}
+                          value={category}
+                          onChange={(v) => handleSelectCategory(v as StationCategory)}
+                          options={MODULE_CATEGORIES[module].map((cat) => ({
+                            label: humanCategoryLabel(cat),
+                            value: cat,
+                          }))}
+                        />
+                      )}
                       <TextInput
-                        label="Full Legal Name"
+                        label={getBuiltinFieldLabel(activeSchema, "full_name", "Full Legal Name")}
                         value={fullName}
                         onChange={setFullName}
                         isRequired
-                        placeholder="As verified on offline ID / service record"
+                        placeholder={
+                          getBuiltinFieldPlaceholder(
+                            activeSchema,
+                            "full_name",
+                            "As verified on offline ID / service record"
+                          ) ?? "As verified on offline ID / service record"
+                        }
                       />
-                      <TextInput
-                        label={
-                          module === "CONTRACTOR_INSTITUTIONAL"
-                            ? "Contractor / Permit No"
-                            : "Service / Employee No"
-                        }
-                        value={serviceNo}
-                        onChange={setServiceNo}
-                        isRequired={
-                          module === "MASTER_PERSONNEL" ||
-                          module === "CONTRACTOR_INSTITUTIONAL"
-                        }
-                        isOptional={
-                          module !== "MASTER_PERSONNEL" &&
-                          module !== "CONTRACTOR_INSTITUTIONAL"
-                        }
-                        placeholder="e.g., IAF-31892 or MES-4421"
-                      />
-                      <TextInput
-                        label="Rank or Role Title"
+                      {module === "CONTRACTOR_INSTITUTIONAL" ? (
+                        <Card padding={2} variant="blue">
+                          <VStack gap={0.5}>
+                            <Text size="sm" weight="semibold">
+                              Unique Contractor / Branch Pass ID
+                            </Text>
+                            <Text size="sm" color="secondary">
+                              {contractorMode === "LINK_WORKER" &&
+                              selectedContractorParent
+                                ? `Auto-assigned on save: ${selectedContractorParent.display_pass_code}.W*`
+                                : orgPrefix.trim()
+                                  ? `Auto-assigned on save: ${orgPrefix.trim().toUpperCase()}-0001`
+                                  : "Backend Auto-Assigned (MES / AGN / SHP) on save"}
+                            </Text>
+                          </VStack>
+                        </Card>
+                      ) : (
+                        (module === "MASTER_PERSONNEL" ||
+                          isBuiltinFieldVisible(activeSchema, "service_or_emp_no", true)) && (
+                          <TextInput
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "service_or_emp_no",
+                              module === "MASTER_PERSONNEL"
+                                ? "Service / Employee No"
+                                : "Government / Service Employee No (if any)"
+                            )}
+                            value={serviceNo}
+                            onChange={setServiceNo}
+                            isRequired={
+                              module === "MASTER_PERSONNEL" ||
+                              isBuiltinFieldRequired(activeSchema, "service_or_emp_no", false)
+                            }
+                            isOptional={
+                              module !== "MASTER_PERSONNEL" &&
+                              !isBuiltinFieldRequired(activeSchema, "service_or_emp_no", false)
+                            }
+                            placeholder={
+                              module === "MASTER_PERSONNEL"
+                                ? "e.g., IAF-31892 or 28491-F"
+                                : "Optional Govt / Station Employee No"
+                            }
+                          />
+                        )
+                      )}
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="rank_or_title"
+                        fallbackLabel="Rank or Role Title"
+                        fallbackPlaceholder="e.g., Sqn Ldr, PGT, Section Officer"
                         value={rankOrTitle}
                         onChange={setRankOrTitle}
-                        isOptional
-                        placeholder="e.g., Sqn Ldr, Helper, Mason"
                       />
-                      <TextInput
-                        label="Unit / Squadron / Organization"
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="unit_or_org"
+                        fallbackLabel="Unit / Squadron / Organization"
+                        fallbackPlaceholder="e.g., 43 WING OPS, MES SULUR"
                         value={unitOrOrg}
                         onChange={setUnitOrOrg}
-                        isOptional
-                        placeholder="e.g., 43 WING OPS, MES SULUR"
                       />
-                      <TextInput
-                        label="Trade / Branch / Skill"
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="trade_or_branch"
+                        fallbackLabel="Trade / Branch / Skill"
+                        fallbackPlaceholder="e.g., F(P), Electrician, Admin"
                         value={tradeOrBranch}
                         onChange={setTradeOrBranch}
-                        isOptional
-                        placeholder="e.g., F(P), Electrician, Cook"
                       />
-                      <Selector
-                        label="Residency Classification"
-                        value={residencyType}
-                        onChange={(v) => setResidencyType(v as ResidencyType)}
-                        options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
-                          (rt) => ({
-                            label: RESIDENCY_LABELS[rt],
-                            value: rt,
-                          })
-                        )}
-                      />
-                      <TextInput
-                        label="Quarter No or Local Locality"
+                      {isBuiltinFieldVisible(activeSchema, "residency_type", true) && (
+                        <Selector
+                          placement="below"
+                          label={getBuiltinFieldLabel(
+                            activeSchema,
+                            "residency_type",
+                            "Residency Classification"
+                          )}
+                          value={residencyType}
+                          onChange={(v) => setResidencyType(v as ResidencyType)}
+                          options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
+                            (rt) => ({
+                              label: RESIDENCY_LABELS[rt],
+                              value: rt,
+                            })
+                          )}
+                        />
+                      )}
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="quarter_or_address"
+                        fallbackLabel={
+                          module === "DEPENDENT_FAMILY"
+                            ? "Permanent Address / Station Quarter"
+                            : "Quarter No or Local Locality"
+                        }
+                        fallbackPlaceholder="e.g., Qtr 14-B or Sulur Town"
                         value={quarterOrAddress}
                         onChange={setQuarterOrAddress}
-                        isOptional
-                        placeholder="e.g., Qtr 14-B or Sulur Town"
                       />
-                      <TextInput
-                        label="Contact Phone"
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="phone"
+                        fallbackLabel="Contact Phone"
+                        fallbackPlaceholder="10-digit station/mobile number"
                         value={phone}
                         onChange={setPhone}
-                        isOptional
-                        placeholder="10-digit station/mobile number"
                       />
                       <DateInput
-                        label="Valid From"
+                        label={getBuiltinFieldLabel(activeSchema, "valid_from", "Valid From")}
                         value={toIsoDateString(validFrom)}
                         onChange={(v) => v && setValidFrom(v)}
                         format="system_date"
                         presentation="native"
                         isRequired
                       />
+                      <TimeInput
+                        label="From Time (24H)"
+                        hourFormat="24h"
+                        presentation="native"
+                        value={toIsoTimeString(validFromTime, "00:00")}
+                        onChange={(v) => setValidFromTime(v ?? "00:00")}
+                        isRequired
+                      />
                       <DateInput
-                        label="Valid Until (Auto-calculated from Policy)"
+                        label={getBuiltinFieldLabel(
+                          activeSchema,
+                          "valid_until",
+                          "Valid Until (Auto-calculated from Policy)"
+                        )}
                         value={toIsoDateString(validUntil)}
                         onChange={(v) => v && setValidUntil(v)}
                         format="system_date"
                         presentation="native"
                         isRequired
                       />
-                      <TextInput
-                        label="Assigned RFID Token (if any)"
+                      <TimeInput
+                        label="Until Time (24H)"
+                        hourFormat="24h"
+                        presentation="native"
+                        value={toIsoTimeString(validUntilTime, "23:59")}
+                        onChange={(v) => setValidUntilTime(v ?? "23:59")}
+                        isRequired
+                      />
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="rfid_card_no"
+                        fallbackLabel="Assigned RFID Token (if any)"
+                        fallbackPlaceholder="Card serial"
                         value={rfidCardNo}
                         onChange={setRfidCardNo}
-                        isOptional
-                        placeholder="Card serial"
                       />
                     </Grid>
                   )}
@@ -1108,107 +1803,187 @@ export function EnrollmentAndQrRenewTab({
                   <Divider />
 
                   <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                    <Switch
-                      label="Offline Govt / Service ID Visually Checked"
-                      value={govIdVerifiedOffline}
-                      onChange={setGovIdVerifiedOffline}
-                    />
-                    <TextInput
-                      label="Checked Document Label"
-                      value={govIdType}
-                      onChange={setGovIdType}
-                      isOptional
-                      placeholder="e.g., Voter Card / Station ID"
-                    />
-                    {module === "DEPENDENT_FAMILY" && (
+                    {isBuiltinFieldVisible(activeSchema, "gov_id_verified_offline", true) && (
                       <Switch
-                        label="Government-Employed Spouse"
-                        value={isGovtEmployee}
-                        onChange={setIsGovtEmployee}
+                        label={getBuiltinFieldLabel(
+                          activeSchema,
+                          "gov_id_verified_offline",
+                          "Offline Govt / Service ID Visually Checked"
+                        )}
+                        value={govIdVerifiedOffline}
+                        onChange={setGovIdVerifiedOffline}
                       />
                     )}
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="gov_id_type"
+                      fallbackLabel="Checked Document Label"
+                      fallbackPlaceholder="e.g., Voter Card / Station ID"
+                      value={govIdType}
+                      onChange={setGovIdType}
+                    />
                     {(module === "DOMESTIC_AND_GUEST" ||
                       module === "CONTRACTOR_INSTITUTIONAL") && (
                       <>
-                        <Selector
-                          label="Police Verification (PV) Status"
-                          value={pvStatus}
-                          onChange={(v) => setPvStatus(v as PoliceVerificationStatus)}
-                          options={(
-                            Object.keys(PV_STATUS_LABELS) as PoliceVerificationStatus[]
-                          ).map((k) => ({
-                            label: PV_STATUS_LABELS[k],
-                            value: k,
-                          }))}
-                        />
-                        <TextInput
-                          label="PV File Reference"
+                        {isBuiltinFieldVisible(activeSchema, "pv_status", true) && (
+                          <Selector
+                            placement="below"
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "pv_status",
+                              "Police Verification (PV) Status"
+                            )}
+                            value={pvStatus}
+                            onChange={(v) => setPvStatus(v as PoliceVerificationStatus)}
+                            options={(
+                              Object.keys(PV_STATUS_LABELS) as PoliceVerificationStatus[]
+                            ).map((k) => ({
+                              label: PV_STATUS_LABELS[k],
+                              value: k,
+                            }))}
+                          />
+                        )}
+                        <SchemaAdaptableField
+                          schema={activeSchema}
+                          fieldKey="pv_reference_no"
+                          fallbackLabel="PV File Reference"
+                          fallbackPlaceholder="e.g., CBE-PV-2026-102"
                           value={pvReferenceNo}
                           onChange={setPvReferenceNo}
-                          isOptional
-                          placeholder="e.g., CBE-PV-2026-102"
                         />
-                        <DateInput
-                          label="PV Valid Until"
-                          value={toIsoDateString(pvValidUntil)}
-                          onChange={(v) => v && setPvValidUntil(v)}
-                          format="system_date"
-                          presentation="native"
-                          isDisabled={pvStatus === "NOT_REQUIRED"}
-                        />
+                        {isBuiltinFieldVisible(activeSchema, "pv_valid_until", true) && (
+                          <DateInput
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "pv_valid_until",
+                              "PV Valid Until"
+                            )}
+                            value={toIsoDateString(pvValidUntil)}
+                            onChange={(v) => v && setPvValidUntil(v)}
+                            format="system_date"
+                            presentation="native"
+                            isDisabled={pvStatus === "NOT_REQUIRED"}
+                          />
+                        )}
                       </>
                     )}
-                    {module === "CONTRACTOR_INSTITUTIONAL" && (
-                      <TextInput
-                        label="Contractor Firm / Prefix Code"
-                        value={orgPrefix}
-                        onChange={setOrgPrefix}
-                        isOptional
-                        placeholder="e.g., APEX, MES-B"
-                      />
-                    )}
-                    {module === "SCHOOL_AND_VETERAN" && category === "EX_SERVICEMAN" && (
-                      <TextInput
-                        label="ECHS / PPO Card Number"
-                        value={echsOrPpoNo}
-                        onChange={setEchsOrPpoNo}
-                        isRequired
-                        placeholder="e.g., ECHS-CB-8812"
-                      />
-                    )}
+                    {module === "SCHOOL_AND_VETERAN" &&
+                      category === "EX_SERVICEMAN" &&
+                      isBuiltinFieldVisible(activeSchema, "echs_or_ppo_no", true) && (
+                        <TextInput
+                          label={getBuiltinFieldLabel(
+                            activeSchema,
+                            "echs_or_ppo_no",
+                            "ECHS / PPO Card Number"
+                          )}
+                          value={echsOrPpoNo}
+                          onChange={setEchsOrPpoNo}
+                          isRequired={isBuiltinFieldRequired(
+                            activeSchema,
+                            "echs_or_ppo_no",
+                            false
+                          )}
+                          isOptional={
+                            !isBuiltinFieldRequired(activeSchema, "echs_or_ppo_no", false)
+                          }
+                          placeholder="Optional — leave blank to auto-assign ESM-0001"
+                        />
+                      )}
                     {module === "SCHOOL_AND_VETERAN" &&
                       category === "SCHOOL_GUARDIAN_STUDENT" && (
                         <>
                           <TextInput
-                            label="School Code"
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "school_code",
+                              "School Code"
+                            )}
                             value={schoolCode}
                             onChange={setSchoolCode}
                             isRequired
                           />
                           <TextInput
-                            label="Student Roll Number"
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "student_roll",
+                              "Student Roll Number"
+                            )}
                             value={studentRoll}
                             onChange={setStudentRoll}
                             isRequired
                           />
-                          <TextInput
-                            label="Relation & Class Section"
-                            value={studentClassSection}
-                            onChange={(v) => {
-                              setStudentClassSection(v);
-                              setRelationToStudent("GUARDIAN");
-                            }}
-                            isOptional
-                            placeholder="e.g., Class 9-B"
-                          />
-                          <Switch
-                            label="Dormant Student Profile (Guardian Pass Only)"
-                            value={dormantStudent}
-                            onChange={setDormantStudent}
-                          />
+                          {isBuiltinFieldVisible(
+                            activeSchema,
+                            "student_class_section",
+                            true
+                          ) && (
+                            <TextInput
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "student_class_section",
+                                "Relation & Class Section"
+                              )}
+                              value={studentClassSection}
+                              onChange={(v) => {
+                                setStudentClassSection(v);
+                                setRelationToStudent("GUARDIAN");
+                              }}
+                              isRequired={isBuiltinFieldRequired(
+                                activeSchema,
+                                "student_class_section",
+                                false
+                              )}
+                              isOptional={
+                                !isBuiltinFieldRequired(
+                                  activeSchema,
+                                  "student_class_section",
+                                  false
+                                )
+                              }
+                              placeholder="e.g., Class 9-B"
+                            />
+                          )}
+                          {isBuiltinFieldVisible(activeSchema, "dormant_student", true) && (
+                            <Switch
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "dormant_student",
+                                "Dormant Student Profile (Guardian Pass Only)"
+                              )}
+                              value={dormantStudent}
+                              onChange={setDormantStudent}
+                            />
+                          )}
                         </>
                       )}
                   </Grid>
+
+                  <PassAttachedVehicleSection
+                    isEnabled={attachVehiclesEnabled}
+                    onToggleEnabled={setAttachVehiclesEnabled}
+                    drafts={attachedVehicles}
+                    onChangeDrafts={setAttachedVehicles}
+                    vehicleSchema={activeVehicleTemplate?.schema_payload ?? null}
+                    passValidFrom={validFrom}
+                    passHolderName={fullName}
+                  />
+
+                  <SupportingDocsPanel
+                    token={token}
+                    identityId={lastCreatedIdentity?.id ?? null}
+                    stagedDocs={stagedDocs}
+                    onStagedDocsChange={setStagedDocs}
+                  />
+
+                  <DynamicCustomSections
+                    schema={activeSchema}
+                    values={customValues}
+                    onChangeValue={(fieldKey, nextVal) =>
+                      setCustomValues((prev) => ({ ...prev, [fieldKey]: nextVal }))
+                    }
+                    token={token}
+                    targetScope={activePassTemplate?.base_target ?? MODULE_TO_TARGET[module]}
+                  />
 
                   {activeCustomFields.length > 0 && (
                     <>
@@ -1272,6 +2047,7 @@ export function EnrollmentAndQrRenewTab({
                           if (cf.field_type === "SELECT_ENUM" && cf.allowed_options.length > 0) {
                             return (
                               <Selector
+                                placement="below"
                                 key={cf.field_key}
                                 label={cf.label}
                                 value={typeof raw === "string" ? raw : ""}
@@ -1321,7 +2097,8 @@ export function EnrollmentAndQrRenewTab({
 
           {wizardStep === 1 && (
             <VStack gap={3}>
-              {module === "DEPENDENT_FAMILY" && (
+              {(module === "DEPENDENT_FAMILY" ||
+                module === "DOMESTIC_AND_GUEST") && (
                 <Banner
                   status="info"
                   collapsible={false}
@@ -1330,67 +2107,55 @@ export function EnrollmentAndQrRenewTab({
                       ? `${selectedSponsor.rank_or_title ? `${selectedSponsor.rank_or_title} ` : ""}${selectedSponsor.full_name} (${selectedSponsor.service_or_emp_no ?? selectedSponsor.display_pass_code})`
                       : sponsorId
                   } · Relationship: ${relationshipLabel}`}
-                  description={`Permanent Address: ${quarterOrAddress || "Not specified"}${quarterNo ? ` · Station Quarter: ${quarterNo}` : ""}`}
+                  description={`Permanent Address: ${quarterOrAddress || "Not specified"}${quarterNo ? ` · Station Quarter / Firm: ${quarterNo}` : ""}`}
                 />
               )}
-              {(module === "DOMESTIC_AND_GUEST" ||
-                module === "CONTRACTOR_INSTITUTIONAL") && (
-                <Card padding={4}>
-                  <VStack gap={3}>
-                    <Text weight="semibold">Sponsor Linkage</Text>
-                    {module === "DOMESTIC_AND_GUEST" && (
-                      <IdentityPickerField
-                        label="Primary Quarter / Personnel Sponsor"
-                        value={sponsorId}
-                        selectedIdentity={selectedSponsor}
-                        onChange={(v, picked) => {
-                          setSponsorId(v);
-                          if (picked) {
-                            setSelectedSponsor(picked);
-                            if (picked.quarter_or_address && !quarterNo) {
-                              setQuarterNo(picked.quarter_or_address);
-                            }
-                          } else if (!v) {
-                            setSelectedSponsor(null);
-                          }
-                        }}
-                        token={token}
-                        isRequired
-                      />
-                    )}
-                    <Grid columns={{ minWidth: 230, max: 3 }} gap={3}>
-                      <Selector
-                        label="Sponsor Type"
-                        value={sponsorType}
-                        onChange={(v) => setSponsorType(v as SponsorType)}
-                        options={(Object.keys(SPONSOR_TYPE_LABELS) as SponsorType[]).map(
-                          (st) => ({
-                            label: SPONSOR_TYPE_LABELS[st],
-                            value: st,
-                          })
-                        )}
-                      />
-                      <TextInput
-                        label="Relationship / Engagement Label"
-                        value={relationshipLabel}
-                        onChange={setRelationshipLabel}
-                        isRequired
-                      />
-                      {module === "DOMESTIC_AND_GUEST" && (
-                        <TextInput
-                          label="Quarter Number"
-                          value={quarterNo}
-                          onChange={setQuarterNo}
-                          isOptional
-                          placeholder="e.g., 14-B"
-                        />
-                      )}
-                    </Grid>
-                  </VStack>
-                </Card>
+              {module === "CONTRACTOR_INSTITUTIONAL" && (
+                <Banner
+                  status="info"
+                  collapsible={false}
+                  title={
+                    contractorMode === "LINK_WORKER"
+                      ? `Linked Firm Master: ${
+                          selectedContractorParent
+                            ? `${selectedContractorParent.full_name} (${selectedContractorParent.display_pass_code})`
+                            : contractorParentId
+                        } · Role: ${relationshipLabel}`
+                      : contractorOrgAnchorOnly
+                        ? "New Organization Anchor Only (No FRT Gate PIN Allocated)"
+                        : `New Contractor / Agency / Shop Master (${orgPrefix.trim().toUpperCase() || "Auto-Prefixed"})`
+                  }
+                  description={
+                    contractorOrgAnchorOnly
+                      ? "Organization anchors act as parent records for linking workers (.W1, .W2) and do not need physical gate permissions."
+                      : "Assign permitted perimeter gates and shift time windows below for eSSL 38-FRT synchronization."
+                  }
+                />
               )}
 
               <Card padding={4}>
+                {isOrgAnchorOnly ? (
+                  <VStack gap={3}>
+                    <Banner
+                      status="info"
+                      collapsible={false}
+                      title="Org Anchor Only · Gate & FRT Step Skipped"
+                      description="This firm/shop master anchor has no FRT PIN or gate access. Proceed directly to review and authorizer seal."
+                    />
+                    <HStack hAlign="between">
+                      <Button
+                        variant="secondary"
+                        label="Back: Category & Identity"
+                        onClick={() => setWizardStep(0)}
+                      />
+                      <Button
+                        variant="primary"
+                        label="Next: Review Org Anchor & Create"
+                        onClick={() => setWizardStep(2)}
+                      />
+                    </HStack>
+                  </VStack>
+                ) : (
                 <VStack gap={3}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                     <VStack gap={0.5}>
@@ -1403,6 +2168,7 @@ export function EnrollmentAndQrRenewTab({
                     </VStack>
                     <HStack gap={2} wrap="wrap" vAlign="end">
                       <Selector
+                        placement="below"
                         label="Apply Shift to All Permitted"
                         value={bulkShiftCode}
                         onChange={handleApplyBulkShift}
@@ -1483,6 +2249,7 @@ export function EnrollmentAndQrRenewTab({
                             <TableCell>
                               <VStack gap={1}>
                                 <Selector
+                                  placement="below"
                                   label={`Shift window for ${gateId}`}
                                   isLabelHidden
                                   value={perm.window_code ?? ""}
@@ -1533,6 +2300,7 @@ export function EnrollmentAndQrRenewTab({
                     />
                   </HStack>
                 </VStack>
+                )}
               </Card>
             </VStack>
           )}
@@ -1579,44 +2347,69 @@ export function EnrollmentAndQrRenewTab({
                       {`${validFrom} → ${validUntil}`}
                     </MetadataListItem>
                     <MetadataListItem label="Permitted Gates">
-                      {`${permittedGateCount} of ${STATION_GATES.length} perimeter gates`}
+                      {isOrgAnchorOnly
+                        ? "None (Org Anchor Only · No FRT Gate Access)"
+                        : `${permittedGateCount} of ${STATION_GATES.length} perimeter gates`}
+                    </MetadataListItem>
+                    <MetadataListItem label="Supporting Documents Attached">
+                      {`${stagedDocs.length} verification file(s) staged`}
                     </MetadataListItem>
                   </MetadataList>
 
-                  <SupportingDocsPanel
-                    token={token}
-                    identityId={lastCreatedIdentity?.id ?? null}
-                    stagedDocs={stagedDocs}
-                    onStagedDocsChange={setStagedDocs}
-                  />
-
                   <Divider />
 
-                  <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
-                    <Selector
-                      label="Pass Gate FRT Terminal (for immediate capture)"
-                      value={selectedDeskSerial}
-                      onChange={setSelectedDeskSerial}
-                      options={deskOptions}
-                    />
-                    <VStack gap={1} hAlign="start" vAlign="end">
-                      <Text type="supporting" color="secondary">
-                        Pass Operator: {me.rank ?? ""} {me.full_name} ({me.service_no})
-                      </Text>
-                      <Button
-                        variant="primary"
-                        size="lg"
-                        label="Open Biometric Stamp & Create Pass"
-                        onClick={() => setBioAction({ kind: "CREATE_IDENTITY" })}
+                  {isOrgAnchorOnly ? (
+                    <VStack gap={2}>
+                      <Banner
+                        status="info"
+                        collapsible={false}
+                        title="Organization Anchor Only · No FRT Hardware Registration"
+                        description="No eSSL FRT PIN or gate biometric capture is needed for this anchor profile. Branch workers can be linked under this ID right after creation."
                       />
+                      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                        <Text type="supporting" color="secondary">
+                          Pass Operator: {me.rank ?? ""} {me.full_name} ({me.service_no})
+                        </Text>
+                        <Button
+                          variant="primary"
+                          size="lg"
+                          label="Open Authorizer Seal & Save Org Anchor"
+                          onClick={() => setBioAction({ kind: "CREATE_IDENTITY" })}
+                        />
+                      </HStack>
                     </VStack>
-                  </Grid>
+                  ) : (
+                    <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
+                      <Selector
+                        placement="below"
+                        label="Pass Gate FRT Terminal (for immediate capture)"
+                        value={selectedDeskSerial}
+                        onChange={setSelectedDeskSerial}
+                        options={deskOptions}
+                      />
+                      <VStack gap={1} hAlign="start" vAlign="end">
+                        <Text type="supporting" color="secondary">
+                          Pass Operator: {me.rank ?? ""} {me.full_name} ({me.service_no})
+                        </Text>
+                        <Button
+                          variant="primary"
+                          size="lg"
+                          label="Open Biometric Stamp & Create Pass"
+                          onClick={() => setBioAction({ kind: "CREATE_IDENTITY" })}
+                        />
+                      </VStack>
+                    </Grid>
+                  )}
 
                   <HStack hAlign="start">
                     <Button
                       variant="secondary"
-                      label="Back: Sponsor & Gates"
-                      onClick={() => setWizardStep(1)}
+                      label={
+                        isOrgAnchorOnly
+                          ? "Back: Identity & Org Anchor"
+                          : "Back: Sponsor & Gates"
+                      }
+                      onClick={() => setWizardStep(isOrgAnchorOnly ? 0 : 1)}
                     />
                   </HStack>
                 </VStack>
@@ -1636,33 +2429,52 @@ export function EnrollmentAndQrRenewTab({
                             {lastCreatedIdentity.full_name}
                           </Text>
                           <Badge
-                            label={`PIN ${lastCreatedIdentity.device_pin ?? "Pending"}`}
-                            variant="green"
+                            label={
+                              lastCreatedIdentity.device_pin !== null
+                                ? `PIN ${lastCreatedIdentity.device_pin}`
+                                : "Registry Only · No FRT PIN"
+                            }
+                            variant={lastCreatedIdentity.device_pin !== null ? "green" : "blue"}
                           />
                         </HStack>
                         <Text type="supporting" color="secondary">
-                          Enrolled for immediate eSSL ADMS sync &amp; QR sticky slip printing
+                          {lastCreatedIdentity.device_pin !== null
+                            ? "Enrolled for immediate eSSL ADMS sync & QR sticky slip printing"
+                            : "Organization anchor saved in station registry — ready for worker linking & QR pass card"}
                         </Text>
                       </VStack>
                       <HStack gap={2} wrap="wrap">
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={<CameraIcon width={14} height={14} />}
-                          label="Timed Face / Finger FRT Capture (60s)"
-                          onClick={() => {
-                            setFrtModalFactor("FACE");
-                            setFrtModalOpen(true);
-                          }}
-                        />
+                        {lastCreatedIdentity.device_pin !== null && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              icon={<CameraIcon width={14} height={14} />}
+                              label="Timed Face / Finger FRT Capture (60s)"
+                              onClick={() => {
+                                setFrtModalFactor("FACE");
+                                setFrtModalOpen(true);
+                              }}
+                            />
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              label="Scan Fingerprint (60s)"
+                              onClick={() => {
+                                setFrtModalFactor("FINGERPRINT");
+                                setFrtModalOpen(true);
+                              }}
+                            />
+                          </>
+                        )}
                         <Button
                           size="sm"
                           variant="secondary"
-                          label="Scan Fingerprint (60s)"
-                          onClick={() => {
-                            setFrtModalFactor("FINGERPRINT");
-                            setFrtModalOpen(true);
-                          }}
+                          icon={<PrinterIcon width={14} height={14} />}
+                          label="Show / Print Pass & QR"
+                          onClick={() =>
+                            setPassCardModalIdentity(lastCreatedIdentity)
+                          }
                         />
                         {onInspectEntity && (
                           <Button
@@ -1792,6 +2604,14 @@ export function EnrollmentAndQrRenewTab({
                     presentation="native"
                     isRequired
                   />
+                  <TimeInput
+                    label="New Expiry Time (24H)"
+                    hourFormat="24h"
+                    presentation="native"
+                    value={toIsoTimeString(batchNewValidUntilTime, "23:59")}
+                    onChange={(v) => setBatchNewValidUntilTime(v ?? "23:59")}
+                    isRequired
+                  />
                   <Button
                     size="sm"
                     variant="secondary"
@@ -1829,7 +2649,7 @@ export function EnrollmentAndQrRenewTab({
         <Card padding={4}>
           <VStack gap={3}>
             <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
-              <Grid columns={{ minWidth: 210, max: 3 }} gap={2}>
+              <Grid columns={{ minWidth: 195, max: 4 }} gap={2}>
                 <TextInput
                   label="Search Full Name"
                   value={dirNameQuery}
@@ -1845,6 +2665,7 @@ export function EnrollmentAndQrRenewTab({
                   hasClear
                 />
                 <Selector
+                  placement="below"
                   label="Category Filter"
                   value={dirCatFilter}
                   onChange={setDirCatFilter}
@@ -1856,6 +2677,20 @@ export function EnrollmentAndQrRenewTab({
                         label: humanCategoryLabel(cat),
                         value: cat,
                       })),
+                  ]}
+                />
+                <Selector
+                  placement="below"
+                  label="Sort By"
+                  value={dirSortBy}
+                  onChange={(v) =>
+                    setDirSortBy((v || "recent_added") as IdentitySortBy)
+                  }
+                  options={[
+                    { label: "Recently Added First", value: "recent_added" },
+                    { label: "Recently Updated First", value: "recent_updated" },
+                    { label: "Pass Code (A → Z)", value: "pass_code" },
+                    { label: "Expiring Soonest", value: "expiry_soon" },
                   ]}
                 />
               </Grid>
@@ -1941,7 +2776,12 @@ export function EnrollmentAndQrRenewTab({
                         </TableCell>
                         <TableCell>
                           <Badge
-                            label={`${row.valid_until} (${daysInfo.text})`}
+                            label={`${formatValidityWindow24h(
+                              row.valid_from,
+                              row.valid_from_time,
+                              row.valid_until,
+                              row.valid_until_time
+                            )} (${daysInfo.text})`}
                             variant={
                               daysInfo.tier === "RED"
                                 ? "red"
@@ -1985,11 +2825,7 @@ export function EnrollmentAndQrRenewTab({
             ? `Batch Renew ${scannedQueue.length} Pass(es) until ${batchNewValidUntil}`
             : `Create Pass for ${fullName.trim() || "Applicant"} (${humanCategoryLabel(category)})`
         }
-        expectedAction={
-          bioAction?.kind === "BATCH_QR_RENEW"
-            ? "BATCH_QR_RENEW"
-            : "PASS_APPROVAL"
-        }
+        expectedAction="PASS_APPROVAL"
         operatorRole={me.role}
         token={token}
         onConfirm={handleConfirmBiometricAction}
@@ -2011,22 +2847,24 @@ export function EnrollmentAndQrRenewTab({
         onServerWindowsChanged={loadReferenceData}
       />
 
-      <OfflineQrFetchDialog
-        isOpen={qrFetchOpen}
-        onClose={() => setQrFetchOpen(false)}
-        token={token}
-        onApplyDetails={(details) => {
-          setFullName(details.fullName);
-          if (details.permanentAddress) {
-            setQuarterOrAddress(details.permanentAddress);
-          }
-          setGovIdVerifiedOffline(true);
-          setGovIdType("Offline Card / Aadhaar QR");
-          setStatusMsg(
-            `${details.redactionMarker} Loaded details for "${details.fullName}" from Card/QR.`
-          );
-        }}
-      />
+      {qrFetchOpen && (
+        <OfflineQrFetchDialog
+          isOpen={qrFetchOpen}
+          onClose={() => setQrFetchOpen(false)}
+          token={token}
+          onApplyDetails={(details) => {
+            setFullName(details.fullName);
+            if (details.permanentAddress) {
+              setQuarterOrAddress(details.permanentAddress);
+            }
+            setGovIdVerifiedOffline(true);
+            setGovIdType("Offline Card / Aadhaar QR");
+            setStatusMsg(
+              `${details.redactionMarker} Loaded details for "${details.fullName}" from Card/QR.`
+            );
+          }}
+        />
+      )}
 
       {lastCreatedIdentity && (
         <TimedFrtCaptureDialog
@@ -2053,6 +2891,15 @@ export function EnrollmentAndQrRenewTab({
         devices={devices}
         onClose={() => setOfficersModalOpen(false)}
       />
+
+      {passCardModalIdentity && (
+        <StationPassCardModal
+          isOpen={passCardModalIdentity !== null}
+          onClose={() => setPassCardModalIdentity(null)}
+          token={token}
+          identity={passCardModalIdentity}
+        />
+      )}
     </VStack>
   );
 }

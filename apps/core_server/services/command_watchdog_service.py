@@ -248,15 +248,12 @@ class CommandWatchdogService:
                 return "ZONE_BC_TECHNICAL"
             if norm == "G4_KV_SCHOOL":
                 return "SCHOOL_AMBER"
-            if norm == "QRT_HANDHELD":
-                return "QRT_PATROL"
             return "ZONE_A_DOMESTIC"
 
         zone_defs = (
             ("ZONE_A_DOMESTIC", "Zone A · Domestic & Pass Section", "success"),
             ("SCHOOL_AMBER", "School Enclave · G4 KV / AF School", "warning"),
             ("ZONE_BC_TECHNICAL", "Zone B / C · Technical & Flight Line", "danger"),
-            ("QRT_PATROL", "QRT Mobile Roving Patrol", "info"),
         )
         zone_acc: dict[str, dict[str, int]] = {
             zid: {"people": 0, "visitors": 0, "vehicles": 0, "overstays": 0}
@@ -271,7 +268,6 @@ class CommandWatchdogService:
             "G6_WELFARE",
             "G7_TARANG",
             "PASS_SECTION",
-            "QRT_HANDHELD",
         )
         gate_acc: dict[str, dict[str, int]] = {
             gid: {

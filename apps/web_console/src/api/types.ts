@@ -6,10 +6,20 @@ export const STATION_GATES = [
   "G5_TECH",
   "G6_WELFARE",
   "G7_TARANG",
-  "QRT_HANDHELD",
 ] as const;
 
 export const PASS_SECTION_DESK_ID = "PASS_SECTION";
+
+export const ALL_ASSIGNABLE_GATES = [
+  "PASS_SECTION",
+  ...STATION_GATES,
+] as const;
+
+export type WorkstationRole =
+  | "PASS_SECTION_WORKSTATION"
+  | "MAIN_GATE_WORKSTATION"
+  | "TECH_GATE_WORKSTATION"
+  | "DATA_FEEDING_WORKSTATION";
 
 export type DeviceOperationalMode =
   | "BIDIRECTIONAL_GATE"
@@ -275,6 +285,7 @@ export interface ApprovalLineageSummary {
   sponsor_service_no: string | null;
   sponsor_full_name: string | null;
   active_sponsors: SponsorSummaryView[];
+  linked_dependents?: SponsorSummaryView[];
 }
 
 export interface OperatorPublicView {
@@ -334,11 +345,63 @@ export interface DeskLatestApproverTicketResponse {
   expires_in_sec: number;
 }
 
+export interface ApproverBiometricStatusResponse {
+  enrolled_officer_count: number;
+  enrolled_service_nos: string[];
+  bootstrap_password_allowed: boolean;
+}
+
+export interface ApproverBootstrapPasswordRequest {
+  service_no: string;
+  password: string;
+  action: string;
+}
+
 export interface AuditChainVerifyResponse {
   valid: boolean;
   checked_count: number;
   corrupted_seq_no: number | null;
   latest_entry_hash: string | null;
+}
+
+export interface AuditLedgerEntryResponse {
+  id: string;
+  seq_no: number;
+  created_at: string;
+  actor_type: string;
+  actor_id: string | null;
+  action_type: string;
+  target_type: string;
+  target_id: string;
+  before_state: Record<string, unknown> | null;
+  after_state: Record<string, unknown> | null;
+  approver_stamp: Record<string, unknown> | null;
+  entry_hash: string;
+}
+
+export interface AuditLedgerPageResponse {
+  items: AuditLedgerEntryResponse[];
+  total_count: number;
+  limit: number;
+  offset: number;
+}
+
+export interface GateTransactionResponse {
+  id: string;
+  event_time: string;
+  event_uid: string;
+  device_serial: string;
+  device_display_name: string;
+  gate_id: string;
+  device_pin: number;
+  identity_id: string | null;
+  service_no_snapshot: string | null;
+  full_name_snapshot: string | null;
+  category_snapshot: string | null;
+  verify_method: VerificationMethod;
+  decision: PunchDecision;
+  resulting_presence: PresenceState | null;
+  approver_lineage_snapshot: Record<string, unknown> | null;
 }
 
 export interface GatePermissionInput {
@@ -378,6 +441,41 @@ export interface SchoolStudentGuardianView {
   created_at: string;
 }
 
+export type IdentitySortBy =
+  | "recent_added"
+  | "recent_updated"
+  | "pass_code"
+  | "expiry_soon";
+
+export interface IdentityUpdateRequest {
+  full_name?: string;
+  rank_or_title?: string | null;
+  unit_or_org?: string | null;
+  trade_or_branch?: string | null;
+  service_or_emp_no?: string | null;
+  residency_type?: ResidencyType;
+  quarter_or_address?: string | null;
+  phone?: string | null;
+  rfid_card_no?: string | null;
+  is_govt_employee?: boolean;
+  gov_id_verified_offline?: boolean;
+  gov_id_type?: string | null;
+  pv_status?: PoliceVerificationStatus;
+  pv_reference_no?: string | null;
+  pv_valid_until?: string | null;
+  valid_from?: string;
+  valid_from_time?: string;
+  valid_until?: string;
+  valid_until_time?: string;
+  custom_metadata?: Record<string, unknown>;
+}
+
+export interface LinkSpouseRequest {
+  spouse_identity_id: string;
+  quarter_no?: string | null;
+  relationship_label?: string;
+}
+
 export interface IdentityDetailResponse {
   id: string;
   device_pin: number | null;
@@ -401,13 +499,16 @@ export interface IdentityDetailResponse {
   gov_id_verified_offline: boolean;
   gov_id_type: string | null;
   valid_from: string;
+  valid_from_time?: string;
   valid_until: string;
+  valid_until_time?: string;
   presence_state: PresenceState;
   last_accepted_punch_at: string | null;
   last_gate_id: string | null;
   last_device_serial: string | null;
   enrolled_at_device_serial: string;
   enrolled_at_device_name: string;
+  form_template_key?: string | null;
   custom_metadata: Record<string, unknown>;
   approval_lineage: ApprovalLineageSummary;
   gate_permissions: GatePermissionView[];
@@ -531,8 +632,37 @@ export interface VisitorPassResponse {
   status: VisitorPassStatus;
   approval_lineage: ApprovalLineageSummary;
   printable_pass_summary: VisitorPrintableSummary;
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface AttachedVehicleEnrollInput {
+  plate_number: string;
+  plate_format?: PlateFormat | null;
+  vehicle_category: VehicleCategory;
+  make_model?: string | null;
+  color?: string | null;
+  station_permit_no?: string | null;
+  rfid_tag_uid?: string | null;
+  rc_number?: string | null;
+  rc_expiry?: string | null;
+  dl_number?: string | null;
+  dl_holder_name?: string | null;
+  dl_expiry?: string | null;
+  insurance_policy_no?: string | null;
+  insurance_provider?: string | null;
+  insurance_expiry?: string | null;
+  puc_number?: string | null;
+  puc_expiry?: string | null;
+  exempt_documents?: VehicleDocKind[] | null;
+  permit_valid_from: string;
+  permit_valid_from_time?: string;
+  permit_valid_until?: string | null;
+  permit_valid_until_time?: string;
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
 }
 
 export interface BreathalyzerCheckResponse {
@@ -598,7 +728,9 @@ export interface VehicleDetailResponse {
   puc_expiry: string | null;
   exempt_documents: string[];
   permit_valid_from: string;
+  permit_valid_from_time?: string;
   permit_valid_until: string;
+  permit_valid_until_time?: string;
   status: VehicleStatus;
   status_reason: string | null;
   is_blacklisted: boolean;
@@ -608,8 +740,37 @@ export interface VehicleDetailResponse {
   last_gate_id: string | null;
   approval_lineage: ApprovalLineageSummary;
   compliance_report: VehicleComplianceReport;
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
   created_at: string;
   updated_at: string;
+}
+
+export interface AttachedVehicleEnrollInput {
+  plate_number: string;
+  plate_format?: PlateFormat | null;
+  vehicle_category: VehicleCategory;
+  make_model?: string | null;
+  color?: string | null;
+  station_permit_no?: string | null;
+  rfid_tag_uid?: string | null;
+  rc_number?: string | null;
+  rc_expiry?: string | null;
+  dl_number?: string | null;
+  dl_holder_name?: string | null;
+  dl_expiry?: string | null;
+  insurance_policy_no?: string | null;
+  insurance_provider?: string | null;
+  insurance_expiry?: string | null;
+  puc_number?: string | null;
+  puc_expiry?: string | null;
+  exempt_documents?: VehicleDocKind[] | null;
+  permit_valid_from: string;
+  permit_valid_from_time?: string;
+  permit_valid_until?: string | null;
+  permit_valid_until_time?: string;
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
 }
 
 export interface GateLedVehicleBannerPayload {
@@ -817,8 +978,39 @@ export interface DeviceResponse {
   attlog_stamp: string;
   operlog_stamp: string;
   is_enabled: boolean;
+  sync_pending_gate_purge?: boolean;
+  sync_updated_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface PendingAdmsDeviceResponse {
+  id: string;
+  serial_number: string;
+  mac_address: string | null;
+  last_known_ip: string | null;
+  first_seen_at: string;
+  last_seen_at: string;
+  seen_count: number;
+  rejected_reason: string;
+}
+
+export interface DeviceIpProbeResponse {
+  ip_address: string;
+  mac_address: string | null;
+  reachable: boolean;
+  interface: string | null;
+  serial_number?: string | null;
+  pending_approval?: boolean;
+  already_registered?: boolean;
+  detail: string;
+}
+
+export interface DeviceDeleteResponse {
+  serial_number: string;
+  removed: boolean;
+  superseded_commands: number;
+  detail: string;
 }
 
 export interface DeviceQueueStatusResponse {
@@ -832,6 +1024,29 @@ export interface DeviceQueueStatusResponse {
   sent_inflight_count: number;
   acked_ok_count: number;
   failed_count: number;
+  last_error_code?: number | null;
+  last_error_verb?: string | null;
+  last_error_detail?: string | null;
+  last_error_at?: string | null;
+}
+
+export interface DeviceQueueLogEntryResponse {
+  cmd_id: number;
+  device_serial: string;
+  command_verb: string;
+  status: string;
+  attempt_count: number;
+  max_attempts: number;
+  last_return_code?: number | null;
+  error_detail?: string | null;
+  queued_at: string;
+  sent_at?: string | null;
+  acked_at?: string | null;
+}
+
+export interface DeviceQueueClearResponse {
+  serial_number: string;
+  cleared_failed_commands: number;
 }
 
 export interface DeviceResyncResponse {
@@ -1060,17 +1275,41 @@ export interface OperatorDetailResponse {
   fingerprint_enrolled: boolean;
   biometric_count: number;
   credentials: OperatorBiometricCredentialSummary[];
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
   created_at: string;
+}
+
+export interface OperatorDeleteResponse {
+  id: string;
+  service_no: string;
+  removed: boolean;
+  cleared_biometrics_count: number;
+  queued_device_deletes: number;
+  detail: string;
 }
 
 export interface OperatorCreateRequest {
   service_no: string;
-  rank: string;
+  rank?: string;
   full_name: string;
   role: SystemRole;
   password: string;
   can_approve_passes: boolean;
   enroll_on_frt: boolean;
+  form_template_key?: string | null;
+  custom_metadata?: Record<string, unknown>;
+}
+
+export interface OperatorUpdateRequest {
+  rank?: string;
+  full_name?: string;
+  role?: SystemRole;
+  can_approve_passes?: boolean;
+  is_active?: boolean;
+  new_password?: string;
+  enroll_on_frt?: boolean;
+  custom_metadata?: Record<string, unknown>;
 }
 
 export interface IdentityDocumentUploadRequest {
@@ -1182,4 +1421,479 @@ export interface EdgeHardwareLiveEvent {
   adb_ba_status: AdbBreathalyzerStatusResponse | null;
   ba_check_result: BreathalyzerCheckResponse | null;
   anpr_decision: AnprGateDecisionResponse | null;
+}
+
+export type BackupSnapshotStatus =
+  | "AVAILABLE"
+  | "DRILL_VERIFIED"
+  | "CORRUPTED"
+  | "EXPIRED_PRUNED";
+
+export type HaNodeRole =
+  | "PRIMARY_SERVER"
+  | "HOT_STANDBY"
+  | "EDGE_WORKSTATION";
+
+export interface BackupSnapshotResponse {
+  id: string;
+  snapshot_code: string;
+  created_at: string;
+  retain_until: string;
+  status: BackupSnapshotStatus;
+  archive_filename: string;
+  byte_size: number;
+  ciphertext_sha256: string;
+  row_counts_json: Record<string, number>;
+  audit_tip_seq_no: number;
+  audit_tip_hash: string;
+  last_drill_verified_at: string | null;
+  created_by_service_no: string;
+}
+
+export interface BackupRestoreDrillResponse {
+  backup_id: string;
+  snapshot_code: string;
+  valid: boolean;
+  status: BackupSnapshotStatus;
+  verified_tables: Record<string, number>;
+  verified_audit_entries: number;
+  audit_tip_hash: string | null;
+  drill_duration_ms: number;
+  verified_at_utc: string;
+  failure_reason: string | null;
+}
+
+export interface HaWorkstationMirrorStatus {
+  node_id: string;
+  workstation_code: string;
+  display_name: string;
+  assigned_gate_id: string;
+  ha_role: HaNodeRole;
+  is_hot_standby: boolean;
+  operating_mode: EdgeOperatingMode;
+  replication_lag_ms: number | null;
+  last_mirrored_backup_id: string | null;
+  last_mirrored_at: string | null;
+  ssd_free_gb: number | null;
+  hdd_free_gb: number | null;
+  last_heartbeat_at: string | null;
+  is_mirror_current: boolean;
+}
+
+export interface HaClusterStatusResponse {
+  generated_at_utc: string;
+  station_code: string;
+  primary_role: HaNodeRole;
+  primary_postgres_connected: boolean;
+  primary_valkey_connected: boolean;
+  backup_retention_days: number;
+  six_month_retention_compliant: boolean;
+  total_available_backups: number;
+  latest_backup: BackupSnapshotResponse | null;
+  latest_backup_age_hours: number | null;
+  hot_standby_nodes: HaWorkstationMirrorStatus[];
+  workstations: HaWorkstationMirrorStatus[];
+  mirrored_workstations_count: number;
+  total_workstations_count: number;
+}
+
+export interface WorkstationNodeResponse {
+  id: string;
+  workstation_code: string;
+  display_name: string;
+  assigned_gate_id: string;
+  lan_ip_address: string | null;
+  mac_address?: string | null;
+  workstation_role?: WorkstationRole | null;
+  is_enabled: boolean;
+  is_archived?: boolean;
+  is_hot_standby: boolean;
+  operating_mode: EdgeOperatingMode;
+  software_version: string;
+  outbox_pending_count: number;
+  last_heartbeat_at: string | null;
+  registered_by_service_no?: string;
+  created_at?: string;
+  updated_at?: string;
+  adb_ba_enabled?: boolean;
+  adb_ba_state?: EdgeHardwareDeviceState | null;
+  adb_ba_serial?: string | null;
+  adb_ba_model?: string | null;
+  adb_ba_battery_level?: number | null;
+  adb_ba_usb_powered?: boolean | null;
+  adb_ba_detail?: string | null;
+  qr_reader_enabled?: boolean;
+  anpr_enabled?: boolean;
+}
+
+export interface RecentFrtPunchItem {
+  tx_id: string;
+  event_time: string;
+  gate_id: string;
+  device_serial: string;
+  device_display_name: string;
+  device_pin: number;
+  identity_id: string | null;
+  display_pass_code: string;
+  full_name: string;
+  rank_or_title: string | null;
+  category: string | null;
+  decision: PunchDecision;
+  resulting_presence: PresenceState | null;
+  employee_id: string;
+}
+
+export interface RecentFrtPunchesResponse {
+  items: RecentFrtPunchItem[];
+  server_time_utc: string;
+}
+
+export interface WorkstationNodeTokenResponse {
+  node_id: string;
+  workstation_code: string;
+  display_name: string;
+  assigned_gate_id: string;
+  workstation_role: WorkstationRole;
+  mac_address: string | null;
+  is_hot_standby: boolean;
+  token_kind: "EDGE_NODE";
+  edge_node_token: string;
+  expires_at: string;
+}
+
+export interface WorkstationNodeDeleteResponse {
+  workstation_code: string;
+  removed: boolean;
+  archived_for_history: boolean;
+  detail: string;
+}
+
+export type ReleaseRolloutStatus =
+  | "STAGED_VERIFIED"
+  | "ACTIVE_LIVE"
+  | "ROLLED_BACK"
+  | "FAILED_SMOKE_GATE"
+  | "SUPERSEDED_PREVIOUS";
+
+export interface AfsReleaseManifest {
+  package_format: "AFSPKG-V1";
+  version: string;
+  build_timestamp_utc: string;
+  min_compatible_version: string;
+  alembic_head_revision: string;
+  payload_tar_sha256: string;
+  payload_byte_size: number;
+  target_nodes: Array<"CORE_SERVER" | "EDGE_WORKSTATION">;
+  release_notes: string;
+  signer_key_id: string;
+}
+
+export interface AfspkgInspectionResponse {
+  filename: string;
+  package_sha256: string;
+  package_byte_size: number;
+  signature_valid: boolean;
+  signature_algo: "Ed25519";
+  manifest: AfsReleaseManifest;
+  current_active_version: string;
+  downgrade_blocked: boolean;
+  compatibility_ok: boolean;
+  payload_entries_count: number;
+  payload_entries_preview: string[];
+  warnings: string[];
+}
+
+export interface SmokeGateCheckItem {
+  check_name: string;
+  passed: boolean;
+  detail: string;
+}
+
+export interface SoftwareReleaseRecordResponse {
+  id: string;
+  version: string;
+  min_compatible_version: string;
+  alembic_head_revision: string;
+  package_filename: string;
+  package_sha256: string;
+  payload_tar_sha256: string;
+  package_byte_size: number;
+  signer_key_id: string;
+  signature_algo: string;
+  status: ReleaseRolloutStatus;
+  release_notes: string;
+  pre_upgrade_backup_id: string | null;
+  pre_upgrade_backup_code: string | null;
+  smoke_checks_passed: boolean;
+  rolled_back_from_version: string | null;
+  rollback_reason: string | null;
+  installed_by_service_no: string;
+  approver_service_no: string | null;
+  installed_at: string;
+  activated_at: string | null;
+  rolled_back_at: string | null;
+}
+
+export interface ReleaseApplyResponse {
+  applied: boolean;
+  auto_rolled_back: boolean;
+  active_version: string;
+  previous_version: string;
+  pre_upgrade_backup: BackupSnapshotResponse;
+  smoke_checks: SmokeGateCheckItem[];
+  release_record: SoftwareReleaseRecordResponse;
+  detail: string;
+}
+
+export interface ActiveReleaseInfoResponse {
+  active_version: string;
+  previous_version: string | null;
+  release_record: SoftwareReleaseRecordResponse | null;
+  pinned_pubkey_fingerprint_sha256: string;
+  can_rollback: boolean;
+}
+
+export interface SbomComponentItem {
+  type: "library" | "application" | "framework";
+  name: string;
+  version: string;
+  ecosystem: "pypi" | "npm" | "station-artifact";
+  purl: string | null;
+  sha256: string | null;
+}
+
+export interface SbomSecurityPosture {
+  air_gapped_mode: boolean;
+  encryption_at_rest: string;
+  release_signing_algo: string;
+  audit_chain_algo: string;
+  audit_chain_valid: boolean;
+  audit_chain_entries_checked: number;
+  dpdp_23_redaction_enforced: boolean;
+  pinned_pubkey_fingerprint_sha256: string;
+  external_cdn_count: number;
+}
+
+export interface CycloneDxSbomResponse {
+  bomFormat: "CycloneDX";
+  specVersion: "1.5";
+  serialNumber: string;
+  version: number;
+  generated_at: string;
+  station_code: string;
+  active_software_version: string;
+  components: SbomComponentItem[];
+  ui_bundle_digests: Record<string, string>;
+  security_posture: SbomSecurityPosture;
+}
+
+export type FormTargetScope =
+  | "PASS_MASTER_PERSONNEL"
+  | "PASS_DEPENDENT_FAMILY"
+  | "PASS_DOMESTIC_AND_GUEST"
+  | "PASS_CONTRACTOR_INSTITUTIONAL"
+  | "PASS_SCHOOL_AND_VETERAN"
+  | "VEHICLE_ENROLLMENT"
+  | "VISITOR_PASS"
+  | "OPERATOR_REGISTRATION";
+
+export type FormFieldInputType =
+  | "TEXT"
+  | "ALPHABETIC"
+  | "ALPHANUMERIC"
+  | "NUMBER_INT"
+  | "NUMBER_DECIMAL"
+  | "DATE"
+  | "TIME"
+  | "DATETIME"
+  | "PHONE"
+  | "BOOLEAN"
+  | "DROPDOWN"
+  | "FILE_UPLOAD"
+  | "CAMERA_CAPTURE";
+
+export type FormFieldSource = "BUILTIN" | "CUSTOM";
+
+export interface FormFieldOption {
+  value: string;
+  label: string;
+}
+
+export interface FormSectionConfig {
+  section_id: string;
+  title: string;
+  description: string | null;
+  order: number;
+}
+
+export interface FormFieldConfig {
+  field_key: string;
+  source: FormFieldSource;
+  label: string;
+  field_type: FormFieldInputType;
+  section_id: string;
+  order: number;
+  is_required: boolean;
+  is_visible: boolean;
+  is_core_locked: boolean;
+  placeholder: string | null;
+  help_text: string | null;
+  options: FormFieldOption[];
+  min_value: number | null;
+  max_value: number | null;
+  max_length: number | null;
+  regex_pattern: string | null;
+  default_value: string | boolean | number | null;
+}
+
+export interface FormTemplateSchemaPayload {
+  sections: FormSectionConfig[];
+  fields: FormFieldConfig[];
+}
+
+export interface FormTemplateResponse {
+  id: string;
+  template_key: string;
+  base_target: FormTargetScope;
+  is_builtin_default: boolean;
+  title: string;
+  form_type_label: string;
+  description: string | null;
+  default_station_category: StationCategory | null;
+  is_active: boolean;
+  version_no: number;
+  schema_payload: FormTemplateSchemaPayload;
+  updated_by_service_no: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FormTemplateVersionResponse {
+  id: string;
+  template_key: string;
+  version_no: number;
+  title: string;
+  form_type_label: string;
+  description: string | null;
+  schema_payload: FormTemplateSchemaPayload;
+  change_summary: string;
+  created_by_service_no: string;
+  created_at: string;
+}
+
+export interface FormAttachmentSummaryResponse {
+  id: string;
+  target_scope: FormTargetScope;
+  entity_id: string | null;
+  field_key: string;
+  capture_source: "FILE_UPLOAD" | "CAMERA_CAPTURE";
+  original_filename: string;
+  mime_type: string;
+  byte_size: number;
+  payload_sha256: string;
+  uploaded_by_service_no: string;
+  uploaded_at: string;
+}
+
+export interface ExcelImportRowResult {
+  row_number: number;
+  status: "CREATED" | "ERROR";
+  identifier: string | null;
+  entity_id: string | null;
+  error_detail: string | null;
+}
+
+export interface ExcelBulkImportResponse {
+  template_key: string;
+  base_target: FormTargetScope;
+  total_rows: number;
+  created_count: number;
+  error_count: number;
+  rows: ExcelImportRowResult[];
+}
+
+export interface BreathalyzerCheckLogItem {
+  id: string;
+  checked_at: string;
+  gate_id: string;
+  device_serial: string | null;
+  analyzer_serial_no: string;
+  subject_kind: "IDENTITY" | "VISITOR_PASS";
+  subject_identity_id: string | null;
+  subject_visitor_pass_id: string | null;
+  subject_code: string;
+  subject_name: string;
+  subject_rank_or_title: string | null;
+  subject_category_or_zone: string;
+  subject_current_status: string | null;
+  bac_mg_per_100ml: number;
+  result: BreathalyzerResult;
+  auto_suspended_access: boolean;
+  conducted_by_service_no: string;
+  notes: string | null;
+}
+
+export interface BreathalyzerGateSummary {
+  gate_id: string;
+  total_checks: number;
+  pass_count: number;
+  fail_positive_count: number;
+  refused_count: number;
+}
+
+export interface BreathalyzerRegisterResponse {
+  items: BreathalyzerCheckLogItem[];
+  total_count: number;
+  pass_count: number;
+  fail_positive_count: number;
+  refused_count: number;
+  auto_suspended_count: number;
+  highest_bac_observed: number;
+  known_analyzer_serials: string[];
+  by_gate: BreathalyzerGateSummary[];
+}
+
+export type UniversalSearchCategory =
+  | "IDENTITY"
+  | "VEHICLE"
+  | "VISITOR_PASS"
+  | "FORM_TEMPLATE"
+  | "FORM_FIELD"
+  | "BA_CHECK"
+  | "DEVICE"
+  | "OPERATOR"
+  | "AUDIT_EVENT";
+
+export interface UniversalSearchMatchHighlight {
+  field_key: string;
+  field_label: string;
+  matched_value: string;
+  source: "BUILTIN" | "CUSTOM_FORM_FIELD" | "FORM_SCHEMA" | "SYSTEM";
+}
+
+export interface UniversalSearchHit {
+  hit_id: string;
+  category: UniversalSearchCategory;
+  entity_id: string;
+  primary_code: string;
+  title: string;
+  subtitle: string;
+  status_label: string;
+  status_tone: "green" | "yellow" | "red" | "blue" | "neutral";
+  form_template_key: string | null;
+  form_template_title: string | null;
+  timestamp_utc: string | null;
+  relevance_score: number;
+  highlights: UniversalSearchMatchHighlight[];
+  metadata_preview: Record<string, string>;
+}
+
+export interface UniversalSearchResponse {
+  query: string;
+  template_key: string | null;
+  field_key: string | null;
+  field_value: string | null;
+  total_hits: number;
+  counts_by_category: Record<string, number>;
+  hits: UniversalSearchHit[];
 }

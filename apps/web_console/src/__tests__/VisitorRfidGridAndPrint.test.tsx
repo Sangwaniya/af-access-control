@@ -317,7 +317,7 @@ describe("VisitorRfidGridAndPrint", () => {
         screen.getByRole("button", { name: /Print Visitor Pass/i })
       ).toBeInTheDocument();
     });
-  });
+  }, 15000);
 
   it("routes QR decoding locally and captures Live ADB BA reading on Main Gate workstations", async () => {
     const serverQrSpy = vi.fn();

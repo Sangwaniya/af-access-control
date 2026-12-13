@@ -24,6 +24,7 @@ from core_server.services.audit_service import AuditService
 from shared_contracts.enums import SystemRole
 from shared_contracts.schemas import (
     APPROVER_ACTION_ACCESS_WINDOW,
+    APPROVER_ACTION_PASS,
     ApproverStampRecord,
     GateAccessWindowCreateRequest,
     GateAccessWindowResponse,
@@ -81,9 +82,9 @@ async def _consume_window_approver_ticket(
             detail="Missing X-Approver-Biometric-Ticket header for access window mutation",
         )
     try:
-        return await approver_manager.consume_ticket(
+        return await approver_manager.consume_ticket_any(
             ticket_header,
-            expected_action=APPROVER_ACTION_ACCESS_WINDOW,
+            (APPROVER_ACTION_ACCESS_WINDOW, APPROVER_ACTION_PASS),
         )
     except TicketReplayError as exc:
         raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc

@@ -202,15 +202,18 @@ export function ShiftManagerDialog({
         aria-label="Manage Shift Time Windows"
         width={720}
       >
-        <Layout>
-          <DialogHeader
-            title="Custom Shift Timings & Station Library"
-            subtitle="Create reusable local shift schedules or sync windows directly to eSSL 38-FRT reader clocks"
-            onOpenChange={(open) => {
-              if (!open) onClose();
-            }}
-          />
-          <LayoutContent>
+        <Layout
+          header={
+            <DialogHeader
+              hasDivider
+              title="Custom Shift Timings & Station Library"
+              subtitle="Create reusable local shift schedules or sync windows directly to eSSL 38-FRT reader clocks"
+              onOpenChange={(open) => {
+                if (!open) onClose();
+              }}
+            />
+          }
+          content={<LayoutContent>
             <VStack gap={4}>
               <FeedbackBanner
                 statusMsg={statusMsg}
@@ -459,13 +462,15 @@ export function ShiftManagerDialog({
                 </VStack>
               </VStack>
             </VStack>
-          </LayoutContent>
-          <LayoutFooter hasDivider>
-            <HStack hAlign="end">
-              <Button variant="primary" label="Done" onClick={onClose} />
-            </HStack>
-          </LayoutFooter>
-        </Layout>
+          </LayoutContent>}
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" width="100%">
+                <Button variant="primary" label="Done" onClick={onClose} />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
       </Dialog>
 
       <BiometricApproverModal

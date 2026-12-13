@@ -16,6 +16,7 @@ from core_server.api.biometrics import router as biometrics_router
 from core_server.api.command import router as command_router
 from core_server.api.devices import router as devices_router
 from core_server.api.edge_sync import router as edge_sync_router
+from core_server.api.forms import router as forms_router
 from core_server.api.ha_cluster import router as ha_cluster_router
 from core_server.api.health import router as health_router
 from core_server.api.iclock import router as iclock_router
@@ -23,6 +24,8 @@ from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
 from core_server.api.operators import router as operators_router
 from core_server.api.policies import router as policies_router
+from core_server.api.search import router as search_router
+from core_server.api.system_updates import router as system_updates_router
 from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
 from core_server.api.ws_live import router as ws_live_router
@@ -41,13 +44,17 @@ from core_server.services.boot_reconciler import BootReconciler
 from core_server.services.command_watchdog_service import CommandWatchdogService
 from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.edge_sync_service import EdgeSyncService
+from core_server.services.form_template_service import FormTemplateService
 from core_server.services.ha_backup_service import HaBackupService
 from core_server.services.identity_document_service import IdentityDocumentService
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.policy_governance_service import PolicyGovernanceService
+from core_server.services.sbom_compliance_service import SbomComplianceService
+from core_server.services.search_service import SearchService
 from core_server.services.transaction_logger import TransactionLogger
+from core_server.services.usb_update_service import UsbUpdateService
 from core_server.services.vehicle_service import VehicleService
 from core_server.services.visitor_service import VisitorService
 
@@ -89,17 +96,23 @@ def create_app(
         live_event_bus=live_event_bus,
         adms_orchestrator=adms_sync_orchestrator,
     )
+    form_template_service = FormTemplateService(
+        vault=vault,
+        audit_service=audit_service,
+    )
     identity_service = IdentityService(
         allocator=dual_id_allocator,
         audit_service=audit_service,
         tx_logger=tx_logger,
         policy_service=policy_governance_service,
+        form_service=form_template_service,
     )
     vehicle_service = VehicleService(
         allocator=dual_id_allocator,
         audit_service=audit_service,
         live_event_bus=live_event_bus,
         policy_service=policy_governance_service,
+        form_service=form_template_service,
     )
     lifecycle_service = LifecycleService(
         audit_service=audit_service,
@@ -113,6 +126,7 @@ def create_app(
         audit_service=audit_service,
         tx_logger=tx_logger,
         policy_service=policy_governance_service,
+        form_service=form_template_service,
     )
     adms_ingestion_service = AdmsIngestionService(
         vault=vault,
@@ -152,6 +166,16 @@ def create_app(
         vault=vault,
         audit_service=audit_service,
     )
+    usb_update_service = UsbUpdateService(
+        settings=resolved_settings,
+        ha_backup_service=ha_backup_service,
+        audit_service=audit_service,
+    )
+    sbom_compliance_service = SbomComplianceService(
+        settings=resolved_settings,
+        audit_service=audit_service,
+    )
+    search_service = SearchService(form_service=form_template_service)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -164,6 +188,7 @@ def create_app(
         application.state.tx_logger = tx_logger
         application.state.dual_id_allocator = dual_id_allocator
         application.state.policy_governance_service = policy_governance_service
+        application.state.form_template_service = form_template_service
         application.state.identity_service = identity_service
         application.state.live_event_bus = live_event_bus
         application.state.qr_signer = qr_signer
@@ -178,6 +203,9 @@ def create_app(
         application.state.boot_reconciler = boot_reconciler
         application.state.ha_backup_service = ha_backup_service
         application.state.identity_document_service = identity_document_service
+        application.state.usb_update_service = usb_update_service
+        application.state.sbom_compliance_service = sbom_compliance_service
+        application.state.search_service = search_service
         if resolved_settings.AUTO_BOOT_RECONCILE:
             async with resolved_infra.session_factory() as boot_session:
                 await boot_reconciler.run_cold_boot_reconciliation(boot_session)
@@ -201,6 +229,7 @@ def create_app(
     application.state.tx_logger = tx_logger
     application.state.dual_id_allocator = dual_id_allocator
     application.state.policy_governance_service = policy_governance_service
+    application.state.form_template_service = form_template_service
     application.state.identity_service = identity_service
     application.state.live_event_bus = live_event_bus
     application.state.qr_signer = qr_signer
@@ -215,10 +244,16 @@ def create_app(
     application.state.boot_reconciler = boot_reconciler
     application.state.ha_backup_service = ha_backup_service
     application.state.identity_document_service = identity_document_service
+    application.state.usb_update_service = usb_update_service
+    application.state.sbom_compliance_service = sbom_compliance_service
+    application.state.search_service = search_service
 
     _ui_csp = (
-        "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-        "img-src 'self' data: blob:; font-src 'self'; connect-src 'self' ws: wss:; "
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data: blob:; font-src 'self'; "
+        "connect-src 'self' data: blob: ws: wss:; "
+        "manifest-src 'self'; worker-src 'self' blob:; "
         "frame-src 'self' blob: data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'"
     )
 
@@ -251,11 +286,51 @@ def create_app(
     application.include_router(adms_admin_router)
     application.include_router(command_router)
     application.include_router(policies_router)
+    application.include_router(forms_router)
+    application.include_router(search_router)
     application.include_router(edge_sync_router)
     application.include_router(ha_cluster_router)
+    application.include_router(system_updates_router)
     application.include_router(ws_live_router)
 
     ui_dist_dir = Path(__file__).resolve().parent / "ui_dist"
+    icons_dir = ui_dist_dir / "icons"
+    if icons_dir.is_dir():
+        application.mount(
+            "/icons",
+            StaticFiles(directory=str(icons_dir)),
+            name="pwa-icons",
+        )
+
+    tesseract_dir = ui_dist_dir / "tesseract"
+    if tesseract_dir.is_dir():
+        application.mount(
+            "/tesseract",
+            StaticFiles(directory=str(tesseract_dir)),
+            name="offline-ocr-assets",
+        )
+
+    manifest_file = ui_dist_dir / "manifest.webmanifest"
+    if manifest_file.is_file():
+
+        @application.get("/manifest.webmanifest", include_in_schema=False)
+        async def serve_pwa_manifest() -> FileResponse:
+            return FileResponse(
+                manifest_file,
+                media_type="application/manifest+json; charset=utf-8",
+            )
+
+    sw_file = ui_dist_dir / "sw.js"
+    if sw_file.is_file():
+
+        @application.get("/sw.js", include_in_schema=False)
+        async def serve_pwa_service_worker() -> FileResponse:
+            return FileResponse(
+                sw_file,
+                media_type="application/javascript; charset=utf-8",
+                headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
+            )
+
     index_html = ui_dist_dir / "index.html"
     if index_html.is_file():
         assets_dir = ui_dist_dir / "assets"

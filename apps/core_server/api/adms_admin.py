@@ -1,6 +1,6 @@
 """Admin, Pass-Gate desk ticket, remote ENROLL_BIO, resync, and sentry override APIs."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Annotated, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
@@ -31,6 +31,7 @@ from core_server.services.adms_sync_orchestrator import (
     AdmsIdentityNotFoundError,
     AdmsSyncOrchestrator,
     AdmsValidationError,
+    describe_adms_return_code,
 )
 from core_server.services.audit_service import AuditService
 from core_server.services.transaction_logger import TransactionLogger
@@ -49,6 +50,8 @@ from shared_contracts.schemas import (
     CancelRemoteEnrollRequest,
     CancelRemoteEnrollResponse,
     DeskLatestApproverTicketResponse,
+    DeviceQueueClearResponse,
+    DeviceQueueLogEntryResponse,
     DeviceQueueStatusResponse,
     DeviceResyncResponse,
     RemoteEnrollStatusResponse,
@@ -163,9 +166,27 @@ async def get_device_queues_status(
     for dev_sn, cmd_status, row_count in count_rows:
         counts_by_serial.setdefault(dev_sn, {})[cmd_status] = int(row_count)
 
+    failed_rows = (
+        (
+            await session.execute(
+                select(DeviceCommandQueue)
+                .where(DeviceCommandQueue.status == DeviceCommandStatus.FAILED_TERMINAL)
+                .order_by(DeviceCommandQueue.cmd_id.desc())
+                .limit(200)
+            )
+        )
+        .scalars()
+        .all()
+    )
+    latest_error_by_serial: dict[str, DeviceCommandQueue] = {}
+    for f_row in failed_rows:
+        if f_row.device_serial not in latest_error_by_serial:
+            latest_error_by_serial[f_row.device_serial] = f_row
+
     results: list[DeviceQueueStatusResponse] = []
     for dev in devices:
         dev_counts = counts_by_serial.get(dev.serial_number, {})
+        last_err = latest_error_by_serial.get(dev.serial_number)
         results.append(
             DeviceQueueStatusResponse(
                 serial_number=dev.serial_number,
@@ -178,9 +199,59 @@ async def get_device_queues_status(
                 sent_inflight_count=dev_counts.get(DeviceCommandStatus.SENT, 0),
                 acked_ok_count=dev_counts.get(DeviceCommandStatus.ACKED_OK, 0),
                 failed_count=dev_counts.get(DeviceCommandStatus.FAILED_TERMINAL, 0),
+                last_error_code=last_err.last_return_code if last_err is not None else None,
+                last_error_verb=last_err.command_verb.value if last_err is not None else None,
+                last_error_detail=(
+                    describe_adms_return_code(last_err.last_return_code)
+                    if last_err is not None
+                    else None
+                ),
+                last_error_at=(
+                    _ensure_aware_utc_opt(last_err.acked_at or last_err.queued_at)
+                    if last_err is not None
+                    else None
+                ),
             )
         )
     return results
+
+
+@router.get("/devices/{serial_number}/queue-logs", response_model=list[DeviceQueueLogEntryResponse])
+async def get_device_queue_logs(
+    serial_number: str,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(require_roles(SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+) -> list[DeviceQueueLogEntryResponse]:
+    """Return recent ADMS command queue status & terminal error codes for diagnostics."""
+    del principal
+    try:
+        return await orchestrator.get_device_queue_logs(session, serial_number)
+    except AdmsDeviceNotFoundError as exc:
+        raise _translate_adms_error(exc) from exc
+
+
+@router.post("/devices/{serial_number}/clear-failed-queue", response_model=DeviceQueueClearResponse)
+async def clear_failed_device_queue(
+    serial_number: str,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
+) -> DeviceQueueClearResponse:
+    """Clear terminal FAILED_TERMINAL queue rows by marking them SUPERSEDED."""
+    del principal
+    try:
+        cleared = await orchestrator.clear_failed_device_queue(session, serial_number)
+        await session.commit()
+        return DeviceQueueClearResponse(
+            serial_number=serial_number.strip().upper(),
+            cleared_failed_commands=cleared,
+        )
+    except AdmsDeviceNotFoundError as exc:
+        raise _translate_adms_error(exc) from exc
 
 
 @router.post(
@@ -402,8 +473,18 @@ async def sentry_cooldown_override(
             status_code=422,
             detail=f"Identity {identity.display_pass_code} has no allocated hardware device_pin",
         )
-    today_ist = datetime.now(_IST_TZ).date()
-    if identity.status is not IdentityStatus.ACTIVE or identity.valid_until < today_ist:
+    now_ist = datetime.now(_IST_TZ)
+    today_ist = now_ist.date()
+    now_hm = now_ist.time().replace(second=0, microsecond=0)
+    from_time = getattr(identity, "valid_from_time", None) or time(0, 0)
+    until_time = getattr(identity, "valid_until_time", None) or time(23, 59)
+    is_expired = (
+        identity.valid_until < today_ist
+        or (identity.valid_until == today_ist and now_hm > until_time)
+        or identity.valid_from > today_ist
+        or (identity.valid_from == today_ist and now_hm < from_time)
+    )
+    if identity.status is not IdentityStatus.ACTIVE or is_expired:
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=(

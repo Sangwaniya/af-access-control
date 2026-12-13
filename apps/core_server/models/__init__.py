@@ -5,7 +5,17 @@ from core_server.models.audit_ledger import GENESIS_PREV_HASH, ForensicAuditLedg
 from core_server.models.backup_snapshot import BackupSnapshotRecord
 from core_server.models.base import Base, PortableJSON
 from core_server.models.biometric import BiometricCredential
-from core_server.models.device import DeviceRecord, GateAccessWindow, HardwareSpoofAlertError
+from core_server.models.device import (
+    DeviceRecord,
+    GateAccessWindow,
+    HardwareSpoofAlertError,
+    PendingAdmsDevice,
+)
+from core_server.models.form_template import (
+    DynamicFormTemplate,
+    DynamicFormTemplateVersion,
+    FormFieldAttachment,
+)
 from core_server.models.identity import (
     DevicePinAllocator,
     IdentityGatePermission,
@@ -22,6 +32,7 @@ from core_server.models.policy_governance import (
     RoleCapabilityGrant,
     StationPolicyVersion,
 )
+from core_server.models.software_release import SoftwareReleaseRecord
 from core_server.models.transaction import (
     GateTransaction,
     build_monthly_partition_ddl,
@@ -46,8 +57,11 @@ __all__ = [
     "DeviceCommandQueue",
     "DevicePinAllocator",
     "DeviceRecord",
+    "DynamicFormTemplate",
+    "DynamicFormTemplateVersion",
     "EdgeReconciledEvent",
     "ForensicAuditLedger",
+    "FormFieldAttachment",
     "GateAccessWindow",
     "GateCapabilityProfile",
     "GateTransaction",
@@ -57,11 +71,13 @@ __all__ = [
     "IdentityProfile",
     "IdentitySponsorLink",
     "OperatorBiometricCredential",
+    "PendingAdmsDevice",
     "PortableJSON",
     "RfidCardInventory",
     "RoleCapabilityGrant",
     "SchoolStudentGuardianLink",
     "SecurityWatchdogAlert",
+    "SoftwareReleaseRecord",
     "StationPolicyVersion",
     "SystemOperator",
     "VehicleGateLog",
