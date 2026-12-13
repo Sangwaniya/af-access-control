@@ -15,7 +15,7 @@ import {
 import type { OperatorLoginResponse } from "../api/types";
 import type { ColorMode } from "../components/ConsoleProviders";
 import { formatOperatorError } from "../components/FeedbackBanner";
-import { MoonIcon, ShieldIcon, SunIcon } from "../components/Icons";
+import { MoonIcon, SunIcon } from "../components/Icons";
 import { HudFrame } from "../components/iaf/HudFrame";
 import { IafFooter } from "../components/iaf/IafFooter";
 import { JetScene } from "../components/iaf/JetScene";
@@ -103,7 +103,16 @@ export function LoginScreen({
             <Reveal>
               <VStack gap={3} hAlign="start">
                 <HStack gap={2} vAlign="center" wrap="wrap">
-                  <ShieldIcon width={28} height={28} />
+                  <img
+                    src="/images/iaf/iaf-crest.svg"
+                    alt="Official Indian Air Force Crest"
+                    style={{ width: 44, height: 44, objectFit: "contain" }}
+                  />
+                  <img
+                    src="/images/iaf/iaf-roundel.svg"
+                    alt="Indian Air Force Roundel"
+                    style={{ width: 20, height: 20, objectFit: "contain" }}
+                  />
                   <span className="iaf-hud-label">
                     43 WING • AFS SULUR • COIMBATORE
                   </span>

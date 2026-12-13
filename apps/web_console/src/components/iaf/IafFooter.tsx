@@ -26,8 +26,20 @@ export function IafFooter() {
         }}
       >
         <div>
-          <div className="iaf-hud-label" style={{ marginBottom: "0.45rem" }}>
-            43 WING • AIR FORCE STATION SULUR
+          <div style={{ display: "flex", alignItems: "center", gap: "0.65rem", marginBottom: "0.55rem" }}>
+            <img
+              src="/images/iaf/iaf-crest.svg"
+              alt="Official Indian Air Force Crest"
+              style={{ width: 34, height: 34, objectFit: "contain" }}
+            />
+            <img
+              src="/images/iaf/iaf-roundel.svg"
+              alt="Indian Air Force Roundel"
+              style={{ width: 18, height: 18, objectFit: "contain" }}
+            />
+            <div className="iaf-hud-label">
+              43 WING • AIR FORCE STATION SULUR
+            </div>
           </div>
           <div
             className="iaf-motto"
@@ -84,6 +96,7 @@ export function IafFooter() {
             <li>HAL Tejas SP-07 (Sqn 45): Indian Air Force — commons.wikimedia.org</li>
             <li>14 Tejas over Sulur &amp; Flight Line: Indian Air Force — commons.wikimedia.org</li>
             <li>IAF Pilots &amp; Formation Flypast: Indian Air Force — commons.wikimedia.org</li>
+            <li>Official IAF Crest &amp; Roundel: GODL-India / Public Domain — commons.wikimedia.org</li>
           </ul>
         </div>
       </div>

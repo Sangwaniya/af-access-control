@@ -70,6 +70,14 @@ export function TricolourWipe() {
             padding: "2rem",
           }}
         >
+          <motion.img
+            src="/images/iaf/iaf-crest.svg"
+            alt="Official Indian Air Force Crest"
+            initial={{ opacity: 0, scale: 0.92 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{ duration: 0.45, ease: [0.22, 1, 0.36, 1] }}
+            style={{ width: 68, height: 68, objectFit: "contain", marginBottom: "0.75rem" }}
+          />
           <motion.div
             initial={{ scaleX: 0 }}
             animate={{ scaleX: 1 }}

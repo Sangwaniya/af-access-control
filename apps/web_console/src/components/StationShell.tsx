@@ -412,7 +412,13 @@ export function StationShell({
                 heading="Trident Access"
                 superheading="Air Force Station Sulur"
                 subheading="Unified Biometric & ANPR"
-                icon={<ShieldIcon width={20} height={20} />}
+                icon={
+                  <img
+                    src="/images/iaf/iaf-crest.svg"
+                    alt="Official Indian Air Force Crest"
+                    style={{ width: 24, height: 24, objectFit: "contain" }}
+                  />
+                }
               />
             }
             footer={
