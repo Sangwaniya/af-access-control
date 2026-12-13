@@ -873,11 +873,33 @@ h1, h2, h3, h4, h5, h6 {
 }
 
 .iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"],
-.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] {
-  background-color: rgba(0, 48, 143, 0.58) !important;
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"] *,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] * {
   color: var(--iaf-offwhite) !important;
+  font-weight: 700 !important;
+  letter-spacing: 0.015em;
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] {
+  background-color: rgba(0, 48, 143, 0.62) !important;
   border-inline-start: 3px solid var(--iaf-saffron) !important;
-  font-weight: 600;
+}
+
+/* Bold active inner tabs & section titles */
+[role="tab"][aria-selected="true"],
+[role="tab"][aria-selected="true"] *,
+[data-astryx-tab][data-selected="true"],
+[data-astryx-tab][data-selected="true"] * {
+  font-weight: 700 !important;
+}
+
+main h2,
+main .astryx-heading[data-level="2"] {
+  font-family: var(--font-heading);
+  font-weight: 700;
+  letter-spacing: 0.02em;
 }
 
 .iaf-topnav-wrap header,

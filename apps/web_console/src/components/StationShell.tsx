@@ -343,7 +343,15 @@ export function StationShell({
           <TopNav
             label="Station Tactical Status Bar"
             heading={
-              <Text weight="semibold" size="sm">
+              <Text
+                weight="bold"
+                size="base"
+                style={{
+                  fontFamily: "var(--font-heading)",
+                  letterSpacing: "0.03em",
+                  color: "var(--iaf-offwhite)",
+                }}
+              >
                 {activeTabLabel}
               </Text>
             }
