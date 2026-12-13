@@ -30,6 +30,7 @@ from core_server.security.release_signer import (
 )
 from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
+from edge_agent.hardware.adb_ba_adapter import _COMPANION_APK_VERSION_CODE
 from shared_contracts.enums import (
     EdgeHardwareDeviceState,
     EdgeHardwareEventKind,
@@ -58,11 +59,6 @@ _logger = structlog.get_logger(__name__)
 _IST_TZ = ZoneInfo("Asia/Kolkata")
 _BYTES_PER_GB = 1024**3
 _MIN_LOCAL_MIRROR_FILES = 2
-_LOGCAT_PASSIVE_VAL_RE = re.compile(
-    r"(?:dataCollect\s+valueMax\s*=|startStatu:\s*valueMax\s*=|final_value\s*=|unit_type\s*=.*?\bvalue\s*=|setStopViewStatu:.*?\bvalue\s*=)\s*(-?\d+(?:\.\d+)?)"
-)
-_LOGCAT_ACTIVE_VAL_RE = re.compile(r"run:\s*value_2\s*=\s*(-?\d+(?:\.\d+)?)")
-_LOGCAT_SAVED_RE = re.compile(r"\bsaveData:\s*(?:id=|photoUrl=)")
 _LOGCAT_D_KV_RE = re.compile(
     r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*key\s*=\s*([A-Z0-9_]+)\s*,value\s*=\s*(.*?)\s*$"
 )
@@ -512,7 +508,11 @@ class EdgeSyncWorker:
                 return
             serial = adb_health.device_serial
             provisioned_ver = await self._store.get_ba_companion_provisioned_version(serial)
-            if just_connected or provisioned_ver is None or provisioned_ver < 4:
+            if (
+                just_connected
+                or provisioned_ver is None
+                or provisioned_ver < _COMPANION_APK_VERSION_CODE
+            ):
                 was_cached = serial in self._adb_ba_adapter._companion_checked_serials
                 ok_install = await self._adb_ba_adapter.ensure_companion_apk_installed(
                     serial,
@@ -522,9 +522,14 @@ class EdgeSyncWorker:
                 if (
                     ok_install
                     and not was_cached
-                    and (provisioned_ver is None or provisioned_ver < 4)
+                    and (
+                        provisioned_ver is None
+                        or provisioned_ver < _COMPANION_APK_VERSION_CODE
+                    )
                 ):
-                    await self._store.mark_ba_companion_provisioned_version(serial, 4)
+                    await self._store.mark_ba_companion_provisioned_version(
+                        serial, _COMPANION_APK_VERSION_CODE
+                    )
 
             page = await self.list_recent_punches_page(
                 gate_id=active_gate,
@@ -586,7 +591,9 @@ class EdgeSyncWorker:
                         provisioned_version=None,
                     )
                     if installed:
-                        await self._store.mark_ba_companion_provisioned_version(serial, 4)
+                        await self._store.mark_ba_companion_provisioned_version(
+                            serial, _COMPANION_APK_VERSION_CODE
+                        )
                         await self._adb_ba_adapter.trigger_device_popup(
                             serial,
                             gate_id=active_gate,
@@ -643,16 +650,7 @@ class EdgeSyncWorker:
             return
         adb_bin = getattr(self._adb_ba_adapter._runner, "_resolve_executable", lambda: "adb")()
         proc: asyncio.subprocess.Process | None = None
-        pending_passive: float | None = None
-        pending_active: float | None = None
-        active_timer: asyncio.Task[None] | None = None
         kv_blocks: dict[str, dict[str, str]] = {}
-
-        async def _emit_delayed_active(val: float) -> None:
-            await asyncio.sleep(1.1)
-            if self._live_logcat_handler is not None and not self._stop_event.is_set():
-                with suppress(Exception):
-                    await self._live_logcat_handler(serial, val, "Auto")
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -668,7 +666,6 @@ class EdgeSyncWorker:
                 "InvestigateMainActivity:D",
                 "InvestigateActivity:D",
                 "InvestigateResultActivity:D",
-                "ActiveBlowFragment:D",
                 "ActiveResultFragment:D",
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.DEVNULL,
@@ -695,58 +692,34 @@ class EdgeSyncWorker:
                     tag = up_match.group(1)
                     blk = kv_blocks.pop(tag, None)
                     if blk and "CHECKVALUE" in blk:
-                        with suppress(ValueError):
-                            raw_val = float(blk["CHECKVALUE"].strip() or "0")
-                            unit_str = blk.get("CHECKVALUEUNIT", "mg/100mL")
-                            scaled_val = _scale_sc806_unit_to_bac(raw_val, unit_str)
+                        raw_txt = blk["CHECKVALUE"].strip()
+                        lower_txt = raw_txt.lower()
+                        if any(
+                            tok in lower_txt
+                            for tok in ("fail", "error", "retry", "insufficient", "abort")
+                        ):
+                            continue
+                        scaled_val: float | None = None
+                        if lower_txt in {"no alcohol", "negative", "pass", "无酒精"}:
+                            scaled_val = 0.0
+                        else:
+                            with suppress(ValueError):
+                                raw_val = float(raw_txt or "0")
+                                unit_str = blk.get("CHECKVALUEUNIT", "mg/100mL")
+                                scaled_val = _scale_sc806_unit_to_bac(raw_val, unit_str)
+                        if scaled_val is not None:
                             mode_str = blk.get("CHECKMODE", "").strip() or (
                                 "Passive" if "Investigate" in tag else "Auto"
                             )
-                            if active_timer is not None:
-                                active_timer.cancel()
-                                active_timer = None
-                            pending_passive = None
-                            pending_active = None
                             if self._live_logcat_handler is not None:
                                 with suppress(Exception):
                                     await self._live_logcat_handler(serial, scaled_val, mode_str)
                     continue
-                p_match = _LOGCAT_PASSIVE_VAL_RE.search(line)
-                if p_match:
-                    with suppress(ValueError):
-                        pending_passive = round(float(p_match.group(1)), 3)
-                a_match = _LOGCAT_ACTIVE_VAL_RE.search(line)
-                if a_match:
-                    with suppress(ValueError):
-                        pending_active = round(float(a_match.group(1)), 3)
-                        if active_timer is not None:
-                            active_timer.cancel()
-                        active_timer = asyncio.create_task(_emit_delayed_active(pending_active))
-                if _LOGCAT_SAVED_RE.search(line):
-                    if "ActiveResultFragment" in line and pending_active is not None:
-                        if active_timer is not None:
-                            active_timer.cancel()
-                            active_timer = None
-                        val = pending_active
-                        pending_active = None
-                        if self._live_logcat_handler is not None:
-                            with suppress(Exception):
-                                await self._live_logcat_handler(serial, val, "Auto")
-                    elif (
-                        "InvestigateMainActivity" in line or "InvestigateActivity" in line
-                    ) and pending_passive is not None:
-                        val = pending_passive
-                        pending_passive = None
-                        if self._live_logcat_handler is not None:
-                            with suppress(Exception):
-                                await self._live_logcat_handler(serial, val, "Passive")
         except asyncio.CancelledError:
             raise
         except Exception as exc:
             _logger.debug("sc806_logcat_watcher_stopped", serial=serial, error=str(exc))
         finally:
-            if active_timer is not None:
-                active_timer.cancel()
             if proc is not None and proc.returncode is None:
                 with suppress(Exception):
                     proc.kill()

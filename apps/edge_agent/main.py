@@ -269,8 +269,17 @@ async def _clear_armed_ba_session(
     device_serial: str | None = None,
     event_note: str | None = None,
     auto_open_popup: bool = False,
+    mark_cleared: bool = True,
 ) -> None:
     """Clear armed BA subject from RAM, sync worker, and attached SC806 device."""
+    prev_armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
+    if mark_cleared and prev_armed is not None:
+        prev_uid = str(prev_armed.get("session_uid") or "").strip()
+        if prev_uid:
+            cleared_uids = cast(set[str], ba_state.setdefault("cleared_session_uids", set()))
+            if len(cleared_uids) > 500:
+                cleared_uids.clear()
+            cleared_uids.add(prev_uid)
     ba_state["armed_session"] = None
     sync_worker.set_armed_ba_session(False, None)
     if adb_dep is None or not adb_dep.enabled:
@@ -308,6 +317,9 @@ def _append_live_capture_marker(
     *,
     bac_val: float,
     captured_at: datetime,
+    session_uid: str | None = None,
+    employee_id: str | None = None,
+    display_pass_code: str | None = None,
 ) -> None:
     recent_list = _prune_recent_live_captures(ba_state)
     now_utc = datetime.now(UTC)
@@ -318,17 +330,48 @@ def _append_live_capture_marker(
             "recorded_at": now_utc,
         }
     )
-    ba_state["last_live_signal"] = {"bac": float(bac_val), "recorded_at": now_utc}
+    if session_uid:
+        completed = cast(set[str], ba_state.setdefault("completed_session_uids", set()))
+        if len(completed) > 500:
+            completed.clear()
+        completed.add(session_uid)
+    ba_state["last_live_signal"] = {
+        "bac": float(bac_val),
+        "recorded_at": now_utc,
+        "session_uid": session_uid,
+        "employee_id": employee_id,
+        "display_pass_code": display_pass_code,
+    }
 
 
-def _is_duplicate_live_signal(ba_state: dict[str, Any], bac_val: float) -> bool:
+def _is_duplicate_live_signal(
+    ba_state: dict[str, Any],
+    bac_val: float,
+    *,
+    emp_hint: str | None = None,
+    session_uid: str | None = None,
+    window_sec: float = 12.0,
+) -> bool:
+    completed = cast(set[str], ba_state.get("completed_session_uids") or set())
+    if session_uid and session_uid in completed:
+        return True
+    if ba_state.get("armed_session") is not None:
+        return False
     last_sig = cast(dict[str, Any] | None, ba_state.get("last_live_signal"))
     if not last_sig:
         return False
     rec_at = cast(datetime, last_sig["recorded_at"])
-    return (datetime.now(UTC) - rec_at).total_seconds() < 4.5 and abs(
-        float(last_sig["bac"]) - float(bac_val)
-    ) < 0.01
+    age_sec = (datetime.now(UTC) - rec_at).total_seconds()
+    if age_sec >= window_sec:
+        return False
+    if abs(float(last_sig["bac"]) - float(bac_val)) < 0.01:
+        return True
+    if emp_hint:
+        last_emp = str(last_sig.get("employee_id") or "").strip()
+        last_code = str(last_sig.get("display_pass_code") or "").strip()
+        if emp_hint in {x for x in (last_emp, last_code) if x}:
+            return True
+    return False
 
 
 def _consume_matching_live_capture(
@@ -373,6 +416,7 @@ async def _record_and_publish_ba_result(
     dedup_key: str | None = None,
     adb_dep: WorkstationAdbBreathalyzerAdapter | None = None,
     device_serial_hint: str | None = None,
+    session_uid_hint: str | None = None,
 ) -> tuple[bool, str, BreathalyzerCheckResponse | None]:
     saved_keys = cast(set[str], ba_state["saved_capture_keys"])
     if dedup_key and dedup_key in saved_keys:
@@ -382,6 +426,11 @@ async def _record_and_publish_ba_result(
     matched_name = "No User Selected"
     matched_code = ""
     armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
+    armed_uid = str(armed.get("session_uid") or "").strip() or None if armed else None
+    used_uid = session_uid_hint or armed_uid
+    cleared_uids = cast(set[str], ba_state.get("cleared_session_uids") or set())
+    if used_uid and used_uid in cleared_uids:
+        employee_hint = None
 
     if target_identity_id is None and employee_hint:
         cached = await store_dep.get_identity_by_code_or_pin(employee_hint)
@@ -474,6 +523,12 @@ async def _record_and_publish_ba_result(
         await adb_dep.sync_records_to_device(device_serial_hint, records=recent_records)
         await adb_dep.notify_records_updated(device_serial_hint)
 
+    if used_uid:
+        completed = cast(set[str], ba_state.setdefault("completed_session_uids", set()))
+        if len(completed) > 500:
+            completed.clear()
+        completed.add(used_uid)
+
     result_tag = "PASS" if result is BreathalyzerResult.PASS_ZERO_BAC else "FAIL"
     clear_note = (
         f"Recorded {clamped_bac:.2f} mg ({result_tag}) for {matched_name} · "
@@ -487,6 +542,7 @@ async def _record_and_publish_ba_result(
         device_serial=device_serial_hint,
         event_note=clear_note,
         auto_open_popup=False,
+        mark_cleared=False,
     )
     hw_bus.publish(
         EdgeHardwareLiveEvent(
@@ -829,8 +885,26 @@ def create_edge_app(
     async def _on_sc806_live_logcat_blow(serial: str, bac_val: float, test_mode: str) -> None:
         lock = cast(asyncio.Lock, ba_bridge_state["ba_capture_lock"])
         async with lock:
-            if _is_duplicate_live_signal(ba_bridge_state, bac_val):
+            armed_snap = cast(dict[str, Any] | None, ba_bridge_state.get("armed_session"))
+            armed_uid = (
+                str(armed_snap.get("session_uid") or "").strip() or None
+                if armed_snap
+                else None
+            )
+            if _is_duplicate_live_signal(
+                ba_bridge_state,
+                bac_val,
+                session_uid=armed_uid,
+                window_sec=12.0,
+            ):
                 return
+            last_sig = cast(dict[str, Any] | None, ba_bridge_state.get("last_live_signal"))
+            if armed_snap is None and last_sig is not None:
+                sig_age = (
+                    datetime.now(UTC) - cast(datetime, last_sig["recorded_at"])
+                ).total_seconds()
+                if sig_age < 8.0:
+                    return
             now_utc = datetime.now(UTC)
             saved, matched_name, _ = await _record_and_publish_ba_result(
                 cfg=resolved_settings,
@@ -849,12 +923,24 @@ def create_edge_app(
                 dedup_key=None,
                 adb_dep=adb_ba_adapter,
                 device_serial_hint=serial,
+                session_uid_hint=armed_uid,
             )
             if saved:
                 _append_live_capture_marker(
                     ba_bridge_state,
                     bac_val=bac_val,
                     captured_at=now_utc,
+                    session_uid=armed_uid,
+                    employee_id=(
+                        str(armed_snap.get("employee_id") or "")
+                        if armed_snap
+                        else None
+                    ),
+                    display_pass_code=(
+                        str(armed_snap.get("display_pass_code") or "")
+                        if armed_snap
+                        else None
+                    ),
                 )
             elif matched_name == "No User Selected":
                 active_gate = await sync_worker.get_active_ba_gate_id()
@@ -1415,6 +1501,15 @@ def create_edge_app(
                             r.serial_no for r in xls_recs
                         )
             subject_label = "Selected Subject"
+            prev_armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
+            prev_uid = (
+                str(prev_armed.get("session_uid") or "").strip() or None
+                if prev_armed
+                else None
+            )
+            subject_code: str | None = (
+                str(prev_armed.get("display_pass_code") or "") if prev_armed else None
+            )
             if payload.subject_identity_id is not None:
                 cached = await store_dep.get_identity_by_id(payload.subject_identity_id)
                 if cached is not None:
@@ -1423,9 +1518,20 @@ def create_edge_app(
                         if cached.rank_or_title
                         else cached.full_name
                     )
+                    subject_code = cached.display_pass_code
             clear_note = (
                 f"Recorded {ba_req.bac_mg_per_100ml:.2f} mg for {subject_label} · "
                 "Selection cleared — select next user."
+            )
+            _append_live_capture_marker(
+                ba_state,
+                bac_val=ba_req.bac_mg_per_100ml,
+                captured_at=response.checked_at,
+                session_uid=prev_uid,
+                employee_id=(
+                    str(prev_armed.get("employee_id") or "") if prev_armed else None
+                ),
+                display_pass_code=subject_code,
             )
             await _clear_armed_ba_session(
                 cfg=cfg,
@@ -1435,6 +1541,7 @@ def create_edge_app(
                 device_serial=reading.device_serial,
                 event_note=clear_note,
                 auto_open_popup=False,
+                mark_cleared=False,
             )
             hw_bus.publish(
                 EdgeHardwareLiveEvent(
@@ -1704,6 +1811,7 @@ def create_edge_app(
         }
         ba_state["armed_session"] = session_obj
         ba_state["last_live_capture"] = None
+        ba_state["last_live_signal"] = None
         sync_dep.set_armed_ba_session(True, session_obj)
         health = await adb_dep.probe_device_health() if adb_dep.enabled else None
         if (
@@ -2008,6 +2116,7 @@ def create_edge_app(
         }
         ba_state["armed_session"] = session_obj
         ba_state["last_live_capture"] = None
+        ba_state["last_live_signal"] = None
         sync_dep.set_armed_ba_session(True, session_obj)
         health = await adb_dep.probe_device_health()
         if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
@@ -2150,11 +2259,20 @@ def create_edge_app(
             time_str = str(payload.get("time") or "").strip()
             captured_at = _parse_device_timestamp(date_str, time_str, 0.0)
             emp_hint = str(payload.get("employee_id") or "").strip() or None
+            session_uid = str(payload.get("session_uid") or "").strip() or None
             source_frt = str(payload.get("source_frt_id") or "").strip() or None
             test_mode = str(payload.get("test_mode") or "Auto").strip() or "Auto"
 
-            if ba_state.get("armed_session") is None and _is_duplicate_live_signal(
-                ba_state, bac_val
+            cleared_uids = cast(set[str], ba_state.get("cleared_session_uids") or set())
+            if session_uid and session_uid in cleared_uids:
+                emp_hint = None
+
+            if _is_duplicate_live_signal(
+                ba_state,
+                bac_val,
+                emp_hint=emp_hint,
+                session_uid=session_uid,
+                window_sec=12.0,
             ):
                 return {
                     "matched_employee_name": "Already synced",
@@ -2175,9 +2293,15 @@ def create_edge_app(
                 ):
                     device_serial_hint = health.device_serial
 
+            armed_snap = cast(dict[str, Any] | None, ba_state.get("armed_session"))
+            active_uid = session_uid or (
+                str(armed_snap.get("session_uid") or "").strip() or None
+                if armed_snap
+                else None
+            )
             dedup_key = (
-                f"LIVE:{emp_hint or 'AUTO'}:{date_str}:{time_str}:{bac_val:.3f}"
-                if (date_str or time_str)
+                f"LIVE:{active_uid or emp_hint or 'AUTO'}:{date_str}:{time_str}:{bac_val:.3f}"
+                if (date_str or time_str or active_uid)
                 else None
             )
             saved, matched_name, _ = await _record_and_publish_ba_result(
@@ -2202,6 +2326,7 @@ def create_edge_app(
                 dedup_key=dedup_key,
                 adb_dep=adb_dep,
                 device_serial_hint=device_serial_hint,
+                session_uid_hint=active_uid,
             )
             if saved:
                 ba_state["last_live_capture"] = {
@@ -2216,6 +2341,13 @@ def create_edge_app(
                     ba_state,
                     bac_val=bac_val,
                     captured_at=captured_at,
+                    session_uid=active_uid,
+                    employee_id=emp_hint
+                    or (str(armed_snap.get("employee_id") or "") if armed_snap else None),
+                    display_pass_code=(
+                        (str(armed_snap.get("display_pass_code") or "") if armed_snap else None)
+                        or emp_hint
+                    ),
                 )
                 speech_prefix = (
                     f"Alcohol detected {bac_val:.1f} mg for {matched_name}"

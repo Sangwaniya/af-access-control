@@ -106,6 +106,12 @@ public final class BaAccessibilityService extends AccessibilityService {
 
             tryPopulateArmedUserFields(byId);
 
+            if (byId.containsKey("bt_stop_test") || byId.containsKey("tv_blow_running")) {
+                cancelPendingEmit();
+                captureSentForCurrentResult = false;
+                return;
+            }
+
             ParsedResult parsed = extractResultFromScreen(byId, lowerCls);
             if (parsed == null) {
                 if (!byId.containsKey("ll_value_show")
@@ -118,9 +124,7 @@ public final class BaAccessibilityService extends AccessibilityService {
 
             final String screenSig = parsed.mode + "|" + parsed.seq + "|" + parsed.rawValue + "|" + parsed.unit;
             long now = System.currentTimeMillis();
-            if (captureSentForCurrentResult
-                    && screenSig.equals(lastCapturedScreenSig)
-                    && (now - lastCapturedAtMs) < 12000L) {
+            if (captureSentForCurrentResult && screenSig.equals(lastCapturedScreenSig)) {
                 return;
             }
             if (screenSig.equals(pendingScreenSig)) {
@@ -135,9 +139,7 @@ public final class BaAccessibilityService extends AccessibilityService {
                     pendingEmitRunnable = null;
                     pendingScreenSig = null;
                     long ts = System.currentTimeMillis();
-                    if (captureSentForCurrentResult
-                            && screenSig.equals(lastCapturedScreenSig)
-                            && (ts - lastCapturedAtMs) < 12000L) {
+                    if (captureSentForCurrentResult && screenSig.equals(lastCapturedScreenSig)) {
                         return;
                     }
                     captureSentForCurrentResult = true;
@@ -311,8 +313,9 @@ public final class BaAccessibilityService extends AccessibilityService {
         }
 
         // Case 2: Passive Quick/Investigate Screen (InvestigateMainActivity / InvestigateActivity)
+        // Only read after test finishes (bt_stop_test is hidden; setStartViewStatu shows "0" while bt_stop_test is visible).
         AccessibilityNodeInfo passiveValNode = byId.get("tv_value_show");
-        if (passiveValNode != null) {
+        if (passiveValNode != null && !byId.containsKey("bt_stop_test")) {
             boolean panelVisible = byId.containsKey("ll_value_show")
                     || lowerCls.contains("investigate")
                     || byId.containsKey("tv_unit");
@@ -341,7 +344,18 @@ public final class BaAccessibilityService extends AccessibilityService {
                 || lower.contains("heat")
                 || lower.contains("blow")
                 || lower.contains("ready")
-                || lower.contains("analy")) {
+                || lower.contains("analy")
+                || lower.contains("fail")
+                || lower.contains("error")
+                || lower.contains("retry")
+                || lower.contains("insufficient")
+                || lower.contains("interrupt")
+                || lower.contains("abort")
+                || lower.contains("timeout")
+                || lower.contains("cancel")
+                || cleaned.contains("\u5931\u8d25")
+                || cleaned.contains("\u8d85\u65f6")
+                || cleaned.contains("\u4e2d\u65ad")) {
             return null;
         }
         if (lower.contains("no alcohol")
@@ -370,11 +384,12 @@ public final class BaAccessibilityService extends AccessibilityService {
                 return null;
             }
         }
-        if (lower.contains("alcohol")
+        if (lower.contains("have alcohol")
+                || lower.contains("alcohol detected")
                 || lower.contains("positive")
                 || lower.contains("over")
-                || lower.contains("fail")
-                || cleaned.contains("\u6709\u9152\u7cbe")) {
+                || cleaned.contains("\u6709\u9152\u7cbe")
+                || cleaned.contains("\u9189\u9152")) {
             return 50.0;
         }
         return null;

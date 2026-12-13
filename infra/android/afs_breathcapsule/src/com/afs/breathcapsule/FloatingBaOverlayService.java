@@ -177,6 +177,7 @@ public final class FloatingBaOverlayService extends Service {
     private String armedEmployeeName = null;
     private String armedPassCode = null;
     private String armedIdentityId = null;
+    private String armedSessionUid = null;
     private long armedAtMs = 0L;
     private String lastEventNote = null;
     private boolean lastWarningMode = false;
@@ -1218,10 +1219,12 @@ public final class FloatingBaOverlayService extends Service {
                 String aName = armedObj.optString("employee_name", "");
                 String aPass = armedObj.optString("display_pass_code", armedObj.optString("employee_id", ""));
                 String aId = armedObj.isNull("identity_id") ? "" : armedObj.optString("identity_id", "");
+                String aUid = armedObj.optString("session_uid", "");
                 if (!aName.isEmpty()) {
                     armedEmployeeName = aName;
                     armedPassCode = aPass;
                     armedIdentityId = aId;
+                    armedSessionUid = aUid;
                 }
             }
         }
@@ -1303,8 +1306,9 @@ public final class FloatingBaOverlayService extends Service {
         executor.execute(new Runnable() {
             @Override
             public void run() {
-                writeActiveSessionFallback(user);
-                postArmToWorkstation(user);
+                final String localUid = writeActiveSessionFallback(user);
+                final String serverUid = postArmToWorkstation(user);
+                final String resolvedUid = (serverUid != null && !serverUid.isEmpty()) ? serverUid : localUid;
                 mainHandler.post(new Runnable() {
                     @Override
                     public void run() {
@@ -1313,6 +1317,7 @@ public final class FloatingBaOverlayService extends Service {
                         armedEmployeeName = user.employeeName;
                         armedPassCode = user.passCode.isEmpty() ? user.employeeId : user.passCode;
                         armedIdentityId = user.identityId;
+                        armedSessionUid = resolvedUid;
                         armedAtMs = System.currentTimeMillis();
                         lastEventNote = null;
                         lastWarningMode = false;
@@ -1360,10 +1365,11 @@ public final class FloatingBaOverlayService extends Service {
         armedEmployeeName = null;
         armedPassCode = null;
         armedIdentityId = null;
+        armedSessionUid = null;
         armedAtMs = 0L;
     }
 
-    private boolean postArmToWorkstation(PunchUser user) {
+    private String postArmToWorkstation(PunchUser user) {
         HttpURLConnection conn = null;
         try {
             JSONObject body = new JSONObject();
@@ -1389,11 +1395,20 @@ public final class FloatingBaOverlayService extends Service {
             int code = conn.getResponseCode();
             if (code >= 200 && code < 300) {
                 consecutiveBridgeFailures = 0;
-                return true;
+                BufferedReader reader = new BufferedReader(
+                        new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                );
+                StringBuilder sb = new StringBuilder();
+                String line;
+                while ((line = reader.readLine()) != null) {
+                    sb.append(line);
+                }
+                reader.close();
+                return new JSONObject(sb.toString()).optString("session_uid", "");
             }
-            return false;
+            return "";
         } catch (Exception ignored) {
-            return false;
+            return "";
         } finally {
             if (conn != null) {
                 conn.disconnect();
@@ -1418,10 +1433,11 @@ public final class FloatingBaOverlayService extends Service {
         }
     }
 
-    private void writeActiveSessionFallback(PunchUser user) {
+    private String writeActiveSessionFallback(PunchUser user) {
+        String uid = "BS-" + System.currentTimeMillis() + "-" + user.employeeId;
         try {
             JSONObject sessionObj = new JSONObject();
-            sessionObj.put("session_uid", "BS-" + System.currentTimeMillis() + "-" + user.employeeId);
+            sessionObj.put("session_uid", uid);
             sessionObj.put("employee_id", user.employeeId);
             sessionObj.put("display_pass_code", user.passCode);
             sessionObj.put("employee_name", user.employeeName);
@@ -1438,8 +1454,9 @@ public final class FloatingBaOverlayService extends Service {
             fos.write(sessionObj.toString(2).getBytes(StandardCharsets.UTF_8));
             fos.flush();
             fos.close();
+            return uid;
         } catch (Exception ignored) {
-            // Non-fatal fallback
+            return uid;
         }
     }
 
@@ -1473,6 +1490,7 @@ public final class FloatingBaOverlayService extends Service {
             armedEmployeeName = armed.optString("employee_name", "");
             armedPassCode = armed.optString("display_pass_code", armed.optString("employee_id", ""));
             armedIdentityId = armed.isNull("identity_id") ? "" : armed.optString("identity_id", "");
+            armedSessionUid = armed.optString("session_uid", "");
         }
         File rf = new File(ROSTER_FILE_PATH);
         if (rf.isFile()) {
@@ -1492,6 +1510,7 @@ public final class FloatingBaOverlayService extends Service {
             armedEmployeeName = name;
             armedPassCode = sess.optString("display_pass_code", sess.optString("employee_id", ""));
             armedIdentityId = sess.isNull("identity_id") ? "" : sess.optString("identity_id", "");
+            armedSessionUid = sess.optString("session_uid", "");
         }
     }
 
@@ -1663,6 +1682,7 @@ public final class FloatingBaOverlayService extends Service {
                 ? armedPassCode
                 : (armedEmployeeId != null ? armedEmployeeId : "");
         final String snapName = armedEmployeeName != null ? armedEmployeeName : "";
+        final String snapSessionUid = armedSessionUid != null ? armedSessionUid : "";
         final String snapGate = gateId;
         syncInFlight = true;
         executor.execute(new Runnable() {
@@ -1681,6 +1701,9 @@ public final class FloatingBaOverlayService extends Service {
                     body.put("time", timeStr);
                     if (!snapEmpId.isEmpty()) {
                         body.put("employee_id", snapEmpId);
+                    }
+                    if (!snapSessionUid.isEmpty()) {
+                        body.put("session_uid", snapSessionUid);
                     }
                     body.put("source_frt_id", snapGate);
                     body.put("capture_source", "ACCESSIBILITY");

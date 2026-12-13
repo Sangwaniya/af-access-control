@@ -44,7 +44,7 @@ _CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
 _XLS_STAT_RE = re.compile(r"XLS_STAT:([^\r\n]+)")
 _APK_VERSION_RE = re.compile(r"versionCode=(\d+)")
 _SAFE_ADB_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_COMPANION_APK_VERSION_CODE = 4
+_COMPANION_APK_VERSION_CODE = 5
 _BA_ACCESSIBILITY_COMPONENT = "com.afs.breathcapsule/com.afs.breathcapsule.BaAccessibilityService"
 
 
