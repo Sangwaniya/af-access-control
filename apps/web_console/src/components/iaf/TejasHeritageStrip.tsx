@@ -16,17 +16,8 @@ interface GalleryPhoto {
 
 const GALLERY_PHOTOS: readonly GalleryPhoto[] = [
   {
-    id: "tejas-sq18",
-    fig: "FIG. 01 — NO. 18 SQN",
-    title: "HAL Tejas LA-5018, Flying Bullets",
-    caption: "No. 18 Squadron FOC Tejas aircraft in flight.",
-    alt: "HAL Tejas LA-5018 of No. 18 Squadron Flying Bullets in flight",
-    basePath: "/images/tejas/tejas-sq18-flight",
-    credit: "Ministry of Defence (GODL-India)",
-  },
-  {
     id: "tejas-sq45",
-    fig: "FIG. 02 — NO. 45 SQN",
+    fig: "FIG. 01 — NO. 45 SQN",
     title: "HAL Tejas SP-07, Flying Daggers",
     caption: "No. 45 Squadron Tejas performing inverted flight.",
     alt: "HAL Tejas SP-07 of No. 45 Squadron in inverted flight",
@@ -35,7 +26,7 @@ const GALLERY_PHOTOS: readonly GalleryPhoto[] = [
   },
   {
     id: "sulur-flight-line",
-    fig: "FIG. 03 — AFS SULUR",
+    fig: "FIG. 02 — AFS SULUR",
     title: "Tejas on the Sulur Flight Line",
     caption: "Light Combat Aircraft lined up at Air Force Station Sulur, Coimbatore.",
     alt: "HAL Tejas aircraft parked on the flight line at Air Force Station Sulur",
@@ -44,7 +35,7 @@ const GALLERY_PHOTOS: readonly GalleryPhoto[] = [
   },
   {
     id: "tejas-formation",
-    fig: "FIG. 04 — FORMATION",
+    fig: "FIG. 03 — FORMATION",
     title: "14-Aircraft Tejas Formation over Sulur",
     caption: "Fourteen HAL Tejas fighters flying in formation above AFS Sulur.",
     alt: "Fourteen HAL Tejas aircraft flying in formation over Air Force Station Sulur",
@@ -53,20 +44,11 @@ const GALLERY_PHOTOS: readonly GalleryPhoto[] = [
   },
   {
     id: "sulur-pilots",
-    fig: "FIG. 05 — AIRCREW",
+    fig: "FIG. 04 — AIRCREW",
     title: "IAF Pilots Pre-Flight Brief",
     caption: "Indian Air Force pilots on the tarmac prior to Tejas formation sortie.",
     alt: "Indian Air Force pilots walking before a Tejas formation flight at Sulur",
     basePath: "/images/sulur/sulur-pilots",
-    credit: "Indian Air Force (GODL-India)",
-  },
-  {
-    id: "sulur-flypast",
-    fig: "FIG. 06 — FLYPAST",
-    title: "Sulur Formation Flypast",
-    caption: "Delta-wing Tejas formation pass over Southern Air Command airspace.",
-    alt: "HAL Tejas formation flypast over Air Force Station Sulur",
-    basePath: "/images/sulur/sulur-formation-flypast",
     credit: "Indian Air Force (GODL-India)",
   },
 ];
