@@ -75,7 +75,6 @@ interface DevicesAndQueuesTabProps {
 
 type PendingDeviceBioAction =
   | { kind: "UPDATE_DEVICE"; serial: string; payload: Record<string, unknown> }
-  | { kind: "RESYNC_SPARE"; serial: string }
   | { kind: "REGISTER_WORKSTATION"; payload: Record<string, unknown> }
   | {
       kind: "UPDATE_WORKSTATION";
@@ -194,6 +193,7 @@ export function DevicesAndQueuesTab({
   );
 
   const [bioAction, setBioAction] = useState<PendingDeviceBioAction | null>(null);
+  const [resyncingSerial, setResyncingSerial] = useState<string | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -642,6 +642,29 @@ export function DevicesAndQueuesTab({
     }
   }
 
+  async function handleDirectResync(serial: string) {
+    setErrorMsg(null);
+    setStatusMsg(null);
+    setResyncingSerial(serial);
+    try {
+      const res = await apiRequest<DeviceResyncResponse>(
+        `/api/v1/adms/devices/${encodeURIComponent(serial)}/resync`,
+        {
+          method: "POST",
+          token,
+        }
+      );
+      setStatusMsg(
+        `Resync queued on ${res.serial_number}: ${res.queued_commands} ADMS command(s) pushed.`
+      );
+      void loadFleet();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, `Failed to resync terminal ${serial}`));
+    } finally {
+      setResyncingSerial((prev) => (prev === serial ? null : prev));
+    }
+  }
+
   async function handleConfirmBiometric(
     ticket: string,
     _stamp: ApproverStampRecord | null
@@ -653,22 +676,6 @@ export function DevicesAndQueuesTab({
     try {
       if (bioAction.kind === "UPDATE_DEVICE") {
         await applyDevicePatch(bioAction.serial, bioAction.payload, ticket);
-        return;
-      }
-      if (bioAction.kind === "RESYNC_SPARE") {
-        const res = await apiRequest<DeviceResyncResponse>(
-          `/api/v1/adms/devices/${encodeURIComponent(bioAction.serial)}/resync`,
-          {
-            method: "POST",
-            token,
-            approverTicket: ticket,
-          }
-        );
-        setStatusMsg(
-          `Resync Queued on ${res.serial_number}: ${res.queued_commands} ADMS command(s) pushed.`
-        );
-        setBioAction(null);
-        void loadFleet();
         return;
       }
       if (bioAction.kind === "REGISTER_WORKSTATION") {
@@ -985,13 +992,13 @@ export function DevicesAndQueuesTab({
                             <Button
                               size="sm"
                               variant="ghost"
-                              label="Resync"
-                              onClick={() =>
-                                setBioAction({
-                                  kind: "RESYNC_SPARE",
-                                  serial: dev.serial_number,
-                                })
+                              label={
+                                resyncingSerial === dev.serial_number
+                                  ? "Syncing..."
+                                  : "Resync"
                               }
+                              isDisabled={resyncingSerial === dev.serial_number}
+                              onClick={() => void handleDirectResync(dev.serial_number)}
                             />
                             {(isMasterAdmin || (q?.failed_count ?? 0) > 0) && (
                               <Button
@@ -2032,9 +2039,7 @@ export function DevicesAndQueuesTab({
       <BiometricApproverModal
         isOpen={bioAction !== null}
         actionLabel={
-          bioAction?.kind === "RESYNC_SPARE"
-            ? `Resync Terminal ${bioAction.serial}`
-            : bioAction?.kind === "REGISTER_WORKSTATION"
+          bioAction?.kind === "REGISTER_WORKSTATION"
             ? "Register Station Workstation"
             : bioAction?.kind === "UPDATE_WORKSTATION"
             ? `Modify Workstation Role (${bioAction.workstationCode})`

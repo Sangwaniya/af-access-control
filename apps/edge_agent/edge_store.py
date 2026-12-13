@@ -9,6 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
+from typing import Any
 from uuid import UUID
 
 import aiosqlite
@@ -1694,3 +1695,64 @@ class EdgeStore:
             raise ValueError("gate_id must not be blank")
         await self.set_local_config("ba_gate_id", normalized)
         return normalized
+
+    async def get_known_ba_device_serials(self) -> list[str]:
+        """Return BA analyzer USB serials whose workstation gate setup was already confirmed."""
+        raw = await self.get_local_config("ba_known_device_serials")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(item).strip() for item in parsed if str(item).strip()]
+
+    async def is_ba_device_first_time(self, device_serial: str | None) -> bool:
+        """Return True only when a valid connected BA device has never been setup here."""
+        cleaned = (device_serial or "").strip()
+        if not cleaned:
+            return False
+        known = await self.get_known_ba_device_serials()
+        return cleaned not in known
+
+    async def mark_ba_device_known(self, device_serial: str | None) -> list[str]:
+        """Mark a connected BA device serial as configured on this workstation."""
+        cleaned = (device_serial or "").strip()
+        known = await self.get_known_ba_device_serials()
+        if cleaned and cleaned not in known:
+            known.append(cleaned)
+            await self.set_local_config("ba_known_device_serials", json.dumps(known))
+        return known
+
+    async def get_recent_ba_records(self, limit: int = 30) -> list[dict[str, Any]]:
+        """Return persisted recent BA test records with user details for BA/workstation UI."""
+        raw = await self.get_local_config("ba_recent_records")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        items = [item for item in parsed if isinstance(item, dict)]
+        return items[:limit] if limit > 0 else items
+
+    async def append_recent_ba_record(
+        self,
+        record: dict[str, Any],
+        *,
+        max_items: int = 30,
+    ) -> list[dict[str, Any]]:
+        """Prepend a recorded BA test entry and persist the bounded list locally."""
+        existing = await self.get_recent_ba_records()
+        rec_id = str(record.get("id") or "")
+        deduped = [item for item in existing if not rec_id or str(item.get("id") or "") != rec_id]
+        updated = [record, *deduped][:max_items]
+        await self.set_local_config(
+            "ba_recent_records",
+            json.dumps(updated, separators=(",", ":"), ensure_ascii=True),
+        )
+        return updated

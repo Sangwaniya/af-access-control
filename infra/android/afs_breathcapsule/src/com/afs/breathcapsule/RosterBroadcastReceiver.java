@@ -9,6 +9,7 @@ import android.provider.Settings;
 public final class RosterBroadcastReceiver extends BroadcastReceiver {
     public static final String ACTION_INTERNAL_REFRESH = "com.afs.breathcapsule.INTERNAL_REFRESH";
     public static final String ACTION_SESSION_CLEARED = "com.afs.breathcapsule.ACTION_SESSION_CLEARED";
+    public static final String ACTION_RECORDS_UPDATED = "com.afs.breathcapsule.ACTION_RECORDS_UPDATED";
 
     @Override
     public void onReceive(Context context, Intent intent) {
@@ -20,6 +21,8 @@ public final class RosterBroadcastReceiver extends BroadcastReceiver {
         copyExtras(intent, notify);
         if (ACTION_SESSION_CLEARED.equals(intent.getAction())) {
             notify.putExtra("armed_active", false);
+        } else if (ACTION_RECORDS_UPDATED.equals(intent.getAction())) {
+            notify.putExtra("records_updated", true);
         }
         context.sendBroadcast(notify);
 
@@ -29,6 +32,8 @@ public final class RosterBroadcastReceiver extends BroadcastReceiver {
             copyExtras(intent, svc);
             if (ACTION_SESSION_CLEARED.equals(intent.getAction())) {
                 svc.putExtra("armed_active", false);
+            } else if (ACTION_RECORDS_UPDATED.equals(intent.getAction())) {
+                svc.putExtra("records_updated", true);
             }
             startServiceCompat(context, svc);
         }

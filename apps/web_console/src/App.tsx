@@ -256,6 +256,7 @@ export function App() {
   const [globalBaGateId, setGlobalBaGateId] = useState<string>("G2_MAIN");
   const [globalBaPopupOpen, setGlobalBaPopupOpen] = useState(false);
   const globalAutoPopupKeyRef = useRef<string | null>(null);
+  const activeTabRef = useRef<AppTabId | null>(null);
 
   const navigateTo = useCallback((path: string) => {
     window.history.pushState(null, "", path);
@@ -327,6 +328,7 @@ export function App() {
     me?.role === "PASS_AUTHORIZER" ||
     me?.role === "GATE_SENTRY";
   const activeTabSlugForHook = route.kind === "APP" ? route.tab : null;
+  activeTabRef.current = activeTabSlugForHook;
 
   useEffect(() => {
     if (!token || !me || !canOperateBaWorkstation || route.kind !== "APP") {
@@ -356,7 +358,8 @@ export function App() {
           if (st.state === "CONNECTED_READY") {
             const devKey = st.device_serial ?? "USB";
             if (
-              activeTabSlugForHook !== "ba_machine" &&
+              hw.capabilities.ba_first_time_setup_required === true &&
+              activeTabRef.current !== "ba_machine" &&
               globalAutoPopupKeyRef.current !== devKey
             ) {
               globalAutoPopupKeyRef.current = devKey;
@@ -386,7 +389,8 @@ export function App() {
               if (parsed.adb_ba_status.state === "CONNECTED_READY") {
                 const devKey = parsed.adb_ba_status.device_serial ?? "USB";
                 if (
-                  activeTabSlugForHook !== "ba_machine" &&
+                  parsed.ba_first_time_setup_required === true &&
+                  activeTabRef.current !== "ba_machine" &&
                   globalAutoPopupKeyRef.current !== devKey
                 ) {
                   globalAutoPopupKeyRef.current = devKey;
@@ -395,6 +399,8 @@ export function App() {
               } else {
                 globalAutoPopupKeyRef.current = null;
               }
+            } else if (parsed.event_kind === "ADB_BA_CHECK_CAPTURED") {
+              setRefreshSignal((prev) => prev + 1);
             }
           } catch {
             // Ignore malformed WS events
@@ -409,7 +415,7 @@ export function App() {
       cancelled = true;
       ws?.close();
     };
-  }, [token, me, canOperateBaWorkstation, route.kind, activeTabSlugForHook]);
+  }, [token, me, canOperateBaWorkstation, route.kind]);
 
   function handleLoginSuccess(loginData: OperatorLoginResponse) {
     setToken(loginData.access_token);

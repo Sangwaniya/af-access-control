@@ -29,6 +29,8 @@ import { apiRequest, apiRequestText, formatIstTimestamp } from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
+  type BreathalyzerCheckLogItem,
+  type BreathalyzerRegisterResponse,
   type CommandLogSearchItem,
   type DailyInOutReportResponse,
   type EnteredNotExitedItem,
@@ -55,6 +57,7 @@ import {
   VisitorPassIcon,
 } from "../components/Icons";
 import {
+  BA_RESULT_LABELS,
   humanCategoryLabel,
   humanGateLabel,
   PUNCH_DECISION_LABELS,
@@ -126,6 +129,9 @@ export function CommandDashboardTab({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [recentBaChecks, setRecentBaChecks] = useState<BreathalyzerCheckLogItem[]>(
+    []
+  );
 
   const canWatchdog =
     me.effective_capabilities.includes("RUN_WATCHDOG_AND_ACK_ALERTS") &&
@@ -213,6 +219,25 @@ export function CommandDashboardTab({
   useEffect(() => {
     void loadCommandData();
   }, [loadCommandData, refreshSignal]);
+
+  const loadRecentBaChecks = useCallback(async () => {
+    try {
+      const baReg = await apiRequest<BreathalyzerRegisterResponse>(
+        "/api/v1/visitors/ba-checks",
+        {
+          token,
+          params: { limit: 10 },
+        }
+      );
+      setRecentBaChecks(baReg.items ?? []);
+    } catch {
+      // Non-fatal if Core BA register temporarily unreachable
+    }
+  }, [token]);
+
+  useEffect(() => {
+    void loadRecentBaChecks();
+  }, [loadRecentBaChecks, refreshSignal]);
 
   const filteredInsideRows = useMemo(() => {
     let rows = insideRows;
@@ -673,6 +698,121 @@ export function CommandDashboardTab({
         selectedGateFilter={gateRosterFilter}
         onSelectGateFilter={(gid) => setGateRosterFilter(gid)}
       />
+
+      {/* Recent Breathalyzer (BA) Test Logs */}
+      <Card padding={4}>
+        <VStack gap={3}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <VStack gap={0.5}>
+              <Heading level={3}>
+                Recent Breathalyzer (BA) Tests ({recentBaChecks.length})
+              </Heading>
+              <Text type="supporting" color="secondary">
+                Live SC806 Active &amp; Passive breathalyzer captures with armed subject Name and Pass ID
+              </Text>
+            </VStack>
+            <HStack gap={2} wrap="wrap">
+              <Button
+                size="sm"
+                variant="secondary"
+                label="Refresh BA Logs"
+                onClick={() => void loadRecentBaChecks()}
+              />
+              {onNavigateTab && (
+                <Button
+                  size="sm"
+                  variant="primary"
+                  label="Open BA Machine Tab"
+                  onClick={() => onNavigateTab("ba_machine")}
+                />
+              )}
+            </HStack>
+          </HStack>
+
+          <Table density="compact" hasHover>
+            <TableHeader>
+              <TableRow>
+                <TableHeaderCell>Subject Name &amp; ID</TableHeaderCell>
+                <TableHeaderCell>Gate</TableHeaderCell>
+                <TableHeaderCell>Analyzer / Mode</TableHeaderCell>
+                <TableHeaderCell>BAC (mg/100mL)</TableHeaderCell>
+                <TableHeaderCell>Result</TableHeaderCell>
+                <TableHeaderCell>Checked At (IST)</TableHeaderCell>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {recentBaChecks.length === 0 ? (
+                <TableRow>
+                  <TableCell>
+                    <Text color="secondary">
+                      No recent breathalyzer tests recorded yet.
+                    </Text>
+                  </TableCell>
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                  <TableCell />
+                </TableRow>
+              ) : (
+                recentBaChecks.slice(0, 10).map((chk) => {
+                  const fullLabel = chk.subject_rank_or_title
+                    ? `${chk.subject_rank_or_title} ${chk.subject_name}`.trim()
+                    : chk.subject_name;
+                  const resultVariant: "green" | "yellow" | "red" =
+                    chk.result === "PASS_ZERO_BAC"
+                      ? "green"
+                      : chk.result === "FAIL_POSITIVE_BAC"
+                        ? "red"
+                        : "yellow";
+                  return (
+                    <TableRow key={chk.id}>
+                      <TableCell>
+                        <VStack gap={0.5}>
+                          <Text weight="semibold">{fullLabel}</Text>
+                          <HStack gap={1} vAlign="center">
+                            <Badge variant="neutral" label={chk.subject_code} />
+                            <Text type="supporting" color="secondary">
+                              {chk.subject_category_or_zone}
+                            </Text>
+                          </HStack>
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <Badge variant="info" label={humanGateLabel(chk.gate_id)} />
+                      </TableCell>
+                      <TableCell>
+                        <VStack gap={0.5}>
+                          <Text size="sm">{chk.analyzer_serial_no}</Text>
+                          {chk.notes && (
+                            <Text type="supporting" color="secondary">
+                              {chk.notes}
+                            </Text>
+                          )}
+                        </VStack>
+                      </TableCell>
+                      <TableCell>
+                        <Text weight="semibold">
+                          {chk.bac_mg_per_100ml.toFixed(2)}
+                        </Text>
+                      </TableCell>
+                      <TableCell>
+                        <Badge
+                          variant={resultVariant}
+                          label={BA_RESULT_LABELS[chk.result] ?? chk.result}
+                        />
+                      </TableCell>
+                      <TableCell>
+                        <Text size="sm">{formatIstTimestamp(chk.checked_at)}</Text>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })
+              )}
+            </TableBody>
+          </Table>
+        </VStack>
+      </Card>
 
       {/* Entered But Not Exited */}
       <Card padding={4}>

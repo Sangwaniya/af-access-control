@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="com.afs.breathcapsule"
-    android:versionCode="2"
-    android:versionName="1.1.0">
+    android:versionCode="3"
+    android:versionName="1.2.0">
 
     <uses-sdk
         android:minSdkVersion="24"
@@ -33,12 +33,26 @@
             android:name=".FloatingBaOverlayService"
             android:exported="true" />
 
+        <service
+            android:name=".BaAccessibilityService"
+            android:exported="true"
+            android:label="AFS BA Test Auto-Capture"
+            android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+            <intent-filter>
+                <action android:name="android.accessibilityservice.AccessibilityService" />
+            </intent-filter>
+            <meta-data
+                android:name="android.accessibilityservice"
+                android:resource="@xml/ba_accessibility_config" />
+        </service>
+
         <receiver
             android:name=".RosterBroadcastReceiver"
             android:exported="true">
             <intent-filter>
                 <action android:name="com.afs.breathcapsule.ACTION_ROSTER_UPDATED" />
                 <action android:name="com.afs.breathcapsule.ACTION_SESSION_CLEARED" />
+                <action android:name="com.afs.breathcapsule.ACTION_RECORDS_UPDATED" />
             </intent-filter>
         </receiver>
     </application>

@@ -24,7 +24,7 @@ from core_server.security.auth_rbac import (
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
 from core_server.services.network_probe import lookup_kernel_arp_mac, probe_lan_ip_mac
-from shared_contracts.enums import DeviceCommandStatus, SystemRole
+from shared_contracts.enums import DeviceCommandStatus, DeviceOperationalMode, SystemRole
 from shared_contracts.schemas import (
     APPROVER_ACTION_DEVICE_MODE,
     APPROVER_ACTION_PASS,
@@ -215,7 +215,7 @@ async def register_device(
     )
     await session.flush()
 
-    if pending_match is not None or resolved_serial.startswith("AUTO-MAC-"):
+    if device.is_enabled and device.operational_mode is not DeviceOperationalMode.DORMANT_STANDBY:
         await orchestrator.sync_device_for_gate_or_role_change(
             session,
             device,

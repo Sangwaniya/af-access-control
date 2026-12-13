@@ -403,11 +403,13 @@ async def resync_device_queue(
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> DeviceResyncResponse:
     """Repopulate all permitted ACTIVE identities and biometric templates onto a terminal."""
-    approver_stamp = await _consume_adms_approver_ticket(
-        approver_manager,
-        approver_ticket,
-        allowed_actions=(APPROVER_ACTION_PASS, APPROVER_ACTION_DEVICE_MODE),
-    )
+    approver_stamp: ApproverStampRecord | None = None
+    if approver_ticket and approver_ticket.strip():
+        approver_stamp = await _consume_adms_approver_ticket(
+            approver_manager,
+            approver_ticket,
+            allowed_actions=(APPROVER_ACTION_PASS, APPROVER_ACTION_DEVICE_MODE),
+        )
     try:
         queued_count = await orchestrator.resync_entire_device(
             session,

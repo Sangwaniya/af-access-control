@@ -455,10 +455,27 @@ export function BaGatePunchPopupDialog({
     }
   }
 
+  function handleDialogOpenChange(nextOpen: boolean) {
+    if (!nextOpen && edgeHw?.capabilities.adb_ba_enabled && isBaConnected) {
+      void edgeHardwareRequest<WorkstationBaConfigResponse>(
+        edgeHw.baseUrl,
+        "/api/v1/edge/hardware/ba/config",
+        {
+          method: "PUT",
+          token,
+          body: { gate_id: normalizedGate, acknowledge_device: true },
+        }
+      ).catch(() => {
+        // Non-fatal device acknowledgement on close
+      });
+    }
+    onOpenChange(nextOpen);
+  }
+
   return (
     <Dialog
       isOpen={isOpen}
-      onOpenChange={onOpenChange}
+      onOpenChange={handleDialogOpenChange}
       width={780}
       aria-label={`Recent Punch-In Users for BA Check at ${humanGateLabel(normalizedGate)}`}
     >
@@ -468,7 +485,7 @@ export function BaGatePunchPopupDialog({
             hasDivider
             title={`BA Machine Gate Queue · ${humanGateLabel(normalizedGate)}`}
             subtitle={`Workstation ${workstationCode ?? edgeHw?.capabilities.workstation_code ?? "Core"} · Push recent 10 punch-in users to BA & select to proceed`}
-            onOpenChange={onOpenChange}
+            onOpenChange={handleDialogOpenChange}
           />
         }
         content={
@@ -720,7 +737,7 @@ export function BaGatePunchPopupDialog({
               <Button
                 variant="ghost"
                 label="Close"
-                onClick={() => onOpenChange(false)}
+                onClick={() => handleDialogOpenChange(false)}
               />
             </HStack>
           </LayoutFooter>

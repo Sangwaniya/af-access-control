@@ -279,7 +279,10 @@ export function BaMachineTab({
           setAdbStatus(baStatus);
           if (baStatus.state === "CONNECTED_READY") {
             const devKey = baStatus.device_serial ?? "USB";
-            if (autoPopupKeyRef.current !== devKey) {
+            if (
+              hw.capabilities.ba_first_time_setup_required === true &&
+              autoPopupKeyRef.current !== devKey
+            ) {
               autoPopupKeyRef.current = devKey;
               setPunchPopupOpen(true);
             }
@@ -301,7 +304,10 @@ export function BaMachineTab({
           });
           if (hw.capabilities.adb_ba_status === "CONNECTED_READY") {
             const devKey = hw.capabilities.adb_device_serial ?? "USB";
-            if (autoPopupKeyRef.current !== devKey) {
+            if (
+              hw.capabilities.ba_first_time_setup_required === true &&
+              autoPopupKeyRef.current !== devKey
+            ) {
               autoPopupKeyRef.current = devKey;
               setPunchPopupOpen(true);
             }
@@ -348,7 +354,10 @@ export function BaMachineTab({
               setAdbStatus(parsedEvt.adb_ba_status);
               if (parsedEvt.adb_ba_status.state === "CONNECTED_READY") {
                 const devKey = parsedEvt.adb_ba_status.device_serial ?? "USB";
-                if (autoPopupKeyRef.current !== devKey) {
+                if (
+                  parsedEvt.ba_first_time_setup_required === true &&
+                  autoPopupKeyRef.current !== devKey
+                ) {
                   autoPopupKeyRef.current = devKey;
                   setPunchPopupOpen(true);
                 }
@@ -423,9 +432,6 @@ export function BaMachineTab({
       setStatusMsg(
         `USB BA bridge Telemetry updated: ${adbBadgeMeta(nextStatus.state, nextStatus.device_serial).label}`
       );
-      if (nextStatus.state === "CONNECTED_READY") {
-        setPunchPopupOpen(true);
-      }
     } catch (err) {
       setErrorMsg(
         formatOperatorError(err, "Unable to probe local USB ADB Breathalyzer")
@@ -492,7 +498,7 @@ export function BaMachineTab({
         {
           method: "PUT",
           token,
-          body: { gate_id: cleanGate },
+          body: { gate_id: cleanGate, acknowledge_device: true },
         }
       );
       const effective = cfg.ba_gate_id || cleanGate;

@@ -1369,6 +1369,7 @@ export interface EdgeHardwareCapabilitiesResponse {
   adb_ba_status: EdgeHardwareDeviceState;
   adb_device_serial: string | null;
   adb_device_model: string | null;
+  ba_first_time_setup_required?: boolean;
   anpr_enabled: boolean;
   anpr_cameras: EdgeAnprCameraHealth[];
 }
@@ -1377,6 +1378,8 @@ export interface WorkstationBaConfigResponse {
   workstation_code: string;
   assigned_gate_id: string;
   ba_gate_id: string;
+  ba_device_serial?: string | null;
+  ba_first_time_setup_required?: boolean;
   armed_active: boolean;
   armed_employee_name: string | null;
   armed_pass_code: string | null;
@@ -1433,6 +1436,7 @@ export interface EdgeHardwareLiveEvent {
   ba_check_result: BreathalyzerCheckResponse | null;
   anpr_decision: AnprGateDecisionResponse | null;
   ba_gate_id?: string | null;
+  ba_first_time_setup_required?: boolean | null;
   ba_armed_active?: boolean | null;
   ba_armed_name?: string | null;
   ba_armed_pass_code?: string | null;

@@ -677,8 +677,19 @@ class AdmsIngestionService:
         client_ip: str | None,
         reported_mac: str | None,
     ) -> str:
-        """Validate terminal and emit Push v3.x options locked to IST (TimeZone=330)."""
+        """Validate terminal, trigger connect/reconnect auto-sync, and emit Push v3.x options."""
         now_utc = datetime.now(UTC)
+        norm_sn = (raw_sn or "").strip().upper()
+        previous_last_seen_at: datetime | None = None
+        if norm_sn:
+            previous_last_seen_at = (
+                await session.execute(
+                    select(DeviceRecord.last_seen_at)
+                    .where(DeviceRecord.serial_number == norm_sn)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+
         device = await self._verify_and_update_device(
             session,
             raw_sn=raw_sn,
@@ -686,6 +697,21 @@ class AdmsIngestionService:
             reported_mac=reported_mac,
             now_utc=now_utc,
         )
+        if (
+            device.is_enabled
+            and device.operational_mode is not DeviceOperationalMode.DORMANT_STANDBY
+        ):
+            should_auto_sync = (
+                device.sync_updated_at is None
+                or previous_last_seen_at is None
+                or (now_utc - _ensure_aware_utc(previous_last_seen_at)) >= timedelta(seconds=60)
+            )
+            if should_auto_sync:
+                await self._sync_orchestrator.auto_sync_device_on_connect(
+                    session,
+                    device,
+                    now_utc=now_utc,
+                )
         await session.commit()
         lines = (
             f"GET OPTION FROM: {device.serial_number}",

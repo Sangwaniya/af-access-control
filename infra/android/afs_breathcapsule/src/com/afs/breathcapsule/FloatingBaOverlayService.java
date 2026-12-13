@@ -48,9 +48,12 @@ import java.lang.reflect.Constructor;
 import java.net.HttpURLConnection;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
+import java.util.Date;
 import java.util.HashSet;
 import java.util.List;
+import java.util.Locale;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -58,14 +61,17 @@ import java.util.concurrent.Executors;
 public final class FloatingBaOverlayService extends Service {
     public static final String ACTION_SYNC_FROM_BROADCAST = "com.afs.breathcapsule.SYNC_FROM_BROADCAST";
     public static final String ACTION_EXPAND_POPUP = "com.afs.breathcapsule.EXPAND_POPUP";
+    public static final String ACTION_LIVE_TEST_CAPTURED = "com.afs.breathcapsule.LIVE_TEST_CAPTURED";
 
     private static final String EDGE_BASE_URL = "http://127.0.0.1:8000";
     private static final String ROSTER_FILE_PATH = "/sdcard/user/afs_roster.json";
     private static final String ACTIVE_SESSION_PATH = "/sdcard/user/afs_active_session.json";
+    private static final String LOCAL_RECORDS_PATH = "/sdcard/user/afs_ba_records.json";
     private static final String TEST_RECORD_XLS_PATH = "/sdcard/user/test_record.xls";
     private static final int PAGE_SIZE = 10;
     private static final int NOTIF_ID = 1086;
     private static final String CHANNEL_ID = "afs_ba_overlay";
+    private static final int MAX_BRIDGE_MISSES_BEFORE_HIDE = 3;
 
     private static final class PunchUser {
         final String employeeId;
@@ -95,8 +101,39 @@ public final class FloatingBaOverlayService extends Service {
         }
     }
 
+    private static final class BaRecordItem {
+        final String id;
+        final String subjectName;
+        final String subjectCode;
+        final String gateId;
+        final double bac;
+        final String result;
+        final String testMode;
+        final String timeShort;
+
+        BaRecordItem(
+                String id,
+                String subjectName,
+                String subjectCode,
+                String gateId,
+                double bac,
+                String result,
+                String testMode,
+                String timeShort) {
+            this.id = id;
+            this.subjectName = subjectName;
+            this.subjectCode = subjectCode;
+            this.gateId = gateId;
+            this.bac = bac;
+            this.result = result;
+            this.testMode = testMode;
+            this.timeShort = timeShort;
+        }
+    }
+
     private final List<PunchUser> users = new ArrayList<>();
     private final Set<String> seenKeys = new HashSet<>();
+    private final List<BaRecordItem> baRecords = new ArrayList<>();
     private final Handler mainHandler = new Handler(Looper.getMainLooper());
     private final ExecutorService executor = Executors.newSingleThreadExecutor();
 
@@ -111,6 +148,8 @@ public final class FloatingBaOverlayService extends Service {
     private WindowManager.LayoutParams expandedParams;
     private TextView headerTitle;
     private TextView headerSubtitle;
+    private Button usersTabBtn;
+    private Button recordsTabBtn;
     private LinearLayout armedBanner;
     private TextView armedBannerText;
     private TextView statusBanner;
@@ -120,6 +159,7 @@ public final class FloatingBaOverlayService extends Service {
     private Button refreshBtn;
     private Button closeBtn;
     private PunchAdapter adapter;
+    private RecordsAdapter recordsAdapter;
 
     private String gateId = "G2_MAIN";
     private String workstationCode = "WKS-GATE";
@@ -127,8 +167,13 @@ public final class FloatingBaOverlayService extends Service {
     private boolean hasMore = false;
     private boolean isLoading = false;
     private boolean isExpanded = false;
+    private boolean showingRecordsTab = false;
     private boolean receiverRegistered = false;
+    private boolean usbReceiverRegistered = false;
+    private volatile int consecutiveBridgeFailures = 0;
+    private boolean pingInFlight = false;
 
+    private String armedEmployeeId = null;
     private String armedEmployeeName = null;
     private String armedPassCode = null;
     private String armedIdentityId = null;
@@ -144,6 +189,23 @@ public final class FloatingBaOverlayService extends Service {
         @Override
         public void onReceive(Context context, Intent intent) {
             handleIncomingIntent(intent);
+        }
+    };
+
+    private final BroadcastReceiver usbDisconnectReceiver = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null || intent.getAction() == null) {
+                return;
+            }
+            String act = intent.getAction();
+            if (Intent.ACTION_POWER_DISCONNECTED.equals(act)) {
+                stopSelf();
+            } else if ("android.hardware.usb.action.USB_STATE".equals(act)) {
+                if (!intent.getBooleanExtra("connected", true)) {
+                    stopSelf();
+                }
+            }
         }
     };
 
@@ -188,6 +250,13 @@ public final class FloatingBaOverlayService extends Service {
             );
             receiverRegistered = true;
         }
+        if (!usbReceiverRegistered) {
+            IntentFilter usbFilter = new IntentFilter();
+            usbFilter.addAction(Intent.ACTION_POWER_DISCONNECTED);
+            usbFilter.addAction("android.hardware.usb.action.USB_STATE");
+            registerReceiver(usbDisconnectReceiver, usbFilter);
+            usbReceiverRegistered = true;
+        }
         mainHandler.postDelayed(watchRunnable, 1500L);
     }
 
@@ -210,6 +279,10 @@ public final class FloatingBaOverlayService extends Service {
         if (receiverRegistered) {
             unregisterReceiver(internalReceiver);
             receiverRegistered = false;
+        }
+        if (usbReceiverRegistered) {
+            unregisterReceiver(usbDisconnectReceiver);
+            usbReceiverRegistered = false;
         }
         detachExpandedView();
         detachPillView();
@@ -267,6 +340,17 @@ public final class FloatingBaOverlayService extends Service {
         if (intent == null) {
             return;
         }
+        if (ACTION_LIVE_TEST_CAPTURED.equals(intent.getAction())) {
+            double bac = intent.getDoubleExtra("bac_mg_per_100ml", 0.0);
+            String mode = intent.getStringExtra("test_mode");
+            long capMs = intent.getLongExtra("captured_ms", System.currentTimeMillis());
+            triggerLiveCaptureToWorkstation(
+                    bac,
+                    mode != null && !mode.isEmpty() ? mode : "Passive",
+                    capMs
+            );
+            return;
+        }
         boolean gateChanged = false;
         String extraGate = intent.getStringExtra("gate_id");
         if (extraGate != null && !extraGate.trim().isEmpty()) {
@@ -308,7 +392,9 @@ public final class FloatingBaOverlayService extends Service {
         }
 
         updatePillUi();
-        if (gateChanged && isExpanded) {
+        if (intent.getBooleanExtra("records_updated", false) && isExpanded && showingRecordsTab) {
+            loadRecords();
+        } else if (gateChanged && isExpanded && !showingRecordsTab) {
             loadPage(0, false);
         } else if (isExpanded) {
             updateExpandedHeaderAndBanner();
@@ -477,7 +563,11 @@ public final class FloatingBaOverlayService extends Service {
             buildAndAttachExpandedOverlay();
         }
         updateExpandedHeaderAndBanner();
-        loadPage(0, false);
+        if (showingRecordsTab) {
+            loadRecords();
+        } else {
+            loadPage(0, false);
+        }
     }
 
     private void closeExpandedPopup() {
@@ -617,20 +707,81 @@ public final class FloatingBaOverlayService extends Service {
         statusLp.topMargin = dp(8);
         card.addView(statusBanner, statusLp);
 
-        // User List
+        // Mode Switcher Tabs: [ Gate Users ] [ BA Records ]
+        LinearLayout tabBar = new LinearLayout(this);
+        tabBar.setOrientation(LinearLayout.HORIZONTAL);
+        LinearLayout.LayoutParams tabLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        );
+        tabLp.topMargin = dp(8);
+
+        usersTabBtn = makeButton("Gate Users (10+)", "#1D4ED8", Color.WHITE);
+        usersTabBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (showingRecordsTab) {
+                    showingRecordsTab = false;
+                    applyTabStyles();
+                    updateExpandedHeaderAndBanner();
+                    loadPage(0, false);
+                }
+            }
+        });
+        LinearLayout.LayoutParams utLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f
+        );
+        utLp.rightMargin = dp(6);
+        tabBar.addView(usersTabBtn, utLp);
+
+        recordsTabBtn = makeButton("BA Records", "#E2E8F0", Color.parseColor("#0F172A"));
+        recordsTabBtn.setOnClickListener(new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!showingRecordsTab) {
+                    showingRecordsTab = true;
+                    applyTabStyles();
+                    updateExpandedHeaderAndBanner();
+                    loadRecords();
+                }
+            }
+        });
+        LinearLayout.LayoutParams rtLp = new LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f
+        );
+        tabBar.addView(recordsTabBtn, rtLp);
+        card.addView(tabBar, tabLp);
+
+        // User / Records List
         listView = new ListView(this);
         listView.setDividerHeight(dp(1));
         adapter = new PunchAdapter();
-        listView.setAdapter(adapter);
+        recordsAdapter = new RecordsAdapter();
+        listView.setAdapter(showingRecordsTab ? recordsAdapter : adapter);
+        applyTabStyles();
         listView.setOnItemClickListener(new AdapterView.OnItemClickListener() {
             @Override
             public void onItemClick(AdapterView<?> parent, View view, int position, long id) {
-                if (position >= 0 && position < users.size() && !isLoading) {
+                if (isLoading) {
+                    return;
+                }
+                if (showingRecordsTab) {
+                    if (position >= 0 && position < baRecords.size()) {
+                        BaRecordItem rec = baRecords.get(position);
+                        Toast.makeText(
+                                FloatingBaOverlayService.this,
+                                rec.subjectName + " (" + rec.subjectCode + "): "
+                                        + String.format(Locale.US, "%.2f", rec.bac) + " mg (" + rec.result + ")",
+                                Toast.LENGTH_LONG
+                        ).show();
+                    }
+                    return;
+                }
+                if (position >= 0 && position < users.size()) {
                     armUserAndCollapse(users.get(position));
                 }
             }
         });
-        int listHeight = Math.min(dp(250), Math.max(dp(150), (int) (dm.heightPixels * 0.40f)));
+        int listHeight = Math.min(dp(230), Math.max(dp(140), (int) (dm.heightPixels * 0.36f)));
         LinearLayout.LayoutParams listLp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, listHeight
         );
@@ -659,7 +810,9 @@ public final class FloatingBaOverlayService extends Service {
         fetchMoreBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                loadPage(users.size(), true);
+                if (!showingRecordsTab) {
+                    loadPage(users.size(), true);
+                }
             }
         });
         LinearLayout.LayoutParams moreLp = new LinearLayout.LayoutParams(
@@ -672,7 +825,11 @@ public final class FloatingBaOverlayService extends Service {
         refreshBtn.setOnClickListener(new View.OnClickListener() {
             @Override
             public void onClick(View v) {
-                loadPage(0, false);
+                if (showingRecordsTab) {
+                    loadRecords();
+                } else {
+                    loadPage(0, false);
+                }
             }
         });
         LinearLayout.LayoutParams refLp = new LinearLayout.LayoutParams(
@@ -745,16 +902,34 @@ public final class FloatingBaOverlayService extends Service {
         }
     }
 
-    private Button makeButton(String text, String bgHex, int textColor) {
-        Button btn = new Button(this);
-        btn.setText(text);
-        btn.setAllCaps(false);
-        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+    private void applyTabStyles() {
+        if (usersTabBtn != null) {
+            styleButton(usersTabBtn, showingRecordsTab ? "#E2E8F0" : "#1D4ED8",
+                    showingRecordsTab ? Color.parseColor("#0F172A") : Color.WHITE);
+        }
+        if (recordsTabBtn != null) {
+            styleButton(recordsTabBtn, showingRecordsTab ? "#1D4ED8" : "#E2E8F0",
+                    showingRecordsTab ? Color.WHITE : Color.parseColor("#0F172A"));
+        }
+        if (listView != null) {
+            listView.setAdapter(showingRecordsTab ? recordsAdapter : adapter);
+        }
+    }
+
+    private void styleButton(Button btn, String bgHex, int textColor) {
         btn.setTextColor(textColor);
         GradientDrawable bg = new GradientDrawable();
         bg.setColor(Color.parseColor(bgHex));
         bg.setCornerRadius(dp(6));
         btn.setBackground(bg);
+    }
+
+    private Button makeButton(String text, String bgHex, int textColor) {
+        Button btn = new Button(this);
+        btn.setText(text);
+        btn.setAllCaps(false);
+        btn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        styleButton(btn, bgHex, textColor);
         btn.setPadding(dp(8), dp(8), dp(8), dp(8));
         return btn;
     }
@@ -763,11 +938,18 @@ public final class FloatingBaOverlayService extends Service {
         if (!isExpanded) {
             return;
         }
+        if (headerTitle != null) {
+            headerTitle.setText(showingRecordsTab ? "Recent BA Test Records" : "Recent Gate Punch-Ins");
+        }
         if (headerSubtitle != null) {
-            headerSubtitle.setText(
-                    "Gate: " + gateId + " · " + workstationCode + " · Showing " + users.size()
-                            + (knownTotalCount > users.size() ? " of " + knownTotalCount : "")
-            );
+            if (showingRecordsTab) {
+                headerSubtitle.setText("Gate: " + gateId + " · Showing " + baRecords.size() + " checks");
+            } else {
+                headerSubtitle.setText(
+                        "Gate: " + gateId + " · " + workstationCode + " · Showing " + users.size()
+                                + (knownTotalCount > users.size() ? " of " + knownTotalCount : "")
+                );
+            }
         }
         if (armedBanner != null && armedBannerText != null) {
             if (armedEmployeeName != null && !armedEmployeeName.isEmpty()) {
@@ -847,6 +1029,7 @@ public final class FloatingBaOverlayService extends Service {
             if (code != 200) {
                 return null;
             }
+            consecutiveBridgeFailures = 0;
             BufferedReader reader = new BufferedReader(
                     new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
             );
@@ -863,6 +1046,120 @@ public final class FloatingBaOverlayService extends Service {
             if (conn != null) {
                 conn.disconnect();
             }
+        }
+    }
+
+    private void loadRecords() {
+        if (isLoading) {
+            return;
+        }
+        isLoading = true;
+        if (fetchMoreBtn != null) fetchMoreBtn.setVisibility(View.GONE);
+        if (refreshBtn != null) refreshBtn.setEnabled(false);
+        if (statusBanner != null) {
+            statusBanner.setBackgroundColor(Color.parseColor("#F1F5F9"));
+            statusBanner.setTextColor(Color.parseColor("#1E293B"));
+            statusBanner.setText("Loading recent BA test records...");
+        }
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                JSONObject payload = fetchRecordsFromUsbBridge();
+                boolean fromCache = false;
+                if (payload == null) {
+                    payload = readJsonFile(LOCAL_RECORDS_PATH);
+                    fromCache = true;
+                }
+                final JSONObject finalPayload = payload;
+                final boolean finalFromCache = fromCache;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        isLoading = false;
+                        if (refreshBtn != null) refreshBtn.setEnabled(true);
+                        applyRecordsPayload(finalPayload, finalFromCache);
+                    }
+                });
+            }
+        });
+    }
+
+    private JSONObject fetchRecordsFromUsbBridge() {
+        HttpURLConnection conn = null;
+        try {
+            String query = EDGE_BASE_URL + "/api/breathalyzer/recent_records?limit=25";
+            conn = (HttpURLConnection) new URL(query).openConnection();
+            conn.setRequestMethod("GET");
+            conn.setConnectTimeout(2000);
+            conn.setReadTimeout(3000);
+            int code = conn.getResponseCode();
+            if (code != 200) {
+                return null;
+            }
+            consecutiveBridgeFailures = 0;
+            BufferedReader reader = new BufferedReader(
+                    new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+            );
+            StringBuilder sb = new StringBuilder();
+            String line;
+            while ((line = reader.readLine()) != null) {
+                sb.append(line);
+            }
+            reader.close();
+            return new JSONObject(sb.toString());
+        } catch (Exception ignored) {
+            return null;
+        } finally {
+            if (conn != null) {
+                conn.disconnect();
+            }
+        }
+    }
+
+    private void applyRecordsPayload(JSONObject payload, boolean fromCache) {
+        if (!showingRecordsTab) {
+            return;
+        }
+        baRecords.clear();
+        if (payload != null) {
+            JSONArray items = payload.optJSONArray("items");
+            if (items != null) {
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject obj = items.optJSONObject(i);
+                    if (obj == null) continue;
+                    baRecords.add(new BaRecordItem(
+                            obj.optString("id", String.valueOf(i)),
+                            obj.optString("subject_name", "Unknown"),
+                            obj.optString("subject_code", ""),
+                            obj.optString("gate_id", gateId),
+                            obj.optDouble("bac_mg_per_100ml", 0.0),
+                            obj.optString("result", "PASS_ZERO_BAC"),
+                            obj.optString("test_mode", "USB"),
+                            obj.optString("time_short", "")
+                    ));
+                }
+            }
+        }
+        updateExpandedHeaderAndBanner();
+        if (listView != null && emptyListView != null) {
+            if (baRecords.isEmpty()) {
+                listView.setVisibility(View.GONE);
+                emptyListView.setText("No BA tests recorded yet on this workstation.");
+                emptyListView.setVisibility(View.VISIBLE);
+            } else {
+                emptyListView.setVisibility(View.GONE);
+                listView.setVisibility(View.VISIBLE);
+            }
+        }
+        if (statusBanner != null) {
+            statusBanner.setText(
+                    baRecords.isEmpty()
+                            ? "Select a user first, then take a test (Active or Passive)."
+                            : (fromCache ? "Cached BA records" : "Live BA records") + " · Latest " + baRecords.size() + " tests"
+            );
+        }
+        if (recordsAdapter != null) {
+            recordsAdapter.notifyDataSetChanged();
         }
     }
 
@@ -936,7 +1233,7 @@ public final class FloatingBaOverlayService extends Service {
         updatePillUi();
         updateExpandedHeaderAndBanner();
 
-        if (listView != null && emptyListView != null) {
+        if (!showingRecordsTab && listView != null && emptyListView != null) {
             if (users.isEmpty()) {
                 listView.setVisibility(View.GONE);
                 emptyListView.setText("No recent punch-in users at " + gateId + " yet.");
@@ -946,7 +1243,7 @@ public final class FloatingBaOverlayService extends Service {
                 listView.setVisibility(View.VISIBLE);
             }
         }
-        if (statusBanner != null) {
+        if (!showingRecordsTab && statusBanner != null) {
             if (lastEventNote != null && !lastEventNote.isEmpty()) {
                 statusBanner.setText(lastEventNote);
                 statusBanner.setBackgroundColor(
@@ -965,8 +1262,9 @@ public final class FloatingBaOverlayService extends Service {
             }
         }
         if (fetchMoreBtn != null) {
-            fetchMoreBtn.setVisibility(hasMore ? View.VISIBLE : View.GONE);
-            fetchMoreBtn.setEnabled(hasMore);
+            boolean showMore = !showingRecordsTab && hasMore;
+            fetchMoreBtn.setVisibility(showMore ? View.VISIBLE : View.GONE);
+            fetchMoreBtn.setEnabled(showMore);
         }
         if (adapter != null) {
             adapter.notifyDataSetChanged();
@@ -989,6 +1287,7 @@ public final class FloatingBaOverlayService extends Service {
                     @Override
                     public void run() {
                         isLoading = false;
+                        armedEmployeeId = user.employeeId;
                         armedEmployeeName = user.employeeName;
                         armedPassCode = user.passCode.isEmpty() ? user.employeeId : user.passCode;
                         armedIdentityId = user.identityId;
@@ -1001,6 +1300,7 @@ public final class FloatingBaOverlayService extends Service {
                                 "Selected: " + user.employeeName + " — Blow into BA now",
                                 Toast.LENGTH_LONG
                         ).show();
+                        showingRecordsTab = false;
                         closeExpandedPopup();
                     }
                 });
@@ -1034,6 +1334,7 @@ public final class FloatingBaOverlayService extends Service {
     }
 
     private void clearArmedLocalState() {
+        armedEmployeeId = null;
         armedEmployeeName = null;
         armedPassCode = null;
         armedIdentityId = null;
@@ -1064,7 +1365,11 @@ public final class FloatingBaOverlayService extends Service {
             os.flush();
             os.close();
             int code = conn.getResponseCode();
-            return code >= 200 && code < 300;
+            if (code >= 200 && code < 300) {
+                consecutiveBridgeFailures = 0;
+                return true;
+            }
+            return false;
         } catch (Exception ignored) {
             return false;
         } finally {
@@ -1158,8 +1463,10 @@ public final class FloatingBaOverlayService extends Service {
         if (sess == null) {
             return;
         }
+        String aId = sess.optString("employee_id", "");
         String name = sess.optString("employee_name", "");
         if (!name.isEmpty()) {
+            armedEmployeeId = aId;
             armedEmployeeName = name;
             armedPassCode = sess.optString("display_pass_code", sess.optString("employee_id", ""));
             armedIdentityId = sess.isNull("identity_id") ? "" : sess.optString("identity_id", "");
@@ -1202,6 +1509,8 @@ public final class FloatingBaOverlayService extends Service {
     }
 
     private void checkDeviceFilesAndSync() {
+        pingWorkstationBridgeAsync();
+
         // 1. Detect if workstation deleted active session after a live_capture test
         if (armedEmployeeName != null
                 && (System.currentTimeMillis() - armedAtMs) > 2500L
@@ -1224,14 +1533,14 @@ public final class FloatingBaOverlayService extends Service {
                 clearArmedLocalState();
             }
             updatePillUi();
-            if (isExpanded && !prevGate.equals(gateId)) {
+            if (isExpanded && !showingRecordsTab && !prevGate.equals(gateId)) {
                 loadPage(0, false);
             } else if (isExpanded) {
                 updateExpandedHeaderAndBanner();
             }
         }
 
-        // 3. Detect test_record.xls change when a BA test completes inside BR
+        // 3. Detect test_record.xls change when SC806 writes or exports XLS
         String sig = getFileSignature(TEST_RECORD_XLS_PATH);
         if (lastXlsSignature == null) {
             lastXlsSignature = sig;
@@ -1241,6 +1550,172 @@ public final class FloatingBaOverlayService extends Service {
             lastXlsSignature = sig;
             triggerXlsSyncToWorkstation();
         }
+    }
+
+    private void pingWorkstationBridgeAsync() {
+        if (pingInFlight) {
+            return;
+        }
+        pingInFlight = true;
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                boolean reachable = false;
+                try {
+                    conn = (HttpURLConnection) new URL(EDGE_BASE_URL + "/api/breathalyzer/ping").openConnection();
+                    conn.setRequestMethod("GET");
+                    conn.setConnectTimeout(900);
+                    conn.setReadTimeout(900);
+                    reachable = conn.getResponseCode() == 200;
+                } catch (Exception ignored) {
+                    reachable = false;
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
+                }
+                if (reachable) {
+                    consecutiveBridgeFailures = 0;
+                } else {
+                    consecutiveBridgeFailures += 1;
+                }
+                final int misses = consecutiveBridgeFailures;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        pingInFlight = false;
+                        if (misses >= MAX_BRIDGE_MISSES_BEFORE_HIDE) {
+                            stopSelf();
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    private void triggerLiveCaptureToWorkstation(
+            final double bacMgPer100Ml,
+            final String testMode,
+            final long capturedMs) {
+        final String snapEmpId = armedPassCode != null && !armedPassCode.isEmpty()
+                ? armedPassCode
+                : (armedEmployeeId != null ? armedEmployeeId : "");
+        final String snapName = armedEmployeeName != null ? armedEmployeeName : "";
+        final String snapGate = gateId;
+        syncInFlight = true;
+        executor.execute(new Runnable() {
+            @Override
+            public void run() {
+                HttpURLConnection conn = null;
+                JSONObject respObj = null;
+                try {
+                    Date capDate = new Date(capturedMs);
+                    String dateStr = new SimpleDateFormat("yyyy/MM/dd", Locale.US).format(capDate);
+                    String timeStr = new SimpleDateFormat("HH:mm:ss", Locale.US).format(capDate);
+                    JSONObject body = new JSONObject();
+                    body.put("value", bacMgPer100Ml);
+                    body.put("test_mode", testMode);
+                    body.put("date", dateStr);
+                    body.put("time", timeStr);
+                    if (!snapEmpId.isEmpty()) {
+                        body.put("employee_id", snapEmpId);
+                    }
+                    body.put("source_frt_id", snapGate);
+                    body.put("capture_source", "ACCESSIBILITY");
+
+                    conn = (HttpURLConnection) new URL(EDGE_BASE_URL + "/api/breathalyzer/live_capture").openConnection();
+                    conn.setRequestMethod("POST");
+                    conn.setConnectTimeout(2500);
+                    conn.setReadTimeout(4500);
+                    conn.setDoOutput(true);
+                    conn.setRequestProperty("Content-Type", "application/json; charset=utf-8");
+                    OutputStream os = conn.getOutputStream();
+                    os.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                    os.flush();
+                    os.close();
+                    if (conn.getResponseCode() == 200) {
+                        consecutiveBridgeFailures = 0;
+                        BufferedReader reader = new BufferedReader(
+                                new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
+                        );
+                        StringBuilder sb = new StringBuilder();
+                        String line;
+                        while ((line = reader.readLine()) != null) {
+                            sb.append(line);
+                        }
+                        reader.close();
+                        respObj = new JSONObject(sb.toString());
+                    }
+                } catch (Exception ignored) {
+                    respObj = null;
+                } finally {
+                    if (conn != null) {
+                        conn.disconnect();
+                    }
+                }
+                final JSONObject finalResp = respObj;
+                mainHandler.post(new Runnable() {
+                    @Override
+                    public void run() {
+                        syncInFlight = false;
+                        if (finalResp != null) {
+                            boolean saved = finalResp.optBoolean("saved_to_db", false);
+                            boolean cleared = finalResp.optBoolean("armed_cleared", false) || saved;
+                            boolean needsSelection = finalResp.optBoolean("needs_selection", false);
+                            String speak = finalResp.optString("speak_text", "");
+                            if (cleared) {
+                                clearArmedLocalState();
+                                deleteLocalActiveSessionFile();
+                                lastEventNote = !speak.isEmpty() && !"null".equalsIgnoreCase(speak)
+                                        ? speak + " · Selection cleared."
+                                        : "Test recorded — selection auto-cleared.";
+                                lastWarningMode = false;
+                                Toast.makeText(
+                                        FloatingBaOverlayService.this,
+                                        lastEventNote,
+                                        Toast.LENGTH_LONG
+                                ).show();
+                                updatePillUi();
+                                if (isExpanded) {
+                                    if (showingRecordsTab) {
+                                        loadRecords();
+                                    } else {
+                                        updateExpandedHeaderAndBanner();
+                                        if (adapter != null) adapter.notifyDataSetChanged();
+                                    }
+                                }
+                            } else if (needsSelection) {
+                                clearArmedLocalState();
+                                deleteLocalActiveSessionFile();
+                                lastEventNote = "Test taken without user selection! Select a user first.";
+                                lastWarningMode = true;
+                                Toast.makeText(
+                                        FloatingBaOverlayService.this,
+                                        lastEventNote,
+                                        Toast.LENGTH_LONG
+                                ).show();
+                                showingRecordsTab = false;
+                                updatePillUi();
+                                openExpandedPopup();
+                            }
+                        } else if (!snapName.isEmpty()) {
+                            clearArmedLocalState();
+                            deleteLocalActiveSessionFile();
+                            lastEventNote = "Test finished offline (" + snapName + ") — selection cleared.";
+                            lastWarningMode = false;
+                            Toast.makeText(
+                                    FloatingBaOverlayService.this,
+                                    lastEventNote,
+                                    Toast.LENGTH_LONG
+                            ).show();
+                            updatePillUi();
+                            updateExpandedHeaderAndBanner();
+                        }
+                    }
+                });
+            }
+        });
     }
 
     private void triggerXlsSyncToWorkstation() {
@@ -1263,6 +1738,7 @@ public final class FloatingBaOverlayService extends Service {
                     conn.setDoOutput(true);
                     conn.getOutputStream().close();
                     if (conn.getResponseCode() == 200) {
+                        consecutiveBridgeFailures = 0;
                         BufferedReader reader = new BufferedReader(
                                 new InputStreamReader(conn.getInputStream(), StandardCharsets.UTF_8)
                         );
@@ -1401,6 +1877,69 @@ public final class FloatingBaOverlayService extends Service {
             String passPart = user.passCode.isEmpty() ? user.employeeId : user.passCode;
             String timePart = user.timeShort.isEmpty() ? "--:--" : user.timeShort + " IST";
             metaView.setText("Pass: " + passPart + "  ·  " + timePart + "  ·  Gate: " + user.gateId);
+            return row;
+        }
+    }
+
+    private final class RecordsAdapter extends BaseAdapter {
+        @Override
+        public int getCount() {
+            return baRecords.size();
+        }
+
+        @Override
+        public Object getItem(int position) {
+            return baRecords.get(position);
+        }
+
+        @Override
+        public long getItemId(int position) {
+            return position;
+        }
+
+        @Override
+        public View getView(int position, View convertView, ViewGroup parent) {
+            LinearLayout row;
+            TextView titleView;
+            TextView metaView;
+            if (convertView instanceof LinearLayout) {
+                row = (LinearLayout) convertView;
+                titleView = (TextView) row.getChildAt(0);
+                metaView = (TextView) row.getChildAt(1);
+            } else {
+                row = new LinearLayout(FloatingBaOverlayService.this);
+                row.setOrientation(LinearLayout.VERTICAL);
+                row.setPadding(dp(8), dp(9), dp(8), dp(9));
+
+                titleView = new TextView(FloatingBaOverlayService.this);
+                titleView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                titleView.setTypeface(Typeface.DEFAULT_BOLD);
+                titleView.setSingleLine(true);
+                titleView.setEllipsize(TextUtils.TruncateAt.END);
+                row.addView(titleView);
+
+                metaView = new TextView(FloatingBaOverlayService.this);
+                metaView.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+                metaView.setPadding(0, dp(2), 0, 0);
+                row.addView(metaView);
+            }
+
+            BaRecordItem rec = baRecords.get(position);
+            boolean isFail = !"PASS_ZERO_BAC".equals(rec.result);
+            row.setBackgroundColor(Color.parseColor(isFail ? "#FEF2F2" : "#F8FAFC"));
+            titleView.setTextColor(Color.parseColor(isFail ? "#991B1B" : "#0F172A"));
+            metaView.setTextColor(Color.parseColor(isFail ? "#B91C1C" : "#475569"));
+
+            String idPart = (rec.subjectCode != null && !rec.subjectCode.isEmpty())
+                    ? " (" + rec.subjectCode + ")"
+                    : "";
+            String outcome = isFail ? "FAIL" : "PASS";
+            titleView.setText(
+                    (position + 1) + ". " + rec.subjectName + idPart
+                            + " · " + String.format(Locale.US, "%.2f", rec.bac) + " mg [" + outcome + "]"
+            );
+            String timePart = rec.timeShort.isEmpty() ? "--:--" : rec.timeShort + " IST";
+            metaView.setText(rec.testMode + "  ·  " + rec.gateId + "  ·  " + timePart);
             return row;
         }
     }

@@ -44,7 +44,8 @@ _CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
 _XLS_STAT_RE = re.compile(r"XLS_STAT:([^\r\n]+)")
 _APK_VERSION_RE = re.compile(r"versionCode=(\d+)")
 _SAFE_ADB_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_COMPANION_APK_VERSION_CODE = 2
+_COMPANION_APK_VERSION_CODE = 3
+_BA_ACCESSIBILITY_COMPONENT = "com.afs.breathcapsule/com.afs.breathcapsule.BaAccessibilityService"
 
 
 class AdbValidationError(ValueError):
@@ -555,6 +556,7 @@ class WorkstationAdbBreathalyzerAdapter:
         self._last_reading_at: datetime | None = None
         self._last_clock_offset_sec: float = 0.0
         self._last_roster_sha256: dict[str, str] = {}
+        self._last_records_sha256: dict[str, str] = {}
         self._last_xls_stat_by_serial: dict[str, str] = {}
         self._cleaned_dummy_serials: set[str] = set()
         self._companion_checked_serials: set[str] = set()
@@ -568,9 +570,11 @@ class WorkstationAdbBreathalyzerAdapter:
         """Reset per-device roster/overlay caches on disconnect or configuration change."""
         if serial is None:
             self._last_roster_sha256.clear()
+            self._last_records_sha256.clear()
             self._overlay_started_serials.clear()
             return
         self._last_roster_sha256.pop(serial, None)
+        self._last_records_sha256.pop(serial, None)
         self._overlay_started_serials.discard(serial)
 
     @property
@@ -825,14 +829,68 @@ class WorkstationAdbBreathalyzerAdapter:
         if ok:
             self._last_roster_sha256[norm_serial] = digest
 
+    async def sync_records_to_device(
+        self,
+        serial: str,
+        *,
+        records: list[dict[str, Any]],
+    ) -> bool:
+        """Push latest recorded BA checks (with Name & ID) to SC806 offline cache JSON."""
+        if not self._enabled:
+            return False
+        norm_serial = validate_adb_serial(serial)
+        body: dict[str, Any] = {"items": records[:25]}
+        digest = hashlib.sha256(
+            json.dumps(body, sort_keys=True, ensure_ascii=True).encode("utf-8")
+        ).hexdigest()
+        if self._last_records_sha256.get(norm_serial) == digest:
+            return False
+        ok = await self.write_json_file_on_device(
+            norm_serial,
+            "/sdcard/user/afs_ba_records.json",
+            body,
+        )
+        if ok:
+            self._last_records_sha256[norm_serial] = digest
+        return ok
+
+    async def notify_records_updated(self, serial: str) -> None:
+        """Notify floating overlay on SC806 to refresh its BA Records view."""
+        if not self._enabled:
+            return
+        norm_serial = validate_adb_serial(serial)
+        broadcast_args = [
+            "am",
+            "broadcast",
+            "-a",
+            "com.afs.breathcapsule.ACTION_RECORDS_UPDATED",
+            "-p",
+            "com.afs.breathcapsule",
+        ]
+        shell_cmd = " ".join(shlex.quote(arg) for arg in broadcast_args)
+        with suppress(AdbCommandError):
+            await self._runner.run(
+                ["-s", norm_serial, "shell", shell_cmd],
+                timeout_sec=self._timeout_sec,
+            )
+
     async def _grant_companion_overlay_permissions(self, norm_serial: str) -> None:
-        """Grant SYSTEM_ALERT_WINDOW and storage permissions silently over ADB."""
+        """Grant SYSTEM_ALERT_WINDOW, storage, and accessibility permissions silently over ADB."""
         perm_cmd = (
             "appops set com.afs.breathcapsule SYSTEM_ALERT_WINDOW allow 2>/dev/null || true; "
             "pm grant com.afs.breathcapsule android.permission.READ_EXTERNAL_STORAGE "
             "2>/dev/null || true; "
             "pm grant com.afs.breathcapsule android.permission.WRITE_EXTERNAL_STORAGE "
-            "2>/dev/null || true"
+            "2>/dev/null || true; "
+            "cur=$(settings get secure enabled_accessibility_services 2>/dev/null); "
+            "case \"$cur\" in "
+            "*com.afs.breathcapsule*) ;; "
+            "''|null) settings put secure enabled_accessibility_services "
+            f"'{_BA_ACCESSIBILITY_COMPONENT}' 2>/dev/null || true ;; "
+            "*) settings put secure enabled_accessibility_services "
+            f"\"$cur:{_BA_ACCESSIBILITY_COMPONENT}\" 2>/dev/null || true ;; "
+            "esac; "
+            "settings put secure accessibility_enabled 1 2>/dev/null || true"
         )
         with suppress(AdbCommandError):
             await self._runner.run(
@@ -1006,19 +1064,27 @@ class WorkstationAdbBreathalyzerAdapter:
             )
 
     async def pull_xls_records(self, serial: str) -> list[Sc806XlsRecord]:
-        """Pull and parse SC806 /sdcard/user/test_record.xls via exec-out."""
+        """Pull and parse SC806 /sdcard/user/test_record.xls with mid-write stability retries."""
         norm_serial = validate_adb_serial(serial)
-        rc, xls_bytes, stderr_b = await self._runner.run(
-            ["-s", norm_serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
-            timeout_sec=self._timeout_sec,
-        )
-        if rc != 0 or not xls_bytes:
-            err = stderr_b.decode("utf-8", errors="replace").strip() or f"adb exit {rc}"
-            raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {err}")
-        try:
-            return parse_sc806_biff8_xls(xls_bytes)
-        except ValueError as exc:
-            raise AdbDeviceError(f"Unreadable SC806 BIFF8 .xls stream: {exc}") from exc
+        pull_timeout = max(self._timeout_sec, 12.0)
+        last_err: str = "empty output"
+        for attempt in range(3):
+            rc, xls_bytes, stderr_b = await self._runner.run(
+                ["-s", norm_serial, "exec-out", "cat", "/sdcard/user/test_record.xls"],
+                timeout_sec=pull_timeout,
+            )
+            if rc == 0 and len(xls_bytes) >= 512 and xls_bytes.startswith(_OLE2_MAGIC):
+                try:
+                    return parse_sc806_biff8_xls(xls_bytes)
+                except ValueError as exc:
+                    last_err = f"Unreadable SC806 BIFF8 .xls stream: {exc}"
+            else:
+                last_err = stderr_b.decode("utf-8", errors="replace").strip() or (
+                    "empty or mid-write XLS stream" if rc == 0 else f"adb exit {rc}"
+                )
+            if attempt < 2:
+                await asyncio.sleep(0.65)
+        raise AdbDeviceError(f"Failed to pull SC806 test_record.xls: {last_err}")
 
     async def capture_ba_reading(
         self,

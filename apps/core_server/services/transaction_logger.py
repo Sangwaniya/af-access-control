@@ -1,19 +1,27 @@
 """Idempotent writer and filtered query service for partitioned gate_transactions."""
 
+import asyncio
 import json
 from collections.abc import Mapping
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_text, scrub_value
-from core_server.models.transaction import GateTransaction, compute_event_uid
+from core_server.models.transaction import (
+    GateTransaction,
+    build_monthly_partition_ddl,
+    compute_event_uid,
+)
 from core_server.security.crypto_vault import CryptoVault
 from shared_contracts.enums import PresenceState, PunchDecision, VerificationMethod
 from shared_contracts.schemas import ApprovalLineageSummary, ApproverStampRecord
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
 
 
 class TransactionLogger:
@@ -21,6 +29,27 @@ class TransactionLogger:
 
     def __init__(self, vault: CryptoVault) -> None:
         self._vault = vault
+        self._partition_lock = asyncio.Lock()
+        self._ensured_pg_partitions: set[tuple[int, int]] = set()
+
+    async def _ensure_pg_partition(self, session: AsyncSession, event_time: datetime) -> None:
+        bind = session.get_bind()
+        if bind is None or bind.dialect.name != "postgresql":
+            return
+        aware_utc = event_time.replace(tzinfo=UTC) if event_time.tzinfo is None else event_time
+        ist_dt = aware_utc.astimezone(_IST_TZ)
+        if ist_dt.year < 2000 or ist_dt.year > 2100:
+            return
+        part_key = (ist_dt.year, ist_dt.month)
+        if part_key in self._ensured_pg_partitions:
+            return
+        async with self._partition_lock:
+            if part_key in self._ensured_pg_partitions:
+                return
+            async with session.begin_nested():
+                for ddl in build_monthly_partition_ddl(ist_dt.year, ist_dt.month):
+                    await session.execute(text(ddl))
+            self._ensured_pg_partitions.add(part_key)
 
     async def log_transaction(
         self,
@@ -79,6 +108,8 @@ class TransactionLogger:
                 scrub_text(raw_payload),
                 aad_context=f"gate_tx:{event_uid}",
             )
+
+        await self._ensure_pg_partition(session, event_time)
 
         tx = GateTransaction(
             event_time=event_time,

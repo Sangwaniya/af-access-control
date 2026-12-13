@@ -861,28 +861,14 @@ class AdmsSyncOrchestrator:
 
         return enqueued
 
-    async def resync_entire_device(
+    async def _load_desired_identities_for_device(
         self,
         session: AsyncSession,
-        serial_number: str,
-        actor: OperatorPrincipal,
-        approver_stamp: ApproverStampRecord,
+        device: DeviceRecord,
         *,
+        today_ist: datetime,
         include_all_active_station_users: bool = False,
-    ) -> int:
-        """Repopulate all permitted ACTIVE identities and biometric templates onto a terminal."""
-        norm_serial = serial_number.strip().upper()
-        device = (
-            await session.execute(
-                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
-            )
-        ).scalar_one_or_none()
-        if device is None:
-            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
-        if not device.is_enabled:
-            raise AdmsValidationError(f"Device {norm_serial} is currently disabled")
-
-        today_ist = datetime.now(_IST_TZ).date()
+    ) -> list[IdentityProfile]:
         stmt = (
             select(IdentityProfile)
             .join(
@@ -891,7 +877,7 @@ class AdmsSyncOrchestrator:
             )
             .where(
                 IdentityProfile.status == IdentityStatus.ACTIVE,
-                IdentityProfile.valid_until >= today_ist,
+                IdentityProfile.valid_until >= today_ist.date(),
                 IdentityProfile.device_pin.is_not(None),
                 IdentityGatePermission.is_allowed.is_(True),
             )
@@ -907,7 +893,16 @@ class AdmsSyncOrchestrator:
             if row.id not in seen_ids:
                 seen_ids.add(row.id)
                 identities.append(row)
+        return identities
 
+    async def _queue_identities_and_desk_operators(
+        self,
+        session: AsyncSession,
+        device: DeviceRecord,
+        identities: Sequence[IdentityProfile],
+        *,
+        now_utc: datetime,
+    ) -> int:
         queued_count = 0
         for identity in identities:
             bio_commands = await self._extract_biometric_raw_commands(session, identity.id)
@@ -926,7 +921,63 @@ class AdmsSyncOrchestrator:
             queued_count += await self._enqueue_operators_for_desk_device(
                 session,
                 device_serial=device.serial_number,
+                now_utc=now_utc,
             )
+        return queued_count
+
+    async def resync_entire_device(
+        self,
+        session: AsyncSession,
+        serial_number: str,
+        actor: OperatorPrincipal,
+        approver_stamp: ApproverStampRecord | None = None,
+        *,
+        include_all_active_station_users: bool = False,
+    ) -> int:
+        """Repopulate all permitted ACTIVE identities and biometric templates onto a terminal."""
+        norm_serial = serial_number.strip().upper()
+        device = (
+            await session.execute(
+                select(DeviceRecord).where(DeviceRecord.serial_number == norm_serial).limit(1)
+            )
+        ).scalar_one_or_none()
+        if device is None:
+            raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
+        if not device.is_enabled:
+            raise AdmsValidationError(f"Device {norm_serial} is currently disabled")
+
+        now_utc = datetime.now(UTC)
+        await session.execute(
+            update(DeviceCommandQueue)
+            .where(
+                DeviceCommandQueue.device_serial == device.serial_number,
+                DeviceCommandQueue.command_verb.in_(_ALL_IDENTITY_SYNC_VERBS),
+                DeviceCommandQueue.status.in_(
+                    [
+                        DeviceCommandStatus.PENDING,
+                        DeviceCommandStatus.SENT,
+                        DeviceCommandStatus.FAILED_TERMINAL,
+                    ]
+                ),
+            )
+            .values(status=DeviceCommandStatus.SUPERSEDED)
+        )
+
+        identities = await self._load_desired_identities_for_device(
+            session,
+            device,
+            today_ist=now_utc.astimezone(_IST_TZ),
+            include_all_active_station_users=include_all_active_station_users,
+        )
+        queued_count = await self._queue_identities_and_desk_operators(
+            session,
+            device,
+            identities,
+            now_utc=now_utc,
+        )
+        device.sync_updated_at = now_utc
+        if queued_count == 0 and device.sync_pending_gate_purge:
+            device.sync_pending_gate_purge = False
 
         await self._audit_service.record_event(
             session,
@@ -944,6 +995,82 @@ class AdmsSyncOrchestrator:
                 "queued_commands": queued_count,
             },
             approver_stamp=approver_stamp,
+        )
+        await session.flush()
+        return queued_count
+
+    async def auto_sync_device_on_connect(
+        self,
+        session: AsyncSession,
+        device: DeviceRecord,
+        *,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Auto-queue active gate identities when an enabled terminal connects."""
+        if (
+            not device.is_enabled
+            or device.operational_mode is DeviceOperationalMode.DORMANT_STANDBY
+        ):
+            return 0
+
+        effective_now = _ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        has_inflight = (
+            await session.execute(
+                select(DeviceCommandQueue.cmd_id)
+                .where(
+                    DeviceCommandQueue.device_serial == device.serial_number,
+                    DeviceCommandQueue.command_verb.in_(_ALL_IDENTITY_SYNC_VERBS),
+                    DeviceCommandQueue.status.in_(
+                        [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                    ),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if has_inflight is not None:
+            return 0
+
+        await session.execute(
+            update(DeviceCommandQueue)
+            .where(
+                DeviceCommandQueue.device_serial == device.serial_number,
+                DeviceCommandQueue.command_verb.in_(_ALL_IDENTITY_SYNC_VERBS),
+                DeviceCommandQueue.status == DeviceCommandStatus.FAILED_TERMINAL,
+            )
+            .values(status=DeviceCommandStatus.SUPERSEDED)
+        )
+
+        identities: list[IdentityProfile] = []
+        if device.operational_mode is not DeviceOperationalMode.ENROLLMENT_DESK:
+            identities = await self._load_desired_identities_for_device(
+                session,
+                device,
+                today_ist=effective_now.astimezone(_IST_TZ),
+            )
+        queued_count = await self._queue_identities_and_desk_operators(
+            session,
+            device,
+            identities,
+            now_utc=effective_now,
+        )
+        device.sync_updated_at = effective_now
+        if queued_count == 0 and device.sync_pending_gate_purge:
+            device.sync_pending_gate_purge = False
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=None,
+            actor_service_no="ADMS_AUTO_SYNC",
+            actor_role="SYSTEM",
+            action_type="ADMS_DEVICE_CONNECT_AUTO_SYNC",
+            target_type="devices",
+            target_id=device.serial_number,
+            after_state={
+                "gate_id": device.gate_id,
+                "operational_mode": device.operational_mode.value,
+                "synced_identities": len(identities),
+                "queued_commands": queued_count,
+            },
         )
         await session.flush()
         return queued_count

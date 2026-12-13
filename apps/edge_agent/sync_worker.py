@@ -7,6 +7,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import shutil
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
@@ -57,6 +58,11 @@ _logger = structlog.get_logger(__name__)
 _IST_TZ = ZoneInfo("Asia/Kolkata")
 _BYTES_PER_GB = 1024**3
 _MIN_LOCAL_MIRROR_FILES = 2
+_LOGCAT_PASSIVE_VAL_RE = re.compile(
+    r"(?:dataCollect\s+valueMax=|startStatu:\s*valueMax=|final_value=|setStopViewStatu:.*?\bvalue\s*=\s*)(-?\d+(?:\.\d+)?)"
+)
+_LOGCAT_ACTIVE_VAL_RE = re.compile(r"run:\s*value_2\s*=\s*(-?\d+(?:\.\d+)?)")
+_LOGCAT_SAVED_RE = re.compile(r"\bsaveData:\s*(?:id=|photoUrl=)")
 
 
 @dataclass(frozen=True, slots=True)
@@ -199,6 +205,9 @@ class EdgeSyncWorker:
         self._last_popup_key: tuple[str, str | None] | None = None
         self._last_synced_gate_on_device: str | None = None
         self._xls_activity_handler: Callable[[str, str], Awaitable[None]] | None = None
+        self._live_logcat_handler: Callable[[str, float, str], Awaitable[None]] | None = None
+        self._logcat_task: asyncio.Task[None] | None = None
+        self._logcat_serial: str | None = None
         self._companion_apk_path = (
             Path(__file__).resolve().parent / "assets" / "afs_breathcapsule.apk"
         )
@@ -226,6 +235,13 @@ class EdgeSyncWorker:
     ) -> None:
         """Register callback invoked when SC806 test_record.xls stat is observed."""
         self._xls_activity_handler = handler
+
+    def set_live_logcat_handler(
+        self,
+        handler: Callable[[str, float, str], Awaitable[None]] | None,
+    ) -> None:
+        """Register callback invoked when real-time BR logcat emits a completed blow."""
+        self._live_logcat_handler = handler
 
     async def get_active_ba_gate_id(self) -> str:
         """Return persisted workstation BA gate ID, defaulting to ASSIGNED_GATE_ID."""
@@ -434,7 +450,15 @@ class EdgeSyncWorker:
                 and self._adb_ba_adapter is not None
             ):
                 self._adb_ba_adapter.invalidate_device_session_caches(None)
+                self._adb_ba_adapter._companion_checked_serials.clear()
+                self._last_popup_key = None
                 self._last_synced_gate_on_device = None
+                self._stop_logcat_watcher()
+            first_time_setup = (
+                await self._store.is_ba_device_first_time(adb_health.device_serial)
+                if adb_health.state is EdgeHardwareDeviceState.CONNECTED_READY
+                else False
+            )
             if self._hw_bus is not None:
                 self._hw_bus.publish(
                     EdgeHardwareLiveEvent(
@@ -445,6 +469,7 @@ class EdgeSyncWorker:
                         emitted_at=datetime.now(UTC),
                         adb_ba_status=adb_health,
                         ba_gate_id=active_ba_gate,
+                        ba_first_time_setup_required=first_time_setup,
                         ba_armed_active=self._armed_ba_active,
                         ba_armed_name=(
                             str(self._armed_session.get("employee_name"))
@@ -506,6 +531,11 @@ class EdgeSyncWorker:
             has_more=page.has_more,
             total_count=page.total_count,
         )
+        await self._adb_ba_adapter.sync_records_to_device(
+            adb_health.device_serial,
+            records=await self._store.get_recent_ba_records(),
+        )
+        self._ensure_logcat_watcher(adb_health.device_serial)
         top_tx_key = str(page.items[0].tx_id) if page.items else None
         popup_key = (adb_health.device_serial, top_tx_key)
         gate_changed = self._last_synced_gate_on_device != active_gate
@@ -528,11 +558,121 @@ class EdgeSyncWorker:
         elif self._last_popup_key is None:
             self._last_popup_key = popup_key
             self._last_synced_gate_on_device = active_gate
+            await self._adb_ba_adapter.ensure_floating_overlay_running(
+                adb_health.device_serial,
+                gate_id=active_gate,
+                workstation_code=self._settings.WORKSTATION_CODE,
+                auto_expand=False,
+            )
 
         if self._xls_activity_handler is not None:
             xls_stat = self._adb_ba_adapter.get_last_xls_stat(adb_health.device_serial)
             if xls_stat is not None:
                 await self._xls_activity_handler(adb_health.device_serial, xls_stat)
+
+    def _stop_logcat_watcher(self) -> None:
+        if self._logcat_task is not None:
+            self._logcat_task.cancel()
+            self._logcat_task = None
+        self._logcat_serial = None
+
+    def _ensure_logcat_watcher(self, serial: str) -> None:
+        if self._live_logcat_handler is None or self._adb_ba_adapter is None:
+            return
+        from edge_agent.hardware.adb_ba_adapter import SubprocessAdbRunner
+
+        if not isinstance(self._adb_ba_adapter._runner, SubprocessAdbRunner):
+            return
+        if self._logcat_task is not None and not self._logcat_task.done():
+            if self._logcat_serial == serial:
+                return
+            self._logcat_task.cancel()
+        self._logcat_serial = serial
+        self._logcat_task = asyncio.create_task(self._watch_br_logcat(serial))
+
+    async def _watch_br_logcat(self, serial: str) -> None:
+        if self._adb_ba_adapter is None:
+            return
+        adb_bin = getattr(self._adb_ba_adapter._runner, "_resolve_executable", lambda: "adb")()
+        proc: asyncio.subprocess.Process | None = None
+        pending_passive: float | None = None
+        pending_active: float | None = None
+        active_timer: asyncio.Task[None] | None = None
+
+        async def _emit_delayed_active(val: float) -> None:
+            await asyncio.sleep(1.1)
+            if self._live_logcat_handler is not None and not self._stop_event.is_set():
+                with suppress(Exception):
+                    await self._live_logcat_handler(serial, val, "Auto")
+
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                adb_bin,
+                "-s",
+                serial,
+                "logcat",
+                "-v",
+                "brief",
+                "-T",
+                "1",
+                "-s",
+                "InvestigateMainActivity:I",
+                "InvestigateActivity:I",
+                "InvestigateResultActivity:I",
+                "ActiveBlowFragment:I",
+                "ActiveResultFragment:I",
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.DEVNULL,
+            )
+            if proc.stdout is None:
+                return
+            while not self._stop_event.is_set():
+                raw_line = await proc.stdout.readline()
+                if not raw_line:
+                    break
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                p_match = _LOGCAT_PASSIVE_VAL_RE.search(line)
+                if p_match:
+                    with suppress(ValueError):
+                        pending_passive = round(float(p_match.group(1)), 3)
+                a_match = _LOGCAT_ACTIVE_VAL_RE.search(line)
+                if a_match:
+                    with suppress(ValueError):
+                        pending_active = round(float(a_match.group(1)), 3)
+                        if active_timer is not None:
+                            active_timer.cancel()
+                        active_timer = asyncio.create_task(_emit_delayed_active(pending_active))
+                if _LOGCAT_SAVED_RE.search(line):
+                    if "ActiveResultFragment" in line and pending_active is not None:
+                        if active_timer is not None:
+                            active_timer.cancel()
+                            active_timer = None
+                        val = pending_active
+                        pending_active = None
+                        if self._live_logcat_handler is not None:
+                            with suppress(Exception):
+                                await self._live_logcat_handler(serial, val, "Auto")
+                    elif (
+                        "InvestigateMainActivity" in line or "InvestigateActivity" in line
+                    ) and pending_passive is not None:
+                        val = pending_passive
+                        pending_passive = None
+                        if self._live_logcat_handler is not None:
+                            with suppress(Exception):
+                                await self._live_logcat_handler(serial, val, "Passive")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            _logger.debug("sc806_logcat_watcher_stopped", serial=serial, error=str(exc))
+        finally:
+            if active_timer is not None:
+                active_timer.cancel()
+            if proc is not None and proc.returncode is None:
+                with suppress(Exception):
+                    proc.kill()
+                    await proc.wait()
 
     async def poll_adb_ba_status_and_sync(self) -> AdbBreathalyzerStatusResponse | None:
         """Probe ADB BA connectivity rapidly and push gate roster when ready."""
@@ -989,6 +1129,7 @@ class EdgeSyncWorker:
     async def stop_background_loop(self) -> None:
         """Gracefully stop periodic background sync loop without orphan tasks."""
         self._stop_event.set()
+        self._stop_logcat_watcher()
         for task_attr in ("_bg_task", "_adb_watch_task"):
             task = getattr(self, task_attr)
             if task is not None:

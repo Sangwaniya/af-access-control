@@ -4462,6 +4462,7 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     workstation_code: str
     assigned_gate_id: str
     ba_gate_id: str | None = None
+    ba_first_time_setup_required: bool = False
     operating_mode: EdgeOperatingMode
     qr_reader_enabled: bool
     qr_serial_device_path: str | None = None
@@ -4477,6 +4478,7 @@ class WorkstationBaConfigUpdateRequest(_ImmutableContract):
     """Update the configured gate assigned to the connected workstation BA analyzer."""
 
     gate_id: str = Field(min_length=2, max_length=64)
+    acknowledge_device: bool = True
 
     @field_validator("gate_id")
     @classmethod
@@ -4493,6 +4495,8 @@ class WorkstationBaConfigResponse(_ResponseContract):
     workstation_code: str
     assigned_gate_id: str
     ba_gate_id: str
+    ba_device_serial: str | None = None
+    ba_first_time_setup_required: bool = False
     armed_active: bool = False
     armed_employee_name: str | None = None
     armed_pass_code: str | None = None
@@ -4610,6 +4614,7 @@ class EdgeHardwareLiveEvent(_ImmutableContract):
     ba_check_result: BreathalyzerCheckResponse | None = None
     anpr_decision: AnprGateDecisionResponse | None = None
     ba_gate_id: str | None = None
+    ba_first_time_setup_required: bool | None = None
     ba_armed_active: bool | None = None
     ba_armed_name: str | None = None
     ba_armed_pass_code: str | None = None
