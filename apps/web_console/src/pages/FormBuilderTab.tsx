@@ -66,8 +66,6 @@ import {
   iconForFieldType,
 } from "../components/FormBuilderFieldCard";
 import {
-  ArrowDownIcon,
-  ArrowUpIcon,
   DownloadIcon,
   DragGripIcon,
   EditPencilIcon,
@@ -654,22 +652,6 @@ export function FormBuilderTab({
     setEditingSectionPart(null);
   }
 
-  function handleMoveSectionStep(sectionId: string, dir: -1 | 1) {
-    if (!draftSchema) return;
-    const ordered = getOrderedSections(draftSchema);
-    const idx = ordered.findIndex((s) => s.section_id === sectionId);
-    const swapIdx = idx + dir;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= ordered.length) return;
-    const next = [...ordered];
-    const [moved] = next.splice(idx, 1);
-    if (!moved) return;
-    next.splice(swapIdx, 0, moved);
-    setDraftSchema({
-      ...draftSchema,
-      sections: next.map((s, i) => ({ ...s, order: i })),
-    });
-  }
-
   function handleReorderSectionDrop(
     draggedSectionId: string,
     targetSectionId: string,
@@ -781,30 +763,6 @@ export function FormBuilderTab({
       ...draftSchema,
       fields: draftSchema.fields.map((f) =>
         f.field_key === fieldKey ? { ...f, ...patch } : f
-      ),
-    });
-  }
-
-  function handleMoveFieldStep(fieldKey: string, dir: -1 | 1) {
-    if (!draftSchema) return;
-    const target = draftSchema.fields.find((f) => f.field_key === fieldKey);
-    if (!target) return;
-    const secFields = getVisibleFieldsBySection(draftSchema, target.section_id);
-    const idx = secFields.findIndex((f) => f.field_key === fieldKey);
-    const swapIdx = idx + dir;
-    if (idx < 0 || swapIdx < 0 || swapIdx >= secFields.length) return;
-    const reordered = [...secFields];
-    const [moved] = reordered.splice(idx, 1);
-    if (!moved) return;
-    reordered.splice(swapIdx, 0, moved);
-    const orderMap = new Map<string, number>();
-    reordered.forEach((f, i) => orderMap.set(f.field_key, i));
-    setDraftSchema({
-      ...draftSchema,
-      fields: draftSchema.fields.map((f) =>
-        orderMap.has(f.field_key)
-          ? { ...f, order: orderMap.get(f.field_key) ?? f.order }
-          : f
       ),
     });
   }
@@ -1411,30 +1369,8 @@ export function FormBuilderTab({
                           )}
                         </VStack>
 
-                        <HStack gap={1} vAlign="center">
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={<ArrowUpIcon width={14} height={14} />}
-                            isIconOnly
-                            label={`Move ${sec.title} up`}
-                            isDisabled={secIdx === 0}
-                            onClick={() =>
-                              handleMoveSectionStep(sec.section_id, -1)
-                            }
-                          />
-                          <Button
-                            size="sm"
-                            variant="ghost"
-                            icon={<ArrowDownIcon width={14} height={14} />}
-                            isIconOnly
-                            label={`Move ${sec.title} down`}
-                            isDisabled={secIdx === orderedSections.length - 1}
-                            onClick={() =>
-                              handleMoveSectionStep(sec.section_id, 1)
-                            }
-                          />
-                          {orderedSections.length > 1 && (
+                        {orderedSections.length > 1 && (
+                          <HStack gap={1} vAlign="center">
                             <Button
                               size="sm"
                               variant="destructive"
@@ -1442,8 +1378,8 @@ export function FormBuilderTab({
                               label="Remove Section"
                               onClick={() => handleDeleteSection(sec.section_id)}
                             />
-                          )}
-                        </HStack>
+                          </HStack>
+                        )}
                       </HStack>
 
                       {/* Section Fields Stack */}
@@ -1464,7 +1400,7 @@ export function FormBuilderTab({
                         </Card>
                       ) : (
                         <VStack gap={2}>
-                          {secFields.map((fld, fldIdx) => {
+                          {secFields.map((fld) => {
                             const dropPos =
                               dropTarget?.kind === "FIELD" &&
                               dropTarget.targetFieldKey === fld.field_key
@@ -1474,8 +1410,6 @@ export function FormBuilderTab({
                               <FormBuilderFieldCard
                                 key={fld.field_key}
                                 field={fld}
-                                isFirst={fldIdx === 0}
-                                isLast={fldIdx === secFields.length - 1}
                                 autoFocusTitle={
                                   freshAddedFieldKey === fld.field_key
                                 }
@@ -1484,9 +1418,6 @@ export function FormBuilderTab({
                                   handleUpdateField(fld.field_key, patch)
                                 }
                                 onRemove={() => handleRemoveField(fld)}
-                                onMoveStep={(dir) =>
-                                  handleMoveFieldStep(fld.field_key, dir)
-                                }
                                 onDragStartField={(e) => {
                                   e.stopPropagation();
                                   setDragState({

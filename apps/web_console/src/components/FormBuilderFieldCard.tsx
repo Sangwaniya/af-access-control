@@ -26,8 +26,6 @@ import {
   isFieldTypeMutable,
 } from "../utils/formTemplates";
 import {
-  ArrowDownIcon,
-  ArrowUpIcon,
   CalendarIcon,
   CameraIcon,
   ClockIcon,
@@ -84,13 +82,10 @@ const TYPE_GROUP_TITLES: Record<
 
 interface FormBuilderFieldCardProps {
   field: FormFieldConfig;
-  isFirst: boolean;
-  isLast: boolean;
   autoFocusTitle?: boolean;
   dropIndicator?: "before" | "after" | null;
   onUpdate: (patch: Partial<FormFieldConfig>) => void;
   onRemove: () => void;
-  onMoveStep: (dir: -1 | 1) => void;
   onDragStartField: (e: DragEvent<HTMLElement>) => void;
   onDragOverField: (e: DragEvent<HTMLElement>, position: "before" | "after") => void;
   onDropOnField: (e: DragEvent<HTMLElement>, position: "before" | "after") => void;
@@ -99,13 +94,10 @@ interface FormBuilderFieldCardProps {
 
 export function FormBuilderFieldCard({
   field,
-  isFirst,
-  isLast,
   autoFocusTitle = false,
   dropIndicator = null,
   onUpdate,
   onRemove,
-  onMoveStep,
   onDragStartField,
   onDragOverField,
   onDropOnField,
@@ -452,38 +444,25 @@ export function FormBuilderFieldCard({
 
               <HStack gap={1.5} vAlign="center" wrap="wrap">
                 {canSwitchType ? (
-                  <>
-                    {field.field_type !== "DROPDOWN" &&
-                      allowedTypeSet.has("DROPDOWN") && (
-                        <Button
-                          size="sm"
-                          variant="ghost"
-                          icon={<ListDropdownIcon width={14} height={14} />}
-                          label="To Dropdown"
-                          tooltip="Convert this field from Text to a Dropdown list"
-                          onClick={() => handleSelectType("DROPDOWN")}
-                        />
-                      )}
-                    <Popover
-                      placement="below"
-                      alignment="end"
-                      width={430}
-                      padding={3}
-                      label={`Change type for ${field.label}`}
-                      isOpen={typePopoverOpen}
-                      onOpenChange={setTypePopoverOpen}
-                      content={fieldTypePaletteContent}
-                    >
-                      <Button
-                        size="sm"
-                        variant="secondary"
-                        icon={iconForFieldType(field.field_type)}
-                        label={`${typeMeta.shortLabel} ▾`}
-                        aria-label={`Field type: ${typeMeta.shortLabel}`}
-                        tooltip="Click to change input type (e.g., Text to Dropdown)"
-                      />
-                    </Popover>
-                  </>
+                  <Popover
+                    placement="below"
+                    alignment="end"
+                    width={430}
+                    padding={3}
+                    label={`Change type for ${field.label}`}
+                    isOpen={typePopoverOpen}
+                    onOpenChange={setTypePopoverOpen}
+                    content={fieldTypePaletteContent}
+                  >
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={iconForFieldType(field.field_type)}
+                      label={`${typeMeta.shortLabel} ▾`}
+                      aria-label={`Field type: ${typeMeta.shortLabel}`}
+                      tooltip="Click to change input type (e.g., Text to Dropdown)"
+                    />
+                  </Popover>
                 ) : (
                   <Badge
                     variant="info"
@@ -500,25 +479,6 @@ export function FormBuilderFieldCard({
                       onUpdate({ is_required: req });
                     }
                   }}
-                />
-
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<ArrowUpIcon width={14} height={14} />}
-                  isIconOnly
-                  label={`Move ${field.label} up`}
-                  isDisabled={isFirst}
-                  onClick={() => onMoveStep(-1)}
-                />
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  icon={<ArrowDownIcon width={14} height={14} />}
-                  isIconOnly
-                  label={`Move ${field.label} down`}
-                  isDisabled={isLast}
-                  onClick={() => onMoveStep(1)}
                 />
 
                 <Button
@@ -777,7 +737,7 @@ export function FormBuilderFieldCard({
                     </HStack>
                   ) : (
                     <Text type="supporting" color="secondary">
-                      Core system category codes cannot add arbitrary values. Click any label above to rename it or set a default; use &quot;To Dropdown&quot; on any Text field or &quot;+ Add Field → Dropdown&quot; below for custom choices.
+                      Core system category codes cannot add arbitrary values. Click any label above to rename it or set a default; click the type button on any Text field or &quot;+ Add Field → Dropdown&quot; below for custom choices.
                     </Text>
                   )}
                 </VStack>

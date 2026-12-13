@@ -685,22 +685,19 @@ describe("FormBuilderAndDynamicForms", () => {
         expect(screen.getByText("Contact Phone")).toBeInTheDocument();
       });
 
-      // 1a. Verify clicking the type Popover pill stays open (dialog mounts cleanly)
+      // 1a. Click the type Popover pill and select Dropdown inside the open palette
       const typePillBtns = screen.getAllByRole("button", {
         name: /Field type: Phone/i,
       });
       fireEvent.click(typePillBtns[0]!);
-      await waitFor(() => {
-        expect(
-          screen.getByRole("dialog", { name: /Change type for Contact Phone/i })
-        ).toBeInTheDocument();
+      const typeDialog = await screen.findByRole("dialog", {
+        name: /Change type for Contact Phone/i,
       });
-
-      // 1b. Convert built-in `phone` field to Dropdown via 1-click button
-      const toDropdownBtns = screen.getAllByRole("button", {
-        name: /^To Dropdown$/i,
-      });
-      fireEvent.click(toDropdownBtns[toDropdownBtns.length - 1]!);
+      const dropdownChoiceBtn = Array.from(
+        typeDialog.querySelectorAll("button")
+      ).find((b) => b.textContent?.trim() === "Dropdown");
+      expect(dropdownChoiceBtn).toBeDefined();
+      fireEvent.click(dropdownChoiceBtn!);
 
       // Verify seeded Option 1 / Option 2 appear & add multiple choices + auto-add
       await waitFor(() => {
