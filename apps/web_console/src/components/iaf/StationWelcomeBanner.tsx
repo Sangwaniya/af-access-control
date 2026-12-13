@@ -1,10 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "framer-motion";
 import { HudFrame } from "./HudFrame";
 
 const IAF_EASE = [0.22, 1, 0.36, 1] as const;
-const WELCOME_VOICE_TEXT =
-  "Captain Nikhil ka Air Force Station Sulur, Trident Access Management mein swagat hai.";
 
 const AFTER_LOGIN_PHOTOS = [
   {
@@ -26,66 +24,21 @@ const AFTER_LOGIN_PHOTOS = [
 
 /**
  * Editorial IAF welcome banner with automatic Tejas/Sulur photo cycling
- * and Web Speech API voice greeting after login.
+ * shown on the after-login console shell.
  */
 export function StationWelcomeBanner() {
   const prefersReduced = useReducedMotion();
   const [photoIdx, setPhotoIdx] = useState(0);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const hasSpokenOnMountRef = useRef(false);
   const current = AFTER_LOGIN_PHOTOS[photoIdx] ?? AFTER_LOGIN_PHOTOS[0];
 
-  const speakWelcome = useCallback(() => {
-    if (typeof window === "undefined" || !("speechSynthesis" in window)) {
-      return;
-    }
-    try {
-      const synth = window.speechSynthesis;
-      synth.cancel();
-      const utter = new SpeechSynthesisUtterance(WELCOME_VOICE_TEXT);
-      const voices = synth.getVoices();
-      const preferred =
-        voices.find((v) => v.lang.toLowerCase().startsWith("en-in")) ??
-        voices.find((v) => v.lang.toLowerCase().startsWith("hi-in")) ??
-        voices[0];
-      if (preferred) {
-        utter.voice = preferred;
-      }
-      utter.rate = 0.96;
-      utter.pitch = 1.0;
-      utter.onstart = () => setIsSpeaking(true);
-      utter.onend = () => setIsSpeaking(false);
-      utter.onerror = () => setIsSpeaking(false);
-      synth.speak(utter);
-    } catch {
-      setIsSpeaking(false);
-    }
-  }, []);
-
-  // Automatic photo cycling every 5 seconds
+  // Automatic photo cycling every 4.5 seconds
   useEffect(() => {
     if (prefersReduced) return;
     const id = window.setInterval(() => {
       setPhotoIdx((prev) => (prev + 1) % AFTER_LOGIN_PHOTOS.length);
-    }, 5000);
+    }, 4500);
     return () => window.clearInterval(id);
   }, [prefersReduced]);
-
-  // Speak welcome greeting once when entering the signed-in console
-  useEffect(() => {
-    if (hasSpokenOnMountRef.current) return;
-    hasSpokenOnMountRef.current = true;
-    speakWelcome();
-    return () => {
-      if (typeof window !== "undefined" && "speechSynthesis" in window) {
-        try {
-          window.speechSynthesis.cancel();
-        } catch {
-          // Ignore cleanup errors
-        }
-      }
-    };
-  }, [speakWelcome]);
 
   const inner = (
     <div style={{ marginBottom: "1.25rem" }}>
@@ -139,7 +92,7 @@ export function StationWelcomeBanner() {
             }}
           />
 
-          {/* Left: Official Crest + Welcome Message */}
+          {/* Official Crest + Welcome Message */}
           <div
             style={{
               position: "relative",
@@ -198,59 +151,6 @@ export function StationWelcomeBanner() {
                 • HAL Tejas Mk1 &amp; Mk1A Operations • Coimbatore
               </div>
             </div>
-          </div>
-
-          {/* Right: Voice Replay + Auto-Slide Indicator */}
-          <div
-            style={{
-              position: "relative",
-              zIndex: 2,
-              display: "flex",
-              gap: "0.4rem",
-              flexWrap: "wrap",
-              alignItems: "center",
-            }}
-          >
-            <button
-              type="button"
-              onClick={speakWelcome}
-              style={{
-                background: isSpeaking ? "var(--iaf-saffron)" : "rgba(10, 26, 51, 0.78)",
-                border: "1px solid var(--iaf-border-strong)",
-                color: isSpeaking ? "var(--iaf-navy)" : "var(--iaf-offwhite)",
-                fontFamily: "var(--font-mono)",
-                fontSize: "0.68rem",
-                letterSpacing: "0.08em",
-                padding: "0.32rem 0.65rem",
-                cursor: "pointer",
-              }}
-            >
-              {isSpeaking ? "SPEAKING..." : "VOICE GREETING"}
-            </button>
-            {AFTER_LOGIN_PHOTOS.map((p, idx) => (
-              <button
-                key={p.src}
-                type="button"
-                aria-label={`Show slide ${idx + 1}`}
-                onClick={() => setPhotoIdx(idx)}
-                style={{
-                  background:
-                    idx === photoIdx ? "var(--iaf-blue)" : "rgba(10, 26, 51, 0.72)",
-                  border:
-                    idx === photoIdx
-                      ? "1px solid var(--iaf-gold)"
-                      : "1px solid var(--iaf-border-hairline)",
-                  color: "var(--iaf-offwhite)",
-                  fontFamily: "var(--font-mono)",
-                  fontSize: "0.68rem",
-                  letterSpacing: "0.08em",
-                  padding: "0.32rem 0.55rem",
-                  cursor: "pointer",
-                }}
-              >
-                0{idx + 1}
-              </button>
-            ))}
           </div>
         </div>
       </HudFrame>
