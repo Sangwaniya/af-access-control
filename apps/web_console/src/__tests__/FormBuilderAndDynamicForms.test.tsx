@@ -304,7 +304,7 @@ describe("FormBuilderAndDynamicForms", () => {
             { status: 200 }
           );
         }
-        if (url.startsWith("/api/v1/occupancy/summary")) {
+        if (url.startsWith("/api/v1/command/presence-summary") || url.startsWith("/api/v1/occupancy/summary")) {
           return new Response(
             JSON.stringify({
               as_of_utc: "2026-12-10T00:00:00Z",
@@ -319,6 +319,19 @@ describe("FormBuilderAndDynamicForms", () => {
               critical_watchdog_alerts: 0,
               zone_occupancy: {},
               gate_occupancy: {},
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/api/v1/command/reports/daily-summary")) {
+          return new Response(
+            JSON.stringify({
+              report_date: "2026-12-10",
+              total_events: 0,
+              entries_authorized: 0,
+              exits_recorded: 0,
+              denials_count: 0,
+              by_gate: {},
             }),
             { status: 200 }
           );
@@ -362,7 +375,7 @@ describe("FormBuilderAndDynamicForms", () => {
             { status: 200 }
           );
         }
-        if (url.startsWith("/api/v1/occupancy/summary")) {
+        if (url.startsWith("/api/v1/command/presence-summary") || url.startsWith("/api/v1/occupancy/summary")) {
           return new Response(
             JSON.stringify({
               as_of_utc: "2026-12-10T00:00:00Z",
@@ -377,6 +390,19 @@ describe("FormBuilderAndDynamicForms", () => {
               critical_watchdog_alerts: 0,
               zone_occupancy: {},
               gate_occupancy: {},
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/api/v1/command/reports/daily-summary")) {
+          return new Response(
+            JSON.stringify({
+              report_date: "2026-12-10",
+              total_events: 0,
+              entries_authorized: 0,
+              exits_recorded: 0,
+              denials_count: 0,
+              by_gate: {},
             }),
             { status: 200 }
           );
@@ -597,5 +623,158 @@ describe("FormBuilderAndDynamicForms", () => {
       expect(screen.getByText("Transport Wing Inspection")).toBeInTheDocument();
       expect(screen.getByLabelText(/Gate Sticker Serial/i)).toBeInTheDocument();
     });
+  }, 15000);
+
+  it("converts Text field to Dropdown, adds multiple dropdown options, and exports/restores local JSON config", async () => {
+    const sampleTpls = makeSampleTemplates();
+    let exportedCalled = false;
+    let restoredBody: Record<string, unknown> | null = null;
+    const origCreateObjUrl = URL.createObjectURL;
+    const origRevokeObjUrl = URL.revokeObjectURL;
+    URL.createObjectURL = vi.fn(() => "blob:mock-config");
+    URL.revokeObjectURL = vi.fn();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = (init?.method ?? "GET").toUpperCase();
+        if (url.includes("/versions")) {
+          return new Response(JSON.stringify([]), { status: 200 });
+        }
+        if (url.startsWith("/api/v1/forms/config-export")) {
+          exportedCalled = true;
+          return new Response(
+            JSON.stringify({
+              bundle_format: "AFS_SULUR_FORM_CONFIG_V1",
+              exported_at_utc: "2026-12-13T00:00:00Z",
+              station_code: "AFS-SULUR-43WG",
+              templates: sampleTpls,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.endsWith("/api/v1/forms/config-restore") && method === "POST") {
+          restoredBody = JSON.parse(String(init?.body ?? "{}"));
+          return new Response(
+            JSON.stringify({
+              restored_count: 1,
+              created_count: 0,
+              updated_count: 1,
+              restored_keys: ["PASS_MASTER_PERSONNEL"],
+              templates: sampleTpls,
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.startsWith("/api/v1/forms/templates")) {
+          return new Response(JSON.stringify(sampleTpls), { status: 200 });
+        }
+        return new Response("[]", { status: 200 });
+      })
+    );
+
+    try {
+      render(
+        <ConsoleProviders mode="dark">
+          <FormBuilderTab me={ADMIN_ME} token="admin-jwt" />
+        </ConsoleProviders>
+      );
+
+      await waitFor(() => {
+        expect(screen.getByText("Contact Phone")).toBeInTheDocument();
+      });
+
+      // 1a. Verify clicking the type Popover pill stays open (dialog mounts cleanly)
+      const typePillBtns = screen.getAllByRole("button", {
+        name: /Field type: Phone/i,
+      });
+      fireEvent.click(typePillBtns[0]!);
+      await waitFor(() => {
+        expect(
+          screen.getByRole("dialog", { name: /Change type for Contact Phone/i })
+        ).toBeInTheDocument();
+      });
+
+      // 1b. Convert built-in `phone` field to Dropdown via 1-click button
+      const toDropdownBtns = screen.getAllByRole("button", {
+        name: /^To Dropdown$/i,
+      });
+      fireEvent.click(toDropdownBtns[toDropdownBtns.length - 1]!);
+
+      // Verify seeded Option 1 / Option 2 appear & add multiple choices + auto-add
+      await waitFor(() => {
+        expect(screen.getByText(/Dropdown Choices \(2\)/i)).toBeInTheDocument();
+      });
+
+      const addInput = screen.getAllByPlaceholderText(
+        /Type new choice \(or comma list\)/i
+      )[0]!;
+      fireEvent.change(addInput, { target: { value: "Duty Desk, Squadron HQ" } });
+      fireEvent.click(screen.getAllByRole("button", { name: /^Add Option$/i })[0]!);
+
+      await waitFor(() => {
+        expect(screen.getByText(/Dropdown Choices \(4\)/i)).toBeInTheDocument();
+        expect(screen.getByText("Duty Desk")).toBeInTheDocument();
+        expect(screen.getByText("Squadron HQ")).toBeInTheDocument();
+      });
+
+      // Clicking Add Option with blank input still creates an editable new option
+      fireEvent.click(screen.getAllByRole("button", { name: /^Add Option$/i })[0]!);
+      await waitFor(() => {
+        expect(screen.getByText(/Dropdown Choices \(5\)/i)).toBeInTheDocument();
+      });
+
+      // 2. Local config download
+      fireEvent.click(
+        screen.getByRole("button", { name: /Backup All Configs \(\.json\)/i })
+      );
+      await waitFor(() => {
+        expect(exportedCalled).toBe(true);
+      });
+
+      // 3. Local config restore dialog
+      fireEvent.click(
+        screen.getByRole("button", { name: /^Restore Config \(\.json\)$/i })
+      );
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Restore Form Configuration \(\.json\)/i)
+        ).toBeInTheDocument();
+      });
+
+      const backupJson = JSON.stringify({
+        bundle_format: "AFS_SULUR_FORM_CONFIG_V1",
+        templates: [sampleTpls[0]!],
+      });
+      const fakeFile = new File([backupJson], "afs_config.json", {
+        type: "application/json",
+      });
+      if (typeof fakeFile.text !== "function") {
+        Object.defineProperty(fakeFile, "text", {
+          value: async () => backupJson,
+        });
+      }
+      const jsonInputEl = Array.from(
+        document.querySelectorAll<HTMLInputElement>('input[type="file"]')
+      ).find((el) => (el.getAttribute("accept") ?? "").includes(".json"));
+      expect(jsonInputEl).toBeDefined();
+      fireEvent.change(jsonInputEl!, { target: { files: [fakeFile] } });
+
+      await waitFor(() => {
+        expect(
+          screen.getByText(/Ready to restore 1 template\(s\)/i)
+        ).toBeInTheDocument();
+      });
+      fireEvent.click(
+        screen.getByRole("button", { name: /Restore & Publish Configs/i })
+      );
+      await waitFor(() => {
+        expect(restoredBody).not.toBeNull();
+      });
+    } finally {
+      URL.createObjectURL = origCreateObjUrl;
+      URL.revokeObjectURL = origRevokeObjUrl;
+    }
   }, 15000);
 });

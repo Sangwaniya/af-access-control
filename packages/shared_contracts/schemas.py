@@ -5325,3 +5325,80 @@ class UniversalSearchResponse(_ResponseContract):
     total_hits: int
     counts_by_category: dict[str, int]
     hits: list[UniversalSearchHit]
+
+
+class FormConfigBundleItem(_ImmutableContract):
+    """Serializable portable form template definition for local backup & restore."""
+
+    template_key: str
+    base_target: FormTargetScope
+    is_builtin_default: bool = False
+    title: str = Field(min_length=2, max_length=120)
+    form_type_label: str = Field(min_length=2, max_length=64)
+    description: str | None = Field(default=None, max_length=280)
+    default_station_category: StationCategory | None = None
+    is_active: bool = True
+    version_no: int = Field(default=1, ge=1)
+    schema_payload: FormTemplateSchemaPayload
+
+    @field_validator("template_key")
+    @classmethod
+    def _validate_bundle_template_key(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "template_key").upper()
+        _assert_dpdp_safe_str(cleaned, "template_key")
+        if _FORM_TEMPLATE_KEY_RE.fullmatch(cleaned) is None:
+            raise ValueError("template_key must match ^[A-Z0-9][A-Z0-9_-]{1,63}$")
+        return cleaned
+
+    @field_validator("title", "form_type_label")
+    @classmethod
+    def _validate_bundle_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+    @field_validator("description")
+    @classmethod
+    def _validate_bundle_desc(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+
+class FormConfigBundleExport(_ResponseContract):
+    """Versioned JSON bundle of one or all station form templates for offline backup."""
+
+    bundle_format: Literal["AFS_SULUR_FORM_CONFIG_V1"] = "AFS_SULUR_FORM_CONFIG_V1"
+    exported_at_utc: datetime
+    station_code: str
+    templates: list[FormConfigBundleItem]
+
+
+class FormConfigRestoreRequest(_ImmutableContract):
+    """Local JSON backup upload payload restoring one or more form configurations."""
+
+    bundle_format: Literal["AFS_SULUR_FORM_CONFIG_V1"] = "AFS_SULUR_FORM_CONFIG_V1"
+    templates: list[FormConfigBundleItem] = Field(min_length=1, max_length=100)
+    change_summary: str = Field(
+        default="Restored form configuration from local backup",
+        min_length=3,
+        max_length=240,
+    )
+
+    @field_validator("change_summary")
+    @classmethod
+    def _validate_restore_summary(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "change_summary"),
+            "change_summary",
+        )
+
+
+class FormConfigRestoreResponse(_ResponseContract):
+    """Outcome summary after restoring form configurations locally."""
+
+    restored_count: int
+    created_count: int
+    updated_count: int
+    restored_keys: list[str]
+    templates: list[FormTemplateResponse]

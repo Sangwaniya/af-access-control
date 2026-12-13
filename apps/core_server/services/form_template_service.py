@@ -10,7 +10,7 @@ from datetime import UTC, date, datetime, time
 from typing import Any
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
@@ -39,6 +39,10 @@ from shared_contracts.enums import (
 from shared_contracts.schemas import (
     FormAttachmentSummaryResponse,
     FormAttachmentUploadRequest,
+    FormConfigBundleExport,
+    FormConfigBundleItem,
+    FormConfigRestoreRequest,
+    FormConfigRestoreResponse,
     FormFieldConfig,
     FormFieldOption,
     FormSectionConfig,
@@ -92,6 +96,8 @@ def module_for_target_scope(target: FormTargetScope) -> EnrollmentModule | None:
 
 _CUSTOMIZABLE_BUILTIN_KEYS = frozenset(
     {
+        "full_name",
+        "visitor_full_name",
         "rank_or_title",
         "unit_or_org",
         "trade_or_branch",
@@ -100,6 +106,8 @@ _CUSTOMIZABLE_BUILTIN_KEYS = frozenset(
         "pv_reference_no",
         "rfid_card_no",
         "quarter_no",
+        "echs_or_ppo_no",
+        "student_roll",
         "student_class_section",
         "school_code",
         "make_model",
@@ -1725,6 +1733,14 @@ class FormTemplateService:
         default_cat = payload.default_station_category or base_tpl.default_station_category
         schema_dict = resolved_schema.model_dump(mode="json")
         now_utc = datetime.now(UTC)
+        max_prior_ver = (
+            await session.execute(
+                select(func.max(DynamicFormTemplateVersion.version_no)).where(
+                    DynamicFormTemplateVersion.template_key == payload.template_key
+                )
+            )
+        ).scalar_one_or_none()
+        initial_version = (int(max_prior_ver) + 1) if max_prior_ver is not None else 1
 
         row = DynamicFormTemplate(
             template_key=payload.template_key,
@@ -1735,7 +1751,7 @@ class FormTemplateService:
             description=payload.description,
             default_station_category=default_cat,
             is_active=payload.is_active,
-            version_no=1,
+            version_no=initial_version,
             schema_json=schema_dict,
             updated_by_service_no=actor.service_no,
             created_at=now_utc,
@@ -1743,7 +1759,7 @@ class FormTemplateService:
         )
         ver = DynamicFormTemplateVersion(
             template_key=payload.template_key,
-            version_no=1,
+            version_no=initial_version,
             title=payload.title,
             form_type_label=payload.form_type_label,
             description=payload.description,
@@ -1974,6 +1990,137 @@ class FormTemplateService:
             .all()
         )
         return [self._to_version_response(r) for r in rows]
+
+    async def export_config_bundle(
+        self,
+        session: AsyncSession,
+        *,
+        template_key: str | None = None,
+        station_code: str = "AFS-SULUR-43WG",
+    ) -> FormConfigBundleExport:
+        """Export one template or all templates into a portable local backup bundle."""
+        templates = (
+            [await self.get_template(session, template_key)]
+            if template_key
+            else await self.list_templates(session)
+        )
+        items = [
+            FormConfigBundleItem(
+                template_key=tpl.template_key,
+                base_target=tpl.base_target,
+                is_builtin_default=tpl.is_builtin_default,
+                title=tpl.title,
+                form_type_label=tpl.form_type_label,
+                description=tpl.description,
+                default_station_category=tpl.default_station_category,
+                is_active=tpl.is_active,
+                version_no=tpl.version_no,
+                schema_payload=tpl.schema_payload,
+            )
+            for tpl in templates
+        ]
+        return FormConfigBundleExport(
+            exported_at_utc=datetime.now(UTC),
+            station_code=station_code,
+            templates=items,
+        )
+
+    async def restore_config_bundle(
+        self,
+        session: AsyncSession,
+        *,
+        payload: FormConfigRestoreRequest,
+        actor: OperatorPrincipal,
+    ) -> FormConfigRestoreResponse:
+        """Validate and restore form template configurations from a local JSON backup."""
+        await self.ensure_builtin_defaults(session)
+        seen_keys: set[str] = set()
+        for item in payload.templates:
+            if item.template_key in seen_keys:
+                raise FormTemplateValidationError(
+                    f"Duplicate template_key {item.template_key!r} inside restore bundle"
+                )
+            seen_keys.add(item.template_key)
+            self._assert_core_fields_preserved(
+                base_target=item.base_target,
+                candidate=item.schema_payload,
+            )
+
+        existing_rows = {
+            row.template_key: row
+            for row in (await session.execute(select(DynamicFormTemplate))).scalars().all()
+        }
+        restored: list[FormTemplateResponse] = []
+        created_count = 0
+        updated_count = 0
+
+        for item in payload.templates:
+            existing = existing_rows.get(item.template_key)
+            if existing is None:
+                created = await self.create_custom_template(
+                    session,
+                    payload=FormTemplateCreateRequest(
+                        template_key=item.template_key,
+                        base_target=item.base_target,
+                        title=item.title,
+                        form_type_label=item.form_type_label,
+                        description=item.description,
+                        default_station_category=item.default_station_category,
+                        is_active=item.is_active,
+                        schema_payload=item.schema_payload,
+                        change_summary=payload.change_summary,
+                    ),
+                    actor=actor,
+                )
+                restored.append(created)
+                created_count += 1
+                continue
+
+            if existing.base_target is not item.base_target:
+                raise FormTemplateValidationError(
+                    f"Template {item.template_key!r} belongs to {existing.base_target.value}, "
+                    f"cannot restore onto {item.base_target.value}"
+                )
+            updated = await self.update_template(
+                session,
+                template_key=item.template_key,
+                payload=FormTemplateUpdateRequest(
+                    title=item.title,
+                    form_type_label=item.form_type_label,
+                    description=item.description,
+                    default_station_category=item.default_station_category,
+                    is_active=True if existing.is_builtin_default else item.is_active,
+                    schema_payload=item.schema_payload,
+                    change_summary=payload.change_summary,
+                ),
+                actor=actor,
+            )
+            restored.append(updated)
+            updated_count += 1
+
+        restored_keys = [tpl.template_key for tpl in restored]
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="FORM_CONFIG_RESTORED",
+            target_type="dynamic_form_templates",
+            target_id=",".join(restored_keys[:10]),
+            after_state={
+                "restored_count": len(restored),
+                "created_count": created_count,
+                "updated_count": updated_count,
+                "restored_keys": restored_keys,
+            },
+        )
+        return FormConfigRestoreResponse(
+            restored_count=len(restored),
+            created_count=created_count,
+            updated_count=updated_count,
+            restored_keys=restored_keys,
+            templates=restored,
+        )
 
     @staticmethod
     def _validate_typed_value(

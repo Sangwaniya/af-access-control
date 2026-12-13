@@ -695,12 +695,14 @@ export function UsersAndRolesTab({
                       value={newRank}
                       onChange={setNewRank}
                     />
-                    <TextInput
-                      label={getBuiltinFieldLabel(activeSchema, "full_name", "Full Name")}
-                      isRequired
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="full_name"
+                      fallbackLabel="Full Name"
+                      fallbackPlaceholder="e.g., RAJESH KUMAR"
+                      fallbackRequired
                       value={newFullName}
                       onChange={setNewFullName}
-                      placeholder="e.g., RAJESH KUMAR"
                     />
                     <Selector
                       placement="below"

@@ -108,8 +108,8 @@ import {
 } from "../utils/humanLabels";
 import {
   collectDefaultCustomValues,
+  getBuiltinFieldConfig,
   getBuiltinFieldLabel,
-  getBuiltinFieldPlaceholder,
   getCustomFieldsFromSchema,
   isBuiltinFieldRequired,
   isBuiltinFieldVisible,
@@ -1279,7 +1279,11 @@ export function EnrollmentAndQrRenewTab({
                         <>
                           <Selector
                             placement="below"
-                            label="Relationship with Selected Employee"
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "relationship_label",
+                              "Relationship with Selected Employee"
+                            )}
                             isRequired
                             value={familyRelationPreset}
                             onChange={(v) => {
@@ -1291,7 +1295,13 @@ export function EnrollmentAndQrRenewTab({
                                 setRelationshipLabel(nextPreset);
                               }
                             }}
-                            options={FAMILY_RELATION_PRESETS.map((opt) => ({
+                            options={(
+                              getBuiltinFieldConfig(activeSchema, "relationship_label")
+                                ?.options.length
+                                ? getBuiltinFieldConfig(activeSchema, "relationship_label")!
+                                    .options
+                                : FAMILY_RELATION_PRESETS
+                            ).map((opt) => ({
                               label: opt.label,
                               value: opt.value,
                             }))}
@@ -1346,32 +1356,26 @@ export function EnrollmentAndQrRenewTab({
                               onChange={(v) =>
                                 setRelationshipLabel(v || "DOMESTIC_HELPER")
                               }
-                              options={DOMESTIC_RELATION_PRESETS.map((opt) => ({
+                              options={(
+                                getBuiltinFieldConfig(activeSchema, "relationship_label")
+                                  ?.options.length
+                                  ? getBuiltinFieldConfig(activeSchema, "relationship_label")!
+                                      .options
+                                  : DOMESTIC_RELATION_PRESETS
+                              ).map((opt) => ({
                                 label: opt.label,
                                 value: opt.value,
                               }))}
                             />
                           )}
-                          {isBuiltinFieldVisible(activeSchema, "quarter_no", true) && (
-                            <TextInput
-                              label={getBuiltinFieldLabel(
-                                activeSchema,
-                                "quarter_no",
-                                "Quarter / Shop Location"
-                              )}
-                              value={quarterNo}
-                              onChange={setQuarterNo}
-                              isRequired={isBuiltinFieldRequired(activeSchema, "quarter_no", false)}
-                              isOptional={!isBuiltinFieldRequired(activeSchema, "quarter_no", false)}
-                              placeholder={
-                                getBuiltinFieldPlaceholder(
-                                  activeSchema,
-                                  "quarter_no",
-                                  "e.g., Qtr 14-B or Shop #3"
-                                ) ?? "e.g., Qtr 14-B or Shop #3"
-                              }
-                            />
-                          )}
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="quarter_no"
+                            fallbackLabel="Quarter / Shop Location"
+                            fallbackPlaceholder="e.g., Qtr 14-B or Shop #3"
+                            value={quarterNo}
+                            onChange={setQuarterNo}
+                          />
                         </>
                       )}
                     </Grid>
@@ -1540,18 +1544,14 @@ export function EnrollmentAndQrRenewTab({
 
                   {module === "DEPENDENT_FAMILY" && !isGovtEmployee ? (
                     <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                      <TextInput
-                        label={getBuiltinFieldLabel(activeSchema, "full_name", "Full Legal Name")}
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="full_name"
+                        fallbackLabel="Full Legal Name"
+                        fallbackPlaceholder="As printed on Card / Offline QR"
+                        fallbackRequired
                         value={fullName}
                         onChange={setFullName}
-                        isRequired
-                        placeholder={
-                          getBuiltinFieldPlaceholder(
-                            activeSchema,
-                            "full_name",
-                            "As printed on Card / Offline QR"
-                          ) ?? "As printed on Card / Offline QR"
-                        }
                       />
                       <SchemaAdaptableField
                         schema={activeSchema}
@@ -1633,18 +1633,14 @@ export function EnrollmentAndQrRenewTab({
                           }))}
                         />
                       )}
-                      <TextInput
-                        label={getBuiltinFieldLabel(activeSchema, "full_name", "Full Legal Name")}
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="full_name"
+                        fallbackLabel="Full Legal Name"
+                        fallbackPlaceholder="As verified on offline ID / service record"
+                        fallbackRequired
                         value={fullName}
                         onChange={setFullName}
-                        isRequired
-                        placeholder={
-                          getBuiltinFieldPlaceholder(
-                            activeSchema,
-                            "full_name",
-                            "As verified on offline ID / service record"
-                          ) ?? "As verified on offline ID / service record"
-                        }
                       />
                       {module === "CONTRACTOR_INSTITUTIONAL" ? (
                         <Card padding={2} variant="blue">
@@ -1868,81 +1864,46 @@ export function EnrollmentAndQrRenewTab({
                       </>
                     )}
                     {module === "SCHOOL_AND_VETERAN" &&
-                      category === "EX_SERVICEMAN" &&
-                      isBuiltinFieldVisible(activeSchema, "echs_or_ppo_no", true) && (
-                        <TextInput
-                          label={getBuiltinFieldLabel(
-                            activeSchema,
-                            "echs_or_ppo_no",
-                            "ECHS / PPO Card Number"
-                          )}
+                      category === "EX_SERVICEMAN" && (
+                        <SchemaAdaptableField
+                          schema={activeSchema}
+                          fieldKey="echs_or_ppo_no"
+                          fallbackLabel="ECHS / PPO Card Number"
+                          fallbackPlaceholder="Optional — leave blank to auto-assign ESM-0001"
                           value={echsOrPpoNo}
                           onChange={setEchsOrPpoNo}
-                          isRequired={isBuiltinFieldRequired(
-                            activeSchema,
-                            "echs_or_ppo_no",
-                            false
-                          )}
-                          isOptional={
-                            !isBuiltinFieldRequired(activeSchema, "echs_or_ppo_no", false)
-                          }
-                          placeholder="Optional — leave blank to auto-assign ESM-0001"
                         />
                       )}
                     {module === "SCHOOL_AND_VETERAN" &&
                       category === "SCHOOL_GUARDIAN_STUDENT" && (
                         <>
-                          <TextInput
-                            label={getBuiltinFieldLabel(
-                              activeSchema,
-                              "school_code",
-                              "School Code"
-                            )}
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="school_code"
+                            fallbackLabel="School Code"
+                            fallbackRequired
                             value={schoolCode}
                             onChange={setSchoolCode}
-                            isRequired
                           />
-                          <TextInput
-                            label={getBuiltinFieldLabel(
-                              activeSchema,
-                              "student_roll",
-                              "Student Roll Number"
-                            )}
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="student_roll"
+                            fallbackLabel="Student Roll Number"
+                            fallbackRequired
                             value={studentRoll}
                             onChange={setStudentRoll}
-                            isRequired
                           />
-                          {isBuiltinFieldVisible(
-                            activeSchema,
-                            "student_class_section",
-                            true
-                          ) && (
-                            <TextInput
-                              label={getBuiltinFieldLabel(
-                                activeSchema,
-                                "student_class_section",
-                                "Relation & Class Section"
-                              )}
-                              value={studentClassSection}
-                              onChange={(v) => {
-                                setStudentClassSection(v);
-                                setRelationToStudent("GUARDIAN");
-                              }}
-                              isRequired={isBuiltinFieldRequired(
-                                activeSchema,
-                                "student_class_section",
-                                false
-                              )}
-                              isOptional={
-                                !isBuiltinFieldRequired(
-                                  activeSchema,
-                                  "student_class_section",
-                                  false
-                                )
-                              }
-                              placeholder="e.g., Class 9-B"
-                            />
-                          )}
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="student_class_section"
+                            fallbackLabel="Relation & Class Section"
+                            fallbackPlaceholder="e.g., Class 9-B"
+                            value={studentClassSection}
+                            onChange={(v) => {
+                              setStudentClassSection(v);
+                              setRelationToStudent("GUARDIAN");
+                            }}
+                          />
                           {isBuiltinFieldVisible(activeSchema, "dormant_student", true) && (
                             <Switch
                               label={getBuiltinFieldLabel(

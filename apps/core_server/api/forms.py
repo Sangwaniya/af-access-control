@@ -84,6 +84,9 @@ from shared_contracts.schemas import (
     ExcelImportUploadRequest,
     FormAttachmentSummaryResponse,
     FormAttachmentUploadRequest,
+    FormConfigBundleExport,
+    FormConfigRestoreRequest,
+    FormConfigRestoreResponse,
     FormFieldConfig,
     FormTemplateCreateRequest,
     FormTemplateDeleteResponse,
@@ -295,6 +298,70 @@ async def delete_custom_form_template(
         raise _translate_form_error(exc) from exc
     await session.commit()
     return deleted
+
+
+@router.get("/config-export", response_model=FormConfigBundleExport)
+async def export_form_configs(
+    request: Request,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+    template_key: str | None = None,
+) -> Response:
+    """Download one or all form configurations as a portable local JSON bundle."""
+    del principal
+    station_code = getattr(
+        getattr(request.app.state, "settings", None),
+        "STATION_CODE",
+        "AFS-SULUR-43WG",
+    )
+    try:
+        bundle = await form_service.export_config_bundle(
+            session,
+            template_key=template_key,
+            station_code=str(station_code),
+        )
+    except FormTemplateNotFoundError as exc:
+        raise _translate_form_error(exc) from exc
+    await session.commit()
+    slug = (
+        template_key.strip().lower()
+        if template_key
+        else "all_templates"
+    )
+    safe_slug = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in slug)
+    return Response(
+        content=bundle.model_dump_json(indent=2),
+        media_type="application/json",
+        headers={
+            "Content-Disposition": f'attachment; filename="afs_sulur_form_config_{safe_slug}.json"',
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@router.post("/config-restore", response_model=FormConfigRestoreResponse)
+async def restore_form_configs(
+    payload: FormConfigRestoreRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+) -> FormConfigRestoreResponse:
+    """Restore one or more form configurations from a local JSON backup bundle."""
+    try:
+        result = await form_service.restore_config_bundle(
+            session,
+            payload=payload,
+            actor=principal,
+        )
+    except (
+        FormTemplateConflictError,
+        FormTemplateValidationError,
+        FormTemplateNotFoundError,
+    ) as exc:
+        raise _translate_form_error(exc) from exc
+    await session.commit()
+    return result
 
 
 @router.post(

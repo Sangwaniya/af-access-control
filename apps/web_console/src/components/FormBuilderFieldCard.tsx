@@ -18,9 +18,11 @@ import type {
   FormFieldOption,
 } from "../api/types";
 import {
+  canAddDropdownChoices,
   DROPDOWN_OPTION_PRESETS,
   FIELD_TYPE_OPTIONS,
   getAllowedFieldTypesForField,
+  isDbEnumLockedDropdown,
   isFieldTypeMutable,
 } from "../utils/formTemplates";
 import {
@@ -163,8 +165,9 @@ export function FormBuilderFieldCard({
   const canSwitchType = isFieldTypeMutable(field);
   const allowedTypes = getAllowedFieldTypesForField(field);
   const allowedTypeSet = new Set(allowedTypes.map((t) => t.value));
-  const canManageOptions =
-    isCustom || (canSwitchType && field.field_type === "DROPDOWN");
+  const isEnumLocked = isDbEnumLockedDropdown(field);
+  const canAddOptions = canAddDropdownChoices(field);
+  const canEditOptionLabels = field.field_type === "DROPDOWN";
   const isEditingAny = editingPart !== null || editingOptionIdx !== null;
 
   function commitLabel() {
@@ -241,25 +244,44 @@ export function FormBuilderFieldCard({
   }
 
   function handleAddOptionInline() {
-    const lbl = newOptionLabel.trim();
-    if (!lbl) return;
-    const baseVal = lbl
-      .toUpperCase()
-      .replace(/[^A-Z0-9]+/g, "_")
-      .replace(/^_+|_+$/g, "") || `OPT_${field.options.length + 1}`;
-    let val = baseVal;
-    let suffix = 2;
+    if (!canAddOptions) return;
+    const raw = newOptionLabel.trim();
+    const rawLabels = raw
+      ? raw
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [`Option ${field.options.length + 1}`];
+    if (rawLabels.length === 0) return;
+
     const existing = new Set(field.options.map((o) => o.value));
-    while (existing.has(val)) {
-      val = `${baseVal}_${suffix}`;
-      suffix += 1;
+    const additions: FormFieldOption[] = [];
+    for (const lbl of rawLabels) {
+      const baseVal =
+        lbl
+          .toUpperCase()
+          .replace(/[^A-Z0-9]+/g, "_")
+          .replace(/^_+|_+$/g, "") ||
+        `OPT_${field.options.length + additions.length + 1}`;
+      let val = baseVal;
+      let suffix = 2;
+      while (existing.has(val)) {
+        val = `${baseVal}_${suffix}`;
+        suffix += 1;
+      }
+      existing.add(val);
+      additions.push({ value: val, label: lbl });
     }
-    const nextOptions = [...field.options, { value: val, label: lbl }];
+    const nextOptions = [...field.options, ...additions];
     onUpdate({
       options: nextOptions,
-      default_value: field.default_value ?? val,
+      default_value: field.default_value ?? additions[0]?.value ?? null,
     });
     setNewOptionLabel("");
+    if (!raw && additions.length === 1) {
+      setEditingOptionIdx(nextOptions.length - 1);
+      setOptionLabelDraft(additions[0]!.label);
+    }
   }
 
   function commitOptionRename(idx: number) {
@@ -430,26 +452,38 @@ export function FormBuilderFieldCard({
 
               <HStack gap={1.5} vAlign="center" wrap="wrap">
                 {canSwitchType ? (
-                  <Popover
-                    placement="below"
-                    alignment="end"
-                    width={430}
-                    padding={3}
-                    label={`Change type for ${field.label}`}
-                    isOpen={typePopoverOpen}
-                    onOpenChange={setTypePopoverOpen}
-                    content={fieldTypePaletteContent}
-                  >
-                    <Button
-                      size="sm"
-                      variant="secondary"
-                      icon={iconForFieldType(field.field_type)}
-                      label={`${typeMeta.shortLabel} ▾`}
-                      aria-label={`Field type: ${typeMeta.shortLabel}`}
-                      tooltip="Click to change input type (e.g., Text to Dropdown)"
-                      onClick={() => setTypePopoverOpen((prev) => !prev)}
-                    />
-                  </Popover>
+                  <>
+                    {field.field_type !== "DROPDOWN" &&
+                      allowedTypeSet.has("DROPDOWN") && (
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          icon={<ListDropdownIcon width={14} height={14} />}
+                          label="To Dropdown"
+                          tooltip="Convert this field from Text to a Dropdown list"
+                          onClick={() => handleSelectType("DROPDOWN")}
+                        />
+                      )}
+                    <Popover
+                      placement="below"
+                      alignment="end"
+                      width={430}
+                      padding={3}
+                      label={`Change type for ${field.label}`}
+                      isOpen={typePopoverOpen}
+                      onOpenChange={setTypePopoverOpen}
+                      content={fieldTypePaletteContent}
+                    >
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={iconForFieldType(field.field_type)}
+                        label={`${typeMeta.shortLabel} ▾`}
+                        aria-label={`Field type: ${typeMeta.shortLabel}`}
+                        tooltip="Click to change input type (e.g., Text to Dropdown)"
+                      />
+                    </Popover>
+                  </>
                 ) : (
                   <Badge
                     variant="info"
@@ -610,10 +644,15 @@ export function FormBuilderFieldCard({
               <Card padding={2} variant="muted">
                 <VStack gap={2}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                    <Text size="sm" weight="semibold">
-                      Dropdown Choices ({field.options.length})
-                    </Text>
-                    {canManageOptions && (
+                    <HStack gap={1.5} vAlign="center" wrap="wrap">
+                      <Text size="sm" weight="semibold">
+                        Dropdown Choices ({field.options.length})
+                      </Text>
+                      {isEnumLocked && (
+                        <Badge label="Fixed System Enum Codes" variant="neutral" />
+                      )}
+                    </HStack>
+                    {canAddOptions && (
                       <HStack gap={1} wrap="wrap" vAlign="center">
                         <Text type="supporting" color="secondary">
                           Quick Presets:
@@ -637,7 +676,7 @@ export function FormBuilderFieldCard({
                         const isDef = field.default_value === opt.value;
                         return (
                           <HStack
-                            key={`${opt.value}:${idx}`}
+                            key={opt.value}
                             hAlign="between"
                             vAlign="center"
                             gap={2}
@@ -648,7 +687,7 @@ export function FormBuilderFieldCard({
                                 label={String(idx + 1)}
                                 variant="neutral"
                               />
-                              {canManageOptions && editingOptionIdx === idx ? (
+                              {canEditOptionLabels && editingOptionIdx === idx ? (
                                 <TextInput
                                   label={`Option ${idx + 1}`}
                                   isLabelHidden
@@ -665,7 +704,7 @@ export function FormBuilderFieldCard({
                                   hasAutoFocus
                                   width={200}
                                 />
-                              ) : canManageOptions ? (
+                              ) : canEditOptionLabels ? (
                                 <Button
                                   size="sm"
                                   variant="ghost"
@@ -686,7 +725,7 @@ export function FormBuilderFieldCard({
                               </Text>
                             </HStack>
 
-                            {canManageOptions && (
+                            {canEditOptionLabels && (
                               <HStack gap={1} vAlign="center">
                                 <Button
                                   size="sm"
@@ -698,7 +737,7 @@ export function FormBuilderFieldCard({
                                     })
                                   }
                                 />
-                                {field.options.length > 1 && (
+                                {canAddOptions && field.options.length > 1 && (
                                   <Button
                                     size="sm"
                                     variant="ghost"
@@ -716,7 +755,7 @@ export function FormBuilderFieldCard({
                     </VStack>
                   )}
 
-                  {canManageOptions && (
+                  {canAddOptions ? (
                     <HStack gap={1.5} vAlign="center" wrap="wrap">
                       <TextInput
                         label="Add Dropdown Option"
@@ -725,8 +764,8 @@ export function FormBuilderFieldCard({
                         value={newOptionLabel}
                         onChange={setNewOptionLabel}
                         onEnter={handleAddOptionInline}
-                        placeholder="Type new choice & press Enter..."
-                        width={260}
+                        placeholder="Type new choice (or comma list) & press Enter..."
+                        width={280}
                       />
                       <Button
                         size="sm"
@@ -736,6 +775,10 @@ export function FormBuilderFieldCard({
                         onClick={handleAddOptionInline}
                       />
                     </HStack>
+                  ) : (
+                    <Text type="supporting" color="secondary">
+                      Core system category codes cannot add arbitrary values. Click any label above to rename it or set a default; use &quot;To Dropdown&quot; on any Text field or &quot;+ Add Field → Dropdown&quot; below for custom choices.
+                    </Text>
                   )}
                 </VStack>
               </Card>

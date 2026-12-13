@@ -86,7 +86,6 @@ import {
 import {
   collectDefaultCustomValues,
   getBuiltinFieldLabel,
-  getBuiltinFieldPlaceholder,
   isBuiltinFieldRequired,
   isBuiltinFieldVisible,
   sanitizeCustomMetadataForSubmit,
@@ -1028,22 +1027,14 @@ export function VisitorRfidAndBaTab({
                   )}
 
                   <Grid columns={{ minWidth: 210, max: 2 }} gap={2}>
-                    <TextInput
-                      label={getBuiltinFieldLabel(
-                        activeSchema,
-                        "visitor_full_name",
-                        "Visitor Full Name"
-                      )}
+                    <SchemaAdaptableField
+                      schema={activeSchema}
+                      fieldKey="visitor_full_name"
+                      fallbackLabel="Visitor Full Name"
+                      fallbackPlaceholder="Full name"
+                      fallbackRequired={!offlineQrPayload.trim()}
                       value={visitorFullName}
                       onChange={setVisitorFullName}
-                      isRequired={!offlineQrPayload.trim()}
-                      placeholder={
-                        getBuiltinFieldPlaceholder(
-                          activeSchema,
-                          "visitor_full_name",
-                          "Full name"
-                        ) ?? "Full name"
-                      }
                     />
                     <SchemaAdaptableField
                       schema={activeSchema}

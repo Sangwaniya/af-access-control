@@ -1897,3 +1897,31 @@ export interface UniversalSearchResponse {
   counts_by_category: Record<string, number>;
   hits: UniversalSearchHit[];
 }
+
+export interface FormConfigBundleItem {
+  template_key: string;
+  base_target: FormTargetScope;
+  is_builtin_default: boolean;
+  title: string;
+  form_type_label: string;
+  description: string | null;
+  default_station_category: StationCategory | null;
+  is_active: boolean;
+  version_no: number;
+  schema_payload: FormTemplateSchemaPayload;
+}
+
+export interface FormConfigBundleExport {
+  bundle_format: "AFS_SULUR_FORM_CONFIG_V1";
+  exported_at_utc: string;
+  station_code: string;
+  templates: FormConfigBundleItem[];
+}
+
+export interface FormConfigRestoreResponse {
+  restored_count: number;
+  created_count: number;
+  updated_count: number;
+  restored_keys: string[];
+  templates: FormTemplateResponse[];
+}

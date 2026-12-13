@@ -330,6 +330,18 @@ export function isBuiltinFieldRequired(
   return found.is_required;
 }
 
+export const DB_ENUM_LOCKED_DROPDOWN_KEYS = new Set<string>([
+  "category",
+  "residency_type",
+  "pv_status",
+  "sponsor_type",
+  "plate_format",
+  "vehicle_category",
+  "assigned_zone",
+  "checked_in_gate_id",
+  "role",
+]);
+
 export const STRUCTURAL_BUILTIN_FIELD_KEYS = new Set<string>([
   "category",
   "residency_type",
@@ -345,6 +357,8 @@ export const STRUCTURAL_BUILTIN_FIELD_KEYS = new Set<string>([
   "plate_number",
   "plate_format",
   "vehicle_category",
+  "service_or_emp_no",
+  "service_no",
   "rc_expiry",
   "dl_expiry",
   "insurance_expiry",
@@ -382,6 +396,18 @@ export function isFieldTypeMutable(field: FormFieldConfig): boolean {
     field.source === "CUSTOM" ||
     !STRUCTURAL_BUILTIN_FIELD_KEYS.has(field.field_key)
   );
+}
+
+export function isDbEnumLockedDropdown(field: FormFieldConfig): boolean {
+  return (
+    field.source === "BUILTIN" &&
+    DB_ENUM_LOCKED_DROPDOWN_KEYS.has(field.field_key)
+  );
+}
+
+export function canAddDropdownChoices(field: FormFieldConfig): boolean {
+  if (field.field_type !== "DROPDOWN") return false;
+  return field.source === "CUSTOM" || !isDbEnumLockedDropdown(field);
 }
 
 export function getAllowedFieldTypesForField(field: FormFieldConfig) {
@@ -510,14 +536,18 @@ export async function downloadExcelFile(
   fallbackFilename: string
 ): Promise<void> {
   const blob = await apiRequestBlob(path, { token });
+  if (!blob || blob.size === 0) {
+    throw new Error("Server returned an empty Excel workbook (0 bytes).");
+  }
   const objectUrl = URL.createObjectURL(blob);
   const anchor = document.createElement("a");
   anchor.href = objectUrl;
   anchor.download = fallbackFilename;
+  anchor.style.display = "none";
   document.body.appendChild(anchor);
   anchor.click();
   anchor.remove();
-  URL.revokeObjectURL(objectUrl);
+  window.setTimeout(() => URL.revokeObjectURL(objectUrl), 2000);
 }
 
 export function buildTemplateLookupMap(

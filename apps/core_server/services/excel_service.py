@@ -5,10 +5,11 @@ from __future__ import annotations
 import io
 import zipfile
 from collections.abc import Mapping, Sequence
-from datetime import date, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from xml.parsers import expat
 from xml.sax.saxutils import escape
+from zoneinfo import ZoneInfo
 
 from shared_contracts.enums import FormFieldInputType, FormTargetScope
 from shared_contracts.schemas import (
@@ -20,12 +21,15 @@ from shared_contracts.schemas import (
     VisitorPassResponse,
 )
 
+_IST_TZ = ZoneInfo("Asia/Kolkata")
 _MAX_XLSX_UPLOAD_BYTES = 5_242_880
 _MAX_XML_MEMBER_BYTES = 10_485_760
 _MAX_TOTAL_UNZIPPED_BYTES = 26_214_400
 _EXCEL_EPOCH = date(1899, 12, 30)
 _BUILTIN_DATE_FMT_IDS = frozenset({14, 15, 16, 17, 22})
 _BUILTIN_TIME_FMT_IDS = frozenset({18, 19, 20, 21, 45, 46, 47})
+_TEMPLATE_FORMATTED_ROWS = 25
+_TEMPLATE_VALIDATION_MAX_ROW = 500
 
 
 class ExcelFormatError(ValueError):
@@ -84,11 +88,54 @@ def _ordered_excel_fields(template: FormTemplateResponse) -> list[FormFieldConfi
     return visible
 
 
-def _xml_inline_cell(col: int, row: int, text: str, *, style: int = 0) -> str:
+class _SharedStringTable:
+    """Deduplicated ECMA-376 xl/sharedStrings.xml builder."""
+
+    def __init__(self) -> None:
+        self._index_by_text: dict[str, int] = {}
+        self._items: list[str] = []
+        self.total_refs = 0
+
+    def intern(self, text: str) -> int:
+        self.total_refs += 1
+        existing = self._index_by_text.get(text)
+        if existing is not None:
+            return existing
+        idx = len(self._items)
+        self._items.append(text)
+        self._index_by_text[text] = idx
+        return idx
+
+    def to_xml(self) -> str:
+        items_xml: list[str] = []
+        for item in self._items:
+            safe = escape(item)
+            preserve = ' xml:space="preserve"' if safe != safe.strip() else ""
+            items_xml.append(f"<si><t{preserve}>{safe}</t></si>")
+        return (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            f'count="{self.total_refs}" uniqueCount="{len(self._items)}">'
+            f"{''.join(items_xml)}</sst>"
+        )
+
+
+def _xml_shared_cell(
+    col: int,
+    row: int,
+    text: str,
+    *,
+    sst: _SharedStringTable,
+    style: int = 0,
+) -> str:
     ref = f"{_col_letter(col)}{row}"
-    safe = escape(text)
-    preserve = ' xml:space="preserve"' if safe != safe.strip() else ""
-    return f'<c r="{ref}" t="inlineStr" s="{style}"><is><t{preserve}>{safe}</t></is></c>'
+    sst_idx = sst.intern(text)
+    return f'<c r="{ref}" t="s" s="{style}"><v>{sst_idx}</v></c>'
+
+
+def _xml_empty_styled_cell(col: int, row: int, *, style: int = 0) -> str:
+    ref = f"{_col_letter(col)}{row}"
+    return f'<c r="{ref}" s="{style}"/>'
 
 
 def _xml_num_cell(col: int, row: int, value: int | float, *, style: int = 0) -> str:
@@ -99,53 +146,101 @@ def _xml_num_cell(col: int, row: int, value: int | float, *, style: int = 0) -> 
 def _build_sheet_xml(
     rows: Sequence[Sequence[tuple[str | int | float | bool | None, int]]],
     *,
+    sst: _SharedStringTable,
     col_widths: Sequence[int],
     freeze_header: bool = True,
-    validations: Sequence[tuple[int, str]] = (),
+    is_active_sheet: bool = False,
+    validations: Sequence[tuple[int, str, str]] = (),
+    empty_styled_rows: tuple[int, int, int] | None = None,
 ) -> str:
+    max_cols = max(
+        len(col_widths),
+        max((len(r) for r in rows), default=1),
+        1,
+    )
+    last_row_num = max(
+        len(rows),
+        empty_styled_rows[1] if empty_styled_rows is not None else 1,
+        1,
+    )
+    last_col_letter = _col_letter(max_cols)
+    selected_attr = ' tabSelected="1"' if is_active_sheet else ""
+
     lines: list[str] = [
         '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>',
         '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">',
+        f'<dimension ref="A1:{last_col_letter}{last_row_num}"/>',
     ]
     if freeze_header:
         lines.append(
-            '<sheetViews><sheetView workbookViewId="0">'
+            f'<sheetViews><sheetView{selected_attr} workbookViewId="0">'
             '<pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/>'
             "</sheetView></sheetViews>"
         )
+    elif is_active_sheet:
+        lines.append(f'<sheetViews><sheetView{selected_attr} workbookViewId="0"/></sheetViews>')
+
+    lines.append('<sheetFormatPr defaultRowHeight="18"/>')
+
     if col_widths:
         lines.append("<cols>")
         for idx, width in enumerate(col_widths, start=1):
-            w = max(12, min(56, width))
+            w = max(14, min(56, width))
             lines.append(f'<col min="{idx}" max="{idx}" width="{w}" customWidth="1"/>')
         lines.append("</cols>")
 
     lines.append("<sheetData>")
     for r_idx, row in enumerate(rows, start=1):
-        lines.append(f'<row r="{r_idx}">')
+        row_attrs = ' ht="24" customHeight="1"' if r_idx == 1 else ' ht="20" customHeight="1"'
+        lines.append(f'<row r="{r_idx}"{row_attrs}>')
         for c_idx, (val, style) in enumerate(row, start=1):
             if val is None:
+                if style != 0:
+                    lines.append(_xml_empty_styled_cell(c_idx, r_idx, style=style))
                 continue
             if isinstance(val, bool):
                 lines.append(
-                    _xml_inline_cell(c_idx, r_idx, "TRUE" if val else "FALSE", style=style)
+                    _xml_shared_cell(
+                        c_idx,
+                        r_idx,
+                        "TRUE" if val else "FALSE",
+                        sst=sst,
+                        style=style,
+                    )
                 )
             elif isinstance(val, (int, float)):
                 lines.append(_xml_num_cell(c_idx, r_idx, val, style=style))
             else:
-                lines.append(_xml_inline_cell(c_idx, r_idx, str(val), style=style))
+                lines.append(_xml_shared_cell(c_idx, r_idx, str(val), sst=sst, style=style))
         lines.append("</row>")
+
+    if empty_styled_rows is not None:
+        start_empty, end_empty, col_count = empty_styled_rows
+        for r_idx in range(max(len(rows) + 1, start_empty), end_empty + 1):
+            lines.append(f'<row r="{r_idx}" ht="19" customHeight="1">')
+            for c_idx in range(1, col_count + 1):
+                lines.append(_xml_empty_styled_cell(c_idx, r_idx, style=0))
+            lines.append("</row>")
+
     lines.append("</sheetData>")
 
     if validations:
         lines.append(f'<dataValidations count="{len(validations)}">')
-        for col_idx, formula in validations:
+        for col_idx, formula, prompt_title in validations:
             col_l = _col_letter(col_idx)
             safe_formula = escape(formula)
+            safe_title = escape(prompt_title[:32])
             lines.append(
-                f'<dataValidation type="list" allowBlank="1" showDropDown="0" '
-                f'sqref="{col_l}2:{col_l}500">'
-                f"<formula1>{safe_formula}</formula1></dataValidation>"
+                "".join(
+                    (
+                        '<dataValidation type="list" allowBlank="1" showDropDown="0" ',
+                        'showInputMessage="1" showErrorMessage="0" errorStyle="information" ',
+                        f'promptTitle="{safe_title}" ',
+                        'prompt="Choose an option or enter value" ',
+                        f'sqref="{col_l}2:{col_l}{_TEMPLATE_VALIDATION_MAX_ROW}">',
+                        f"<formula1>{safe_formula}</formula1></dataValidation>",
+                    )
+                )
             )
         lines.append("</dataValidations>")
 
@@ -154,7 +249,9 @@ def _build_sheet_xml(
 
 
 def _package_xlsx(
-    sheets: Sequence[tuple[str, str]],
+    sheets: Sequence[tuple[str, str, bool]],
+    *,
+    sst: _SharedStringTable,
 ) -> bytes:
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -174,6 +271,8 @@ def _package_xlsx(
             'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>'
             '<Override PartName="/xl/styles.xml" '
             'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>'
+            '<Override PartName="/xl/sharedStrings.xml" '
+            'ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>'
             f"{content_overrides}"
             "</Types>",
         )
@@ -189,47 +288,83 @@ def _package_xlsx(
             "xl/styles.xml",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-            '<fonts count="2">'
-            '<font><sz val="11"/><name val="Calibri"/></font>'
-            '<font><b/><sz val="11"/><color rgb="FFFFFFFF"/><name val="Calibri"/></font>'
+            '<fonts count="3">'
+            '<font><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><color rgb="FF0F172A"/><name val="Calibri"/></font>'
+            '<font><i/><sz val="10"/><color rgb="FF1E293B"/><name val="Calibri"/></font>'
             "</fonts>"
-            '<fills count="3">'
+            '<fills count="4">'
             '<fill><patternFill patternType="none"/></fill>'
             '<fill><patternFill patternType="gray125"/></fill>'
-            '<fill><patternFill patternType="solid"><fgColor rgb="FF1E3A5F"/></patternFill></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFDBEAFE"/></patternFill></fill>'
+            '<fill><patternFill patternType="solid"><fgColor rgb="FFF1F5F9"/></patternFill></fill>'
             "</fills>"
-            '<borders count="1">'
-            "<border><left/><right/><top/><bottom/><diagonal/></border></borders>"
+            '<borders count="3">'
+            "<border><left/><right/><top/><bottom/><diagonal/></border>"
+            '<border><left style="thin"><color rgb="FFCBD5E1"/></left>'
+            '<right style="thin"><color rgb="FFCBD5E1"/></right>'
+            '<top style="thin"><color rgb="FFCBD5E1"/></top>'
+            '<bottom style="thin"><color rgb="FFCBD5E1"/></bottom><diagonal/></border>'
+            '<border><left style="thin"><color rgb="FF94A3B8"/></left>'
+            '<right style="thin"><color rgb="FF94A3B8"/></right>'
+            '<top style="thin"><color rgb="FF94A3B8"/></top>'
+            '<bottom style="medium"><color rgb="FF1E3A5F"/></bottom><diagonal/></border>'
+            "</borders>"
             '<cellStyleXfs count="1">'
             '<xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
-            '<cellXfs count="2">'
-            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
-            '<xf numFmtId="0" fontId="1" fillId="2" borderId="0" xfId="0" '
-            'applyFont="1" applyFill="1"/>'
+            '<cellXfs count="3">'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="1" xfId="0" '
+            'applyFont="1" applyBorder="1"><alignment vertical="center"/></xf>'
+            '<xf numFmtId="0" fontId="1" fillId="2" borderId="2" xfId="0" '
+            'applyFont="1" applyFill="1" applyBorder="1" applyAlignment="1">'
+            '<alignment vertical="center" wrapText="1"/></xf>'
+            '<xf numFmtId="0" fontId="2" fillId="3" borderId="1" xfId="0" '
+            'applyFont="1" applyFill="1" applyBorder="1"><alignment vertical="center"/></xf>'
             "</cellXfs>"
+            '<cellStyles count="1">'
+            '<cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>'
+            '<dxfs count="0"/>'
+            '<tableStyles count="0" defaultTableStyle="TableStyleMedium2" '
+            'defaultPivotStyle="PivotStyleLight16"/>'
             "</styleSheet>",
         )
+        zf.writestr("xl/sharedStrings.xml", sst.to_xml())
         sheet_tags = "".join(
-            f'<sheet name="{escape(name[:31])}" sheetId="{idx}" r:id="rId{idx}"/>'
-            for idx, (name, _) in enumerate(sheets, start=1)
+            f'<sheet name="{escape(name[:31])}" sheetId="{idx}" '
+            f'{"state=\"hidden\" " if hidden else ""}r:id="rId{idx}"/>'
+            for idx, (name, _, hidden) in enumerate(sheets, start=1)
         )
         zf.writestr(
             "xl/workbook.xml",
             '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
             '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
             'xmlns:r="http://schemas.openxmlformats.org/officeDocument/relationships">'
+            '<bookViews><workbookView xWindow="0" yWindow="0" '
+            'windowWidth="24000" windowHeight="12000" activeTab="0"/></bookViews>'
             f"<sheets>{sheet_tags}</sheets>"
             "</workbook>",
         )
-        rel_tags = "".join(
-            f'<Relationship Id="rId{idx}" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" '
-            f'Target="worksheets/sheet{idx}.xml"/>'
-            for idx in range(1, len(sheets) + 1)
-        ) + (
-            f'<Relationship Id="rId{len(sheets) + 1}" '
-            'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
-            'Target="styles.xml"/>'
+        styles_rel_id = len(sheets) + 1
+        sst_rel_id = len(sheets) + 2
+        rel_tags = (
+            "".join(
+                f'<Relationship Id="rId{idx}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                'relationships/worksheet" '
+                f'Target="worksheets/sheet{idx}.xml"/>'
+                for idx in range(1, len(sheets) + 1)
+            )
+            + (
+                f'<Relationship Id="rId{styles_rel_id}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" '
+                'Target="styles.xml"/>'
+            )
+            + (
+                f'<Relationship Id="rId{sst_rel_id}" '
+                'Type="http://schemas.openxmlformats.org/officeDocument/2006/'
+                'relationships/sharedStrings" '
+                'Target="sharedStrings.xml"/>'
+            )
         )
         zf.writestr(
             "xl/_rels/workbook.xml.rels",
@@ -238,9 +373,107 @@ def _package_xlsx(
             f"{rel_tags}"
             "</Relationships>",
         )
-        for idx, (_, sheet_xml) in enumerate(sheets, start=1):
+        for idx, (_, sheet_xml, _) in enumerate(sheets, start=1):
             zf.writestr(f"xl/worksheets/sheet{idx}.xml", sheet_xml)
     return buf.getvalue()
+
+
+_SAMPLE_DEFAULTS_BY_KEY: dict[str, str | int] = {
+    "full_name": "SAMPLE FULL NAME",
+    "visitor_full_name": "SAMPLE VISITOR NAME",
+    "service_or_emp_no": "IAF-10001",
+    "service_no": "OP-10001",
+    "rank_or_title": "Sqn Ldr",
+    "rank": "Sqn Ldr",
+    "unit_or_org": "43 WING",
+    "trade_or_branch": "Ops",
+    "quarter_or_address": "Qtr 14-B",
+    "quarter_no": "14-B",
+    "phone": "9876543210",
+    "visitor_phone": "9876543210",
+    "locality_summary": "Sulur, Coimbatore",
+    "host_quarter_or_unit": "Qtr 14-B",
+    "purpose_of_visit": "Official Visit",
+    "gov_id_type": "Station ID",
+    "password": "ChangeMe!123",
+    "owner_identity_id": "IAF-10001",
+    "sponsor_identity_id": "IAF-10001",
+    "host_identity_id": "IAF-10001",
+    "plate_number": "TN37AF0001",
+    "make_model": "Maruti Swift",
+    "color": "White",
+    "rc_number": "TN37AF0001",
+    "dl_number": "TN37-202600001",
+    "dl_holder_name": "SAMPLE DRIVER",
+    "insurance_policy_no": "POL-2026-0001",
+    "insurance_provider": "New India Assurance",
+    "puc_number": "PUC-2026-0001",
+    "granular_subzones": "COE,COM",
+    "rfid_card_number": 101,
+    "school_code": "KV-SULUR",
+    "student_roll": "2026-001",
+    "student_class_section": "Class 9-A",
+}
+
+
+def _prefilled_cell_for_field(
+    fld: FormFieldConfig,
+    *,
+    today_ist: date,
+) -> str | int | float | bool | None:
+    ftype = fld.field_type
+    if fld.default_value is not None:
+        if ftype is FormFieldInputType.BOOLEAN:
+            return "TRUE" if bool(fld.default_value) else "FALSE"
+        if ftype is FormFieldInputType.DROPDOWN:
+            match = next((o for o in fld.options if o.value == str(fld.default_value)), None)
+            return match.label if match is not None else str(fld.default_value)
+        return fld.default_value
+
+    if ftype is FormFieldInputType.DROPDOWN and fld.options:
+        return fld.options[0].label
+    if ftype is FormFieldInputType.BOOLEAN:
+        return "TRUE" if fld.field_key == "gov_id_verified_offline" else "FALSE"
+    if ftype is FormFieldInputType.DATE:
+        if fld.field_key in {"valid_from", "permit_valid_from"}:
+            return today_ist.isoformat()
+        return (today_ist + timedelta(days=365)).isoformat()
+    if ftype is FormFieldInputType.TIME:
+        if "from" in fld.field_key:
+            return "00:00"
+        if "until" in fld.field_key:
+            return "23:59"
+        return "09:00"
+    if ftype is FormFieldInputType.DATETIME:
+        return f"{today_ist.isoformat()}T09:00"
+    if ftype is FormFieldInputType.NUMBER_INT:
+        return int(fld.min_value) if fld.min_value is not None else 1
+    if ftype is FormFieldInputType.NUMBER_DECIMAL:
+        return round(float(fld.min_value), 2) if fld.min_value is not None else 10.0
+    if ftype is FormFieldInputType.PHONE:
+        return "9876543210"
+    if fld.field_key in _SAMPLE_DEFAULTS_BY_KEY:
+        return _SAMPLE_DEFAULTS_BY_KEY[fld.field_key]
+    if ftype is FormFieldInputType.ALPHANUMERIC:
+        return "SAMPLE-01"
+    if ftype is FormFieldInputType.ALPHABETIC:
+        return "Sample Entry"
+    return "Sample Value"
+
+
+def _dropdown_choices_for_field(fld: FormFieldConfig) -> list[str]:
+    if fld.field_type is FormFieldInputType.BOOLEAN:
+        return ["TRUE", "FALSE"]
+    if fld.field_type is FormFieldInputType.DROPDOWN and fld.options:
+        seen: set[str] = set()
+        out: list[str] = []
+        for opt in fld.options:
+            lbl = opt.label.strip() or opt.value
+            if lbl and lbl not in seen:
+                seen.add(lbl)
+                out.append(lbl)
+        return out
+    return []
 
 
 def _format_hint_for_field(fld: FormFieldConfig) -> str:
@@ -271,37 +504,57 @@ def _format_hint_for_field(fld: FormFieldConfig) -> str:
     if fld.field_type is FormFieldInputType.BOOLEAN:
         return "TRUE or FALSE"
     if fld.field_type is FormFieldInputType.DROPDOWN and fld.options:
-        vals = ", ".join(opt.value for opt in fld.options)
-        return f"One of: {vals}"
+        vals = ", ".join(f"{opt.label} ({opt.value})" for opt in fld.options)
+        return f"Pick or enter: {vals}"
     return "Text"
 
 
 def build_excel_template_bytes(template: FormTemplateResponse) -> bytes:
-    """Generate a ready-to-fill .xlsx workbook matching the active form template."""
+    """Generate a ready-to-fill .xlsx workbook with headers, prefilled defaults, and dropdowns."""
     fields = _ordered_excel_fields(template)
     sections_by_id = {s.section_id: s.title for s in template.schema_payload.sections}
+    today_ist = datetime.now(UTC).astimezone(_IST_TZ).date()
+    sst = _SharedStringTable()
 
-    header_row: list[tuple[str, int]] = [
+    header_row: list[tuple[str | int | float | bool | None, int]] = [
         (f"{fld.label} *" if fld.is_required else fld.label, 1) for fld in fields
     ]
-    col_widths = [max(len(label) + 4, 18) for label, _ in header_row]
-    validations: list[tuple[int, str]] = []
+    prefill_row: list[tuple[str | int | float | bool | None, int]] = [
+        (_prefilled_cell_for_field(fld, today_ist=today_ist), 2) for fld in fields
+    ]
+
+    col_widths: list[int] = []
+    for fld, (hdr_label, _), (pre_val, _) in zip(fields, header_row, prefill_row, strict=True):
+        w = max(len(str(hdr_label)) + 5, len(str(pre_val or "")) + 4, 20)
+        if fld.field_type is FormFieldInputType.DROPDOWN:
+            max_opt = max((len(o.label) for o in fld.options), default=16)
+            w = max(w, min(max_opt + 5, 42))
+        col_widths.append(w)
+
+    option_columns: list[tuple[str, list[str]]] = []
+    validations: list[tuple[int, str, str]] = []
     for col_idx, fld in enumerate(fields, start=1):
-        if fld.field_type is FormFieldInputType.BOOLEAN:
-            validations.append((col_idx, '"TRUE,FALSE"'))
-        elif fld.field_type is FormFieldInputType.DROPDOWN and fld.options:
-            joined = ",".join(opt.value for opt in fld.options)
-            if len(joined) <= 240:
-                validations.append((col_idx, f'"{joined}"'))
+        choices = _dropdown_choices_for_field(fld)
+        if not choices:
+            continue
+        opt_col_idx = len(option_columns) + 1
+        option_columns.append((fld.label, choices))
+        opt_col_l = _col_letter(opt_col_idx)
+        end_opt_row = 1 + len(choices)
+        formula = f"_Options!${opt_col_l}$2:${opt_col_l}${end_opt_row}"
+        validations.append((col_idx, formula, fld.label))
 
     sheet1_xml = _build_sheet_xml(
-        [header_row],
+        [header_row, prefill_row],
+        sst=sst,
         col_widths=col_widths,
         freeze_header=True,
+        is_active_sheet=True,
         validations=validations,
+        empty_styled_rows=(3, _TEMPLATE_FORMATTED_ROWS, len(fields)),
     )
 
-    guide_rows: list[list[tuple[str | int | None, int]]] = [
+    guide_rows: list[list[tuple[str | int | float | bool | None, int]]] = [
         [
             ("Form Title", 1),
             ("Template Key", 1),
@@ -316,7 +569,14 @@ def build_excel_template_bytes(template: FormTemplateResponse) -> bytes:
             (template.base_target.value, 0),
             (template.version_no, 0),
         ],
-        [],
+        [
+            (
+                "How to fill Data_Entry: Row 1 has column headers (* = required). "
+                "Row 2 is prefilled with sample defaults — edit or keep Row 2 and add "
+                "new rows starting Row 3 using the in-cell dropdown arrows.",
+                2,
+            ),
+        ],
         [
             ("Column", 1),
             ("Field Key", 1),
@@ -324,7 +584,7 @@ def build_excel_template_bytes(template: FormTemplateResponse) -> bytes:
             ("Field Label", 1),
             ("Input Type", 1),
             ("Mandatory", 1),
-            ("Format / Allowed Values", 1),
+            ("Format / Dropdown Choices", 1),
         ],
     ]
     for col_idx, fld in enumerate(fields, start=1):
@@ -342,23 +602,51 @@ def build_excel_template_bytes(template: FormTemplateResponse) -> bytes:
 
     sheet2_xml = _build_sheet_xml(
         guide_rows,
-        col_widths=[14, 26, 26, 28, 18, 12, 46],
+        sst=sst,
+        col_widths=[16, 26, 26, 28, 18, 14, 52],
         freeze_header=False,
     )
 
-    map_rows: list[list[tuple[str | int | None, int]]] = [
+    max_opt_rows = max((len(vals) for _, vals in option_columns), default=0)
+    opt_rows: list[list[tuple[str | int | float | bool | None, int]]] = []
+    if option_columns:
+        opt_rows.append([(hdr, 1) for hdr, _ in option_columns])
+        for row_offset in range(max_opt_rows):
+            opt_rows.append(
+                [
+                    (vals[row_offset] if row_offset < len(vals) else None, 0)
+                    for _, vals in option_columns
+                ]
+            )
+    else:
+        opt_rows.append([("No dropdown options", 1)])
+    sheet3_xml = _build_sheet_xml(
+        opt_rows,
+        sst=sst,
+        col_widths=[max(18, min(36, len(hdr) + 4)) for hdr, _ in option_columns] or [22],
+        freeze_header=True,
+    )
+
+    map_rows: list[list[tuple[str | int | float | bool | None, int]]] = [
         [("col_index", 1), ("field_key", 1), ("label", 1)]
     ]
     for col_idx, fld in enumerate(fields, start=1):
         map_rows.append([(col_idx, 0), (fld.field_key, 0), (fld.label, 0)])
-    sheet3_xml = _build_sheet_xml(map_rows, col_widths=[12, 28, 30], freeze_header=True)
+    sheet4_xml = _build_sheet_xml(
+        map_rows,
+        sst=sst,
+        col_widths=[14, 28, 30],
+        freeze_header=True,
+    )
 
     return _package_xlsx(
         [
-            ("Data_Entry", sheet1_xml),
-            ("Field_Guide", sheet2_xml),
-            ("_FieldMap", sheet3_xml),
-        ]
+            ("Data_Entry", sheet1_xml, False),
+            ("Field_Guide", sheet2_xml, False),
+            ("_Options", sheet3_xml, True),
+            ("_FieldMap", sheet4_xml, True),
+        ],
+        sst=sst,
     )
 
 
@@ -507,8 +795,15 @@ def build_records_export_bytes(
         rows.append([*row_prefix, *vals])
 
     widths = [20, 16, *[max(len(fld.label) + 4, 18) for fld in fields]]
-    sheet_xml = _build_sheet_xml(rows, col_widths=widths, freeze_header=True)
-    return _package_xlsx([("Records_Export", sheet_xml)])
+    sst = _SharedStringTable()
+    sheet_xml = _build_sheet_xml(
+        rows,
+        sst=sst,
+        col_widths=widths,
+        freeze_header=True,
+        is_active_sheet=True,
+    )
+    return _package_xlsx([("Records_Export", sheet_xml, False)], sst=sst)
 
 
 def _run_safe_xml_parser(
@@ -849,6 +1144,7 @@ def parse_excel_rows_for_template(
                 "Please download the latest Excel template for this form and try again."
             )
 
+        fields_by_key = {f.field_key: f for f in template.schema_payload.fields}
         parsed_rows: list[tuple[int, dict[str, str]]] = []
         for row_num, cells in data_rows:
             if row_num <= header_row_num:
@@ -858,10 +1154,28 @@ def parse_excel_rows_for_template(
                 if col_idx in cells:
                     val = cells[col_idx].strip()
                     if val != "":
+                        fld_cfg = fields_by_key.get(fkey)
+                        if fld_cfg is not None:
+                            val = resolve_dropdown_option_value(fld_cfg, val)
                         row_dict[fkey] = val
             if row_dict:
                 parsed_rows.append((row_num, row_dict))
         return parsed_rows
+
+
+def resolve_dropdown_option_value(fld: FormFieldConfig, raw_text: str) -> str:
+    """Resolve either an option's stored value or human label (case-insensitive) to value."""
+    text = raw_text.strip()
+    if fld.field_type is not FormFieldInputType.DROPDOWN or not fld.options:
+        return text
+    lower = text.lower()
+    for opt in fld.options:
+        if opt.value.strip().lower() == lower:
+            return opt.value
+    for opt in fld.options:
+        if opt.label.strip().lower() == lower:
+            return opt.value
+    return text
 
 
 def coerce_excel_cell_value(fld: FormFieldConfig, raw_text: str) -> Any:
@@ -888,6 +1202,8 @@ def coerce_excel_cell_value(fld: FormFieldConfig, raw_text: str) -> Any:
             return float(text)
         except ValueError as exc:
             raise ValueError(f"{fld.label!r} expects a decimal number, got {raw_text!r}") from exc
+    if ftype is FormFieldInputType.DROPDOWN:
+        return resolve_dropdown_option_value(fld, text)
     return text
 
 

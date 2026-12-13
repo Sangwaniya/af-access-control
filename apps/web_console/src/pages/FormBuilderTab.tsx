@@ -13,6 +13,7 @@ import { Card } from "@astryxdesign/core/Card";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
+import { FileInput } from "@astryxdesign/core/FileInput";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
@@ -38,8 +39,15 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  formatIstTimestamp,
+  triggerJsonDownload,
+} from "../api/client";
 import type {
+  FormConfigBundleExport,
+  FormConfigBundleItem,
+  FormConfigRestoreResponse,
   FormFieldConfig,
   FormFieldInputType,
   FormSectionConfig,
@@ -60,12 +68,14 @@ import {
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  DownloadIcon,
   DragGripIcon,
   EditPencilIcon,
   FormBuilderIcon,
   PlusIcon,
   RefreshIcon,
   TrashIcon,
+  UploadIcon,
 } from "../components/Icons";
 import {
   FIELD_TYPE_OPTIONS,
@@ -221,6 +231,18 @@ export function FormBuilderTab({
   const [newTypeLabel, setNewTypeLabel] = useState("Custom Pass Template");
   const [newDesc, setNewDesc] = useState("");
   const [newDefaultCat, setNewDefaultCat] = useState<StationCategory | "">("");
+
+  // Local config backup & restore state
+  const [configBusy, setConfigBusy] = useState(false);
+  const [restoreOpen, setRestoreOpen] = useState(false);
+  const [restoreFile, setRestoreFile] = useState<File | File[] | null>(null);
+  const [restorePreview, setRestorePreview] = useState<FormConfigBundleItem[] | null>(
+    null
+  );
+  const [restoreSummary, setRestoreSummary] = useState(
+    "Restored form configuration from local backup"
+  );
+  const [restoreError, setRestoreError] = useState<string | null>(null);
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -471,6 +493,120 @@ export function FormBuilderTab({
       setErrorMsg(formatOperatorError(err, "Failed to create custom template"));
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function handleExportConfigLocal(templateKey?: string) {
+    setConfigBusy(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const qs = templateKey
+        ? `?template_key=${encodeURIComponent(templateKey)}`
+        : "";
+      const bundle = await apiRequest<FormConfigBundleExport>(
+        `/api/v1/forms/config-export${qs}`,
+        { token }
+      );
+      const stamp = new Date().toISOString().slice(0, 10);
+      const suffix = templateKey ? templateKey.toLowerCase() : "all_forms";
+      triggerJsonDownload(`afs_sulur_form_config_${suffix}_${stamp}.json`, bundle);
+      setStatusMsg(
+        `Downloaded ${bundle.templates.length} form configuration(s) locally as JSON.`
+      );
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to export form configuration"));
+    } finally {
+      setConfigBusy(false);
+    }
+  }
+
+  async function handlePickRestoreFile(next: File | File[] | null) {
+    setRestoreFile(next);
+    setRestorePreview(null);
+    setRestoreError(null);
+    const file = Array.isArray(next) ? next[0] : next;
+    if (!file) return;
+    try {
+      const rawText = await file.text();
+      const parsed = JSON.parse(rawText) as unknown;
+      if (!parsed || typeof parsed !== "object") {
+        throw new Error("Backup file must be a valid JSON object.");
+      }
+      const obj = parsed as Record<string, unknown>;
+      let items: FormConfigBundleItem[] = [];
+      if (Array.isArray(obj.templates)) {
+        items = obj.templates as FormConfigBundleItem[];
+      } else if (
+        typeof obj.template_key === "string" &&
+        typeof obj.base_target === "string" &&
+        obj.schema_payload
+      ) {
+        items = [obj as unknown as FormConfigBundleItem];
+      } else {
+        throw new Error(
+          "Invalid form config backup: expected { templates: [...] } or exported template object."
+        );
+      }
+      if (items.length === 0) {
+        throw new Error("Backup JSON contains zero form templates.");
+      }
+      for (const item of items) {
+        if (
+          !item.template_key ||
+          !item.base_target ||
+          !item.schema_payload ||
+          !Array.isArray(item.schema_payload.sections) ||
+          !Array.isArray(item.schema_payload.fields)
+        ) {
+          throw new Error(
+            `Malformed template entry in backup JSON (${String(item.template_key ?? "unknown")}).`
+          );
+        }
+      }
+      setRestorePreview(items);
+    } catch (err) {
+      setRestoreError(
+        err instanceof Error ? err.message : "Could not parse selected JSON backup file."
+      );
+    }
+  }
+
+  async function handleConfirmRestoreConfig() {
+    if (!restorePreview || restorePreview.length === 0) {
+      setRestoreError("Select a valid .json config backup file first.");
+      return;
+    }
+    setConfigBusy(true);
+    setRestoreError(null);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const result = await apiRequest<FormConfigRestoreResponse>(
+        "/api/v1/forms/config-restore",
+        {
+          method: "POST",
+          token,
+          body: {
+            bundle_format: "AFS_SULUR_FORM_CONFIG_V1",
+            templates: restorePreview,
+            change_summary:
+              restoreSummary.trim() || "Restored form configuration from local backup",
+          },
+        }
+      );
+      setRestoreOpen(false);
+      setRestoreFile(null);
+      setRestorePreview(null);
+      await loadTemplates(selectedKeyRef.current);
+      await onTemplatesUpdated?.();
+      setStatusMsg(
+        `Restored ${result.restored_count} template configuration(s) locally (${result.created_count} created, ${result.updated_count} updated).`
+      );
+    } catch (err) {
+      setRestoreError(formatOperatorError(err, "Failed to restore form configuration"));
+    } finally {
+      setConfigBusy(false);
     }
   }
 
@@ -800,6 +936,26 @@ export function FormBuilderTab({
           <Button
             size="sm"
             variant="secondary"
+            icon={<DownloadIcon width={14} height={14} />}
+            label="Backup All Configs (.json)"
+            isLoading={configBusy}
+            onClick={() => void handleExportConfigLocal()}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<UploadIcon width={14} height={14} />}
+            label="Restore Config (.json)"
+            onClick={() => {
+              setRestoreError(null);
+              setRestoreFile(null);
+              setRestorePreview(null);
+              setRestoreOpen(true);
+            }}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
             icon={<PlusIcon width={14} height={14} />}
             label="New Custom Form"
             onClick={() => {
@@ -1031,6 +1187,16 @@ export function FormBuilderTab({
                     templateKey={selectedTemplate.template_key}
                     templateTitle={draftTitle || selectedTemplate.title}
                     token={token}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<DownloadIcon width={14} height={14} />}
+                    label="Export Form Config (.json)"
+                    isLoading={configBusy}
+                    onClick={() =>
+                      void handleExportConfigLocal(selectedTemplate.template_key)
+                    }
                   />
                   <Button
                     size="sm"
@@ -1424,11 +1590,6 @@ export function FormBuilderTab({
                               size="sm"
                               variant="ghost"
                               label="More Types ▾"
-                              onClick={() =>
-                                setMoreTypesSectionId((prev) =>
-                                  prev === sec.section_id ? null : sec.section_id
-                                )
-                              }
                             />
                           </Popover>
                         </HStack>
@@ -1700,12 +1861,114 @@ export function FormBuilderTab({
                 onChange={setNewTypeLabel}
                 isRequired
               />
-              <TextInput
+                <TextInput
                 label="Description"
                 value={newDesc}
                 onChange={setNewDesc}
                 isOptional
               />
+            </VStack>
+          </LayoutContent>
+        </Layout>
+      </Dialog>
+
+      {/* Local JSON Config Backup Restore Dialog */}
+      <Dialog
+        isOpen={restoreOpen}
+        onOpenChange={(open) => {
+          if (!open) setRestoreOpen(false);
+        }}
+        aria-label="Restore Form Configuration from Local Backup"
+      >
+        <Layout
+          header={
+            <DialogHeader
+              title="Restore Form Configuration (.json)"
+              onOpenChange={(open) => {
+                if (!open) setRestoreOpen(false);
+              }}
+            />
+          }
+          footer={
+            <LayoutFooter>
+              <HStack gap={2} hAlign="end">
+                <Button
+                  variant="ghost"
+                  label="Cancel"
+                  onClick={() => setRestoreOpen(false)}
+                />
+                <Button
+                  variant="primary"
+                  icon={<UploadIcon width={14} height={14} />}
+                  label="Restore & Publish Configs"
+                  isLoading={configBusy}
+                  isDisabled={!restorePreview || restorePreview.length === 0}
+                  onClick={() => void handleConfirmRestoreConfig()}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        >
+          <LayoutContent>
+            <VStack gap={3}>
+              <Banner
+                status="info"
+                title="Offline Air-Gapped Config Backup & Restore"
+                description="Select a previously exported AFS Sulur .json form config file to restore sections, custom fields, dropdown choices, and ordering."
+                collapsible={false}
+              />
+
+              <FeedbackBanner
+                errorMsg={restoreError}
+                onDismissError={() => setRestoreError(null)}
+              />
+
+              <FileInput
+                label="Select Exported Form Config (.json)"
+                description="Supports either a single template export or a full all-forms backup bundle."
+                accept=".json,application/json"
+                maxSize={5_242_880}
+                value={restoreFile}
+                onChange={(files) => void handlePickRestoreFile(files)}
+              />
+
+              <TextInput
+                label="Restore Audit Summary"
+                value={restoreSummary}
+                onChange={setRestoreSummary}
+                isRequired
+              />
+
+              {restorePreview && restorePreview.length > 0 && (
+                <VStack gap={2}>
+                  <Badge
+                    label={`Ready to restore ${restorePreview.length} template(s)`}
+                    variant="green"
+                  />
+                  <Table density="compact" hasHover>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHeaderCell>Template Key</TableHeaderCell>
+                        <TableHeaderCell>Title</TableHeaderCell>
+                        <TableHeaderCell>Sections</TableHeaderCell>
+                        <TableHeaderCell>Fields</TableHeaderCell>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {restorePreview.map((item) => (
+                        <TableRow key={item.template_key}>
+                          <TableCell>
+                            <Text type="code">{item.template_key}</Text>
+                          </TableCell>
+                          <TableCell>{item.title}</TableCell>
+                          <TableCell>{item.schema_payload.sections.length}</TableCell>
+                          <TableCell>{item.schema_payload.fields.length}</TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </VStack>
+              )}
             </VStack>
           </LayoutContent>
         </Layout>

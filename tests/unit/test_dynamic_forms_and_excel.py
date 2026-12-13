@@ -936,17 +936,27 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     assert r_upd_pass.status_code == 200
     pass_tpl = FormTemplateResponse.model_validate(r_upd_pass.json())
 
-    # 2. Download blank .xlsx template and verify OOXML contents & binary field exclusion
+    # 2. Download prefilled .xlsx template & verify OOXML contents + dropdowns
     r_xlsx_tpl = await client.get(
         "/api/v1/forms/templates/PASS_MASTER_PERSONNEL/excel-template",
         headers=clerk_hdrs,
     )
     assert r_xlsx_tpl.status_code == 200
     with zipfile.ZipFile(io.BytesIO(r_xlsx_tpl.content), mode="r") as zf:
+        assert "xl/sharedStrings.xml" in zf.namelist()
+        sst_xml = zf.read("xl/sharedStrings.xml").decode("utf-8")
         sheet1_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
-        assert "Blood Group *" in sheet1_xml
-        assert "Photo Scan" not in sheet1_xml
+        options_xml = zf.read("xl/worksheets/sheet3.xml").decode("utf-8")
+        assert "Blood Group *" in sst_xml
+        assert "Photo Scan" not in sst_xml
         assert "dataValidations" in sheet1_xml
+        assert "_Options!" in sheet1_xml
+        assert "O+" in sst_xml
+        assert "O_POS" not in options_xml or "O+" in sst_xml
+    prefilled_rows = parse_excel_rows_for_template(r_xlsx_tpl.content, template=pass_tpl)
+    assert len(prefilled_rows) == 1
+    assert prefilled_rows[0][0] == 2
+    assert prefilled_rows[0][1]["blood_group_code"] in {"O_POS", "A_POS"}
 
     # 3. Bulk import PASS_MASTER_PERSONNEL with Excel serial date, 2 valid rows & 1 invalid row
     today = date.today()
@@ -1525,3 +1535,137 @@ def test_alembic_0014_dynamic_forms_upgrade_and_downgrade(tmp_path: Path) -> Non
         assert "form_field_attachments" in set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
+
+
+async def test_local_config_export_restore_and_long_excel_dropdown_import(
+    forms_env: tuple[httpx.AsyncClient, InfraManager],
+) -> None:
+    """Verify local JSON backup/restore endpoints, >255 char Excel dropdowns & label import."""
+    client, _infra = forms_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    clerk_hdrs = await _login(client, "CLERK-01", "Clerk!1234")
+
+    # 1. Create a template with a Text->Dropdown field carrying >250 chars of choices
+    base_pass = (
+        await client.get("/api/v1/forms/templates/PASS_MASTER_PERSONNEL", headers=admin_hdrs)
+    ).json()
+    long_options = [
+        {"value": f"SQUADRON_{idx:02d}", "label": f"Flight Squadron Option {idx:02d}"}
+        for idx in range(1, 26)
+    ]
+    assert sum(len(o["value"]) + 1 for o in long_options) > 250
+
+    patched_fields = []
+    for fld in base_pass["schema_payload"]["fields"]:
+        if fld["field_key"] == "unit_or_org":
+            fld = {
+                **fld,
+                "field_type": FormFieldInputType.DROPDOWN.value,
+                "options": long_options,
+                "default_value": "SQUADRON_01",
+            }
+        patched_fields.append(fld)
+
+    r_create = await client.post(
+        "/api/v1/forms/templates",
+        headers=admin_hdrs,
+        json={
+            "template_key": "SQUADRON_AIRCREW_V2",
+            "base_target": FormTargetScope.PASS_MASTER_PERSONNEL.value,
+            "title": "Squadron Aircrew Special Pass",
+            "form_type_label": "Squadron Custom Pass",
+            "schema_payload": {
+                "sections": base_pass["schema_payload"]["sections"],
+                "fields": patched_fields,
+            },
+        },
+    )
+    assert r_create.status_code == 201, r_create.text
+
+    # 2. Verify Excel template includes long dropdown via _Options sheet & non-blocking entry
+    r_xlsx = await client.get(
+        "/api/v1/forms/templates/SQUADRON_AIRCREW_V2/excel-template",
+        headers=clerk_hdrs,
+    )
+    assert r_xlsx.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(r_xlsx.content), mode="r") as zf:
+        sheet1_xml = zf.read("xl/worksheets/sheet1.xml").decode("utf-8")
+        sst_xml = zf.read("xl/sharedStrings.xml").decode("utf-8")
+        assert "_Options!" in sheet1_xml
+        assert 'errorStyle="information"' in sheet1_xml
+        assert "Flight Squadron Option 17" in sst_xml
+
+    # 3. Verify bulk import accepts human dropdown labels like "IAF Serving Personnel"
+    today = date.today()
+    wb_labels = _make_workbook_from_rows(
+        [
+            "Station Category *",
+            "Full Legal Name *",
+            "Service / Employee No *",
+            "Unit / Squadron / Organization",
+            "Valid From *",
+            "Valid Until *",
+        ],
+        [
+            {
+                "Station Category *": ("str", "IAF Serving Personnel"),
+                "Full Legal Name *": ("str", "WG CDR KARTHIK"),
+                "Service / Employee No *": ("str", "IAF-88401"),
+                "Unit / Squadron / Organization": ("str", "Flight Squadron Option 12"),
+                "Valid From *": ("str", today.isoformat()),
+                "Valid Until *": ("str", (today + timedelta(days=90)).isoformat()),
+            }
+        ],
+    )
+    r_imp = await client.post(
+        "/api/v1/forms/templates/SQUADRON_AIRCREW_V2/excel-import",
+        headers=clerk_hdrs,
+        json={
+            "filename": "label_import.xlsx",
+            "content_b64": base64.b64encode(wb_labels).decode("ascii"),
+        },
+    )
+    assert r_imp.status_code == 200, r_imp.text
+    assert r_imp.json()["created_count"] == 1
+
+    # 4. Clerk cannot export/restore config (MASTER_ADMIN only)
+    r_clerk_exp = await client.get("/api/v1/forms/config-export", headers=clerk_hdrs)
+    assert r_clerk_exp.status_code == 403
+
+    # 5. Export full bundle as MASTER_ADMIN, delete custom template, then restore from JSON backup
+    r_exp = await client.get("/api/v1/forms/config-export", headers=admin_hdrs)
+    assert r_exp.status_code == 200
+    bundle = r_exp.json()
+    assert bundle["bundle_format"] == "AFS_SULUR_FORM_CONFIG_V1"
+    exported_keys = {t["template_key"] for t in bundle["templates"]}
+    assert "SQUADRON_AIRCREW_V2" in exported_keys
+
+    r_del = await client.delete(
+        "/api/v1/forms/templates/SQUADRON_AIRCREW_V2",
+        headers=admin_hdrs,
+    )
+    assert r_del.status_code == 200
+
+    r_rest = await client.post(
+        "/api/v1/forms/config-restore",
+        headers=admin_hdrs,
+        json={
+            "bundle_format": "AFS_SULUR_FORM_CONFIG_V1",
+            "templates": [
+                t for t in bundle["templates"] if t["template_key"] == "SQUADRON_AIRCREW_V2"
+            ],
+            "change_summary": "Restore squadron pass after cleanup",
+        },
+    )
+    assert r_rest.status_code == 200, r_rest.text
+    rest_data = r_rest.json()
+    assert rest_data["restored_count"] == 1
+    assert rest_data["created_count"] == 1
+    assert "SQUADRON_AIRCREW_V2" in rest_data["restored_keys"]
+
+    r_get_restored = await client.get(
+        "/api/v1/forms/templates/SQUADRON_AIRCREW_V2",
+        headers=admin_hdrs,
+    )
+    assert r_get_restored.status_code == 200
+    assert r_get_restored.json()["title"] == "Squadron Aircrew Special Pass"
