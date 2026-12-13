@@ -844,6 +844,51 @@ h1, h2, h3, h4, h5, h6 {
   min-height: 46px;
 }
 
+/* Official IAF Air Force Theme for Sidebar & TopNav (Light & Dark) */
+.iaf-topnav-wrap nav[aria-label="Side navigation"],
+.iaf-topnav-wrap aside {
+  background-color: var(--iaf-navy) !important;
+  color: var(--iaf-offwhite) !important;
+  border-inline-end: 1px solid var(--iaf-border-hairline) !important;
+  --color-background-surface: var(--iaf-navy);
+  --color-background-card: var(--iaf-navy-elevated);
+  --color-background-muted: rgba(93, 138, 168, 0.18);
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+  --color-border: var(--iaf-border-hairline);
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] button,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] a,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [role="menuitem"] {
+  color: var(--iaf-ink-muted-dark);
+  border-radius: 3px;
+  transition: background-color 200ms var(--iaf-ease), color 200ms var(--iaf-ease), border-color 200ms var(--iaf-ease);
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] button:hover,
+.iaf-topnav-wrap nav[aria-label="Side navigation"] a:hover {
+  background-color: rgba(93, 138, 168, 0.16) !important;
+  color: var(--iaf-offwhite) !important;
+}
+
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [aria-current="page"],
+.iaf-topnav-wrap nav[aria-label="Side navigation"] [data-selected="true"] {
+  background-color: rgba(0, 48, 143, 0.58) !important;
+  color: var(--iaf-offwhite) !important;
+  border-inline-start: 3px solid var(--iaf-saffron) !important;
+  font-weight: 600;
+}
+
+.iaf-topnav-wrap header,
+.iaf-topnav-wrap .astryx-layout-header {
+  background-color: var(--iaf-navy-deep) !important;
+  color: var(--iaf-offwhite) !important;
+  border-bottom: 1px solid var(--iaf-border-hairline) !important;
+  --color-text-primary: var(--iaf-offwhite);
+  --color-text-secondary: var(--iaf-ink-muted-dark);
+}
+
 /* Respect reduced motion */
 @media (prefers-reduced-motion: reduce) {
   .iaf-marquee-track {
