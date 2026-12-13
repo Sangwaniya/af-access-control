@@ -1,0 +1,1 @@
+import{bt as e,x as t}from"./index-B7r9fAwW.js";var n=e();function r({content:e,children:r}){return(0,n.jsx)(t,{content:e,placement:`above`,focusTrigger:`always`,children:r})}export{r as default};
