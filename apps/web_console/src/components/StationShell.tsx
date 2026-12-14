@@ -62,6 +62,7 @@ interface StationShellProps {
   permittedTabs: NavTabItem[];
   activeTab: AppTabId;
   onNavigateTab: (tab: AppTabId) => void;
+  onNavigatePath?: (path: string) => void;
   onInspectEntity: (entity: InspectedEntity) => void;
   onLogout: () => void;
   colorMode?: ColorMode;
@@ -134,6 +135,7 @@ export function StationShell({
   permittedTabs,
   activeTab,
   onNavigateTab,
+  onNavigatePath,
   onInspectEntity,
   onLogout,
   colorMode = "dark",
@@ -433,7 +435,29 @@ export function StationShell({
               />
             }
             footer={
-              <VStack gap={1}>
+              <VStack gap={1.5}>
+                {onNavigatePath && (
+                  <HStack gap={1} wrap="wrap">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Setup (/home)"
+                      onClick={() => onNavigatePath("/home")}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Docs (/docs)"
+                      onClick={() => onNavigatePath("/docs")}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      label="Logs (/logs)"
+                      onClick={() => onNavigatePath("/logs")}
+                    />
+                  </HStack>
+                )}
                 <Text type="supporting" color="secondary">
                   100% Air-Gapped Ubuntu + Mint LAN
                 </Text>

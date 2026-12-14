@@ -42,11 +42,13 @@ from shared_contracts.schemas import (
     EdgePolicyBundlePayload,
     GatePermissionInput,
     IdentityEdgeCacheItem,
+    NavigationShortcutResponse,
     OfflineAdmsPunchPayload,
     RecentFrtPunchItem,
     RfidCardResponse,
     VehicleEdgeCacheItem,
     VisitorPassEdgeCacheItem,
+    validate_local_only_target_url,
 )
 
 _SCHEMA_SQL = (
@@ -903,6 +905,87 @@ class EdgeStore:
                     )
 
                 await conn.commit()
+        if delta.shortcuts:
+            await self.set_cached_shortcuts(delta.shortcuts)
+
+    async def set_cached_shortcuts(
+        self,
+        shortcuts: Sequence[NavigationShortcutResponse],
+    ) -> None:
+        """Persist active navigation shortcuts for Island-Mode redirect resolution."""
+        payload = [
+            {
+                "slug": item.slug,
+                "label": item.label,
+                "description": item.description,
+                "target_url": item.target_url,
+                "is_active": item.is_active,
+                "is_system_default": item.is_system_default,
+            }
+            for item in shortcuts
+            if item.is_active
+        ]
+        await self.set_local_config(
+            "navigation_shortcuts",
+            json.dumps(payload, separators=(",", ":"), ensure_ascii=True),
+        )
+
+    async def get_cached_shortcuts(self) -> list[dict[str, Any]]:
+        """Return locally cached active shortcuts (falling back to default /biometric)."""
+        raw = await self.get_local_config("navigation_shortcuts")
+        if raw:
+            try:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    return [item for item in parsed if isinstance(item, dict)]
+            except json.JSONDecodeError:
+                pass
+        return [
+            {
+                "slug": "biometric",
+                "label": "Biometric Command Dashboard",
+                "description": "Primary Trident access control dashboard",
+                "target_url": "/app/command",
+                "is_active": True,
+                "is_system_default": True,
+            }
+        ]
+
+    async def resolve_cached_shortcut(self, raw_slug: str) -> str | None:
+        """Resolve a shortcut slug from cached workstation config for Island Mode."""
+        cleaned = raw_slug.strip().lstrip("/").rstrip("/").lower()
+        if not cleaned:
+            return None
+        for item in await self.get_cached_shortcuts():
+            if str(item.get("slug") or "").lower() == cleaned and item.get("is_active", True):
+                raw_target = str(item.get("target_url") or "")
+                try:
+                    return validate_local_only_target_url(raw_target)
+                except ValueError:
+                    return None
+        return None
+
+    async def get_effective_workstation_code(self, default_code: str) -> str:
+        """Return locally overridden workstation code if configured via /home."""
+        saved = await self.get_local_config("workstation_code")
+        return saved.strip().upper() if saved and saved.strip() else default_code.strip().upper()
+
+    async def set_effective_workstation_code(self, workstation_code: str) -> str:
+        """Persist workstation code configured via /home guided setup."""
+        cleaned = workstation_code.strip().upper()
+        await self.set_local_config("workstation_code", cleaned)
+        return cleaned
+
+    async def get_effective_assigned_gate(self, default_gate: str) -> str:
+        """Return locally overridden assigned gate ID if configured via /home."""
+        saved = await self.get_local_config("assigned_gate_id")
+        return saved.strip().upper() if saved and saved.strip() else default_gate.strip().upper()
+
+    async def set_effective_assigned_gate(self, gate_id: str) -> str:
+        """Persist assigned gate ID configured via /home guided setup."""
+        cleaned = gate_id.strip().upper()
+        await self.set_local_config("assigned_gate_id", cleaned)
+        return cleaned
 
     async def get_sync_state(self) -> EdgeSyncStateSnapshot:
         """Return persisted workstation operating mode and sync watermark state."""

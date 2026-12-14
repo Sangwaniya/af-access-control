@@ -235,6 +235,7 @@ def test_alembic_0008_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                 "form_field_attachments",
                 "pass_card_templates",
                 "station_unit_catalog",
+                "navigation_shortcuts",
             }
         ).issubset(tables_at_head)
 

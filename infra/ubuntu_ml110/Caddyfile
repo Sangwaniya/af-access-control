@@ -5,6 +5,10 @@
 {
 	auto_https disable_redirects
 	ocsp_stapling off
+	on_demand_tls {
+		interval 2m
+		burst 20
+	}
 }
 
 http://:80 {
@@ -27,6 +31,7 @@ http://:88 {
 https://:443 {
 	tls internal {
 		protocols tls1.3
+		on_demand
 	}
 	header {
 		Strict-Transport-Security "max-age=31536000; includeSubDomains"

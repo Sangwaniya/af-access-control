@@ -939,7 +939,7 @@ def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path
 
         insp = inspect(engine)
         tables = set(insp.get_table_names())
-        assert set(Base.metadata.tables.keys()).issubset(tables)
+        assert (set(Base.metadata.tables.keys()) - {"navigation_shortcuts"}).issubset(tables)
         assert {"pass_card_templates", "station_unit_catalog"}.issubset(tables)
         assert {"father_name", "pv_reference_date", "leave_reason"}.issubset(
             {c["name"] for c in insp.get_columns("identities")}

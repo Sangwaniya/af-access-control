@@ -26,6 +26,7 @@ interface LoginScreenProps {
   onLoginSuccess: (loginData: OperatorLoginResponse) => void;
   colorMode?: ColorMode;
   onToggleColorMode?: () => void;
+  redirectNotice?: string;
 }
 
 const LOGIN_HERO_PHOTOS = [
@@ -55,6 +56,7 @@ export function LoginScreen({
   onLoginSuccess,
   colorMode = "dark",
   onToggleColorMode,
+  redirectNotice,
 }: LoginScreenProps) {
   const [serviceNo, setServiceNo] = useState("");
   const [password, setPassword] = useState("");
@@ -209,6 +211,9 @@ export function LoginScreen({
                     <form onSubmit={(e) => void handleSubmit(e)}>
                       <VStack gap={3}>
                         <Heading level={3}>Station Operator Sign-In</Heading>
+                        {redirectNotice && (
+                          <Banner status="info" title={redirectNotice} collapsible={false} />
+                        )}
                         <TextInput
                           label="Operator Service Number"
                           value={serviceNo}

@@ -43,7 +43,15 @@ ufw allow from 10.43.0.22 to any port 5432 proto tcp comment "WKS-G5-TECH NVMe H
 # Air-gapped NTP serving to gate workstations and terminals
 ufw allow from 10.43.0.0/16 to any port 123 proto udp comment "Chrony LAN NTP"
 ufw allow from 10.48.0.0/16 to any port 123 proto udp comment "Chrony VLAN-10 FRT NTP"
+# Zero-IP mDNS (.local) & signed UDP LAN auto-discovery beacon
+ufw allow from 10.43.0.0/16 to any port 5353 proto udp comment "Avahi mDNS .local"
+ufw allow from 10.43.0.0/16 to any port 43430 proto udp comment "Trident LAN Auto-Discovery"
 ufw --force enable
+
+if command -v avahi-daemon >/dev/null 2>&1; then
+  hostnamectl set-hostname trident || true
+  systemctl enable --now avahi-daemon || true
+fi
 
 echo "[4/7] Configuring TPM 2.0 unattended LUKS disk unlock (when AFS_LUKS_DATA_DEVICE is provided)..."
 if [[ -n "${LUKS_DATA_DEVICE}" ]]; then

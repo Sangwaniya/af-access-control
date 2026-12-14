@@ -65,6 +65,14 @@ class Settings(BaseSettings):
     AUTO_BOOT_RECONCILE: bool = False
     RELEASE_STAGING_DIR: str = "/var/lib/afs-sulur/release-staging"
     RELEASE_ED25519_PUBKEY_B64: str | None = None
+    MDNS_HOSTNAMES: list[str] = Field(
+        default_factory=lambda: ["trident.local", "biometric.local", "afs-sulur.local"]
+    )
+    LAN_DISCOVERY_ENABLED: bool = True
+    LAN_DISCOVERY_PORT: int = Field(default=43430, ge=1024, le=65535)
+    CORE_HTTP_PORT: int = Field(default=8000, ge=1, le=65535)
+    CORE_HTTPS_PORT: int = Field(default=443, ge=1, le=65535)
+    LOCAL_CA_CERT_PATH: str | None = None
 
     @field_validator("TIMEZONE")
     @classmethod

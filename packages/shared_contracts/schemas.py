@@ -7,6 +7,7 @@ import re
 from collections.abc import Sequence
 from datetime import UTC, date, datetime, time, timedelta
 from typing import Annotated, Any, ClassVar, Literal
+from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -4081,6 +4082,7 @@ class EdgeDeltaSnapshotResponse(_ImmutableContract):
     vehicles: list[VehicleEdgeCacheItem] = Field(default_factory=list)
     visitor_passes: list[VisitorPassEdgeCacheItem] = Field(default_factory=list)
     rfid_cards: list[RfidCardResponse] = Field(default_factory=list)
+    shortcuts: list["NavigationShortcutResponse"] = Field(default_factory=list)
     next_since_utc: datetime | None = None
     next_cursor: str | None = None
     has_more: bool = False
@@ -6064,3 +6066,225 @@ class PassCardTemplateResponse(_ResponseContract):
     updated_by_service_no: str
     created_at: datetime
     updated_at: datetime
+
+
+RESERVED_SHORTCUT_SLUGS: frozenset[str] = frozenset(
+    {
+        "api",
+        "iclock",
+        "ws",
+        "assets",
+        "icons",
+        "images",
+        "tesseract",
+        "health",
+        "openapi.json",
+        "redoc",
+        "sw.js",
+        "manifest.webmanifest",
+        "favicon.ico",
+        "app",
+        "login",
+        "wall",
+        "home",
+        "docs",
+        "help",
+        "logs",
+        "setup",
+    }
+)
+_SHORTCUT_SLUG_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,47}$")
+_LAN_SINGLE_HOST_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+def normalize_shortcut_slug(value: str) -> str:
+    """Validate and normalize a local shortcut path slug (without leading slash)."""
+    cleaned = value.strip().lstrip("/").rstrip("/").lower()
+    if not cleaned or _SHORTCUT_SLUG_RE.fullmatch(cleaned) is None:
+        raise ValueError(
+            "Shortcut slug must be 2..48 lowercase alphanumeric characters, '-' or '_'"
+        )
+    if cleaned in RESERVED_SHORTCUT_SLUGS:
+        raise ValueError(f"Shortcut slug '/{cleaned}' is reserved by the station console")
+    return _assert_dpdp_safe_str(cleaned, "slug")
+
+
+def is_local_only_hostname(hostname: str) -> bool:
+    """Return True only for loopback, LAN RFC1918/link-local IPs, .local mDNS, or LAN names."""
+    cleaned = hostname.strip().rstrip(".").lower()
+    if not cleaned:
+        return False
+    if cleaned == "localhost" or cleaned.endswith(".local"):
+        return True
+    try:
+        ip_obj = ipaddress.ip_address(cleaned)
+    except ValueError:
+        return _LAN_SINGLE_HOST_RE.fullmatch(cleaned) is not None
+    if ip_obj.is_unspecified or ip_obj.is_multicast:
+        return False
+    return bool(ip_obj.is_loopback or ip_obj.is_private or ip_obj.is_link_local)
+
+
+def validate_local_only_target_url(value: str) -> str:
+    """Ensure shortcut redirect targets remain strictly local-only (relative path or LAN URL)."""
+    cleaned = _normalize_required_text(value, "target_url")
+    _assert_dpdp_safe_str(cleaned, "target_url")
+    if any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+        raise ValueError("target_url must not contain whitespace or control characters")
+    if len(cleaned) > 512:
+        raise ValueError("target_url must not exceed 512 characters")
+
+    if cleaned.startswith("/"):
+        if cleaned.startswith("//") or "\\" in cleaned or ".." in cleaned.split("/"):
+            raise ValueError(
+                "Relative target_url must be a clean local path starting with single '/'"
+            )
+        return cleaned
+
+    parsed = urlsplit(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"}:
+        raise ValueError("target_url must be a local path ('/...') or http/https local LAN URL")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("target_url must not embed credentials")
+    if not parsed.hostname or not is_local_only_hostname(parsed.hostname):
+        raise ValueError(
+            "Shortcuts are strictly local-only: external domains and public IPs are forbidden"
+        )
+    return cleaned
+
+
+class NavigationShortcutUpsertRequest(_ImmutableContract):
+    """Create or update an editable local-only URL shortcut (e.g., /biometric -> /app/command)."""
+
+    slug: str = Field(min_length=2, max_length=49)
+    label: str = Field(min_length=2, max_length=120)
+    description: str | None = Field(default=None, max_length=280)
+    target_url: str = Field(min_length=1, max_length=512)
+    is_active: bool = True
+
+    @field_validator("slug")
+    @classmethod
+    def _validate_slug(cls, value: str) -> str:
+        return normalize_shortcut_slug(value)
+
+    @field_validator("label")
+    @classmethod
+    def _validate_label(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "label"), "label")
+
+    @field_validator("description")
+    @classmethod
+    def _validate_description(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+    @field_validator("target_url")
+    @classmethod
+    def _validate_target(cls, value: str) -> str:
+        return validate_local_only_target_url(value)
+
+
+class NavigationShortcutResponse(_ResponseContract):
+    """Persisted editable local shortcut returned by API and synced to edge workstations."""
+
+    id: UUID
+    slug: str
+    label: str
+    description: str | None = None
+    target_url: str
+    is_active: bool
+    is_system_default: bool
+    updated_by_service_no: str
+    created_at: datetime
+    updated_at: datetime
+
+
+class PublicShortcutSummary(_ImmutableContract):
+    """Non-sensitive active shortcut info exposed on /home quick-launch cards."""
+
+    slug: str
+    label: str
+    description: str | None = None
+    target_url: str
+    is_system_default: bool = False
+
+
+class ServerDiscoveryInfoResponse(_ImmutableContract):
+    """Zero-IP discovery metadata, mDNS names, CA availability, and shortcuts for /home."""
+
+    station_code: str
+    version: str
+    air_gapped_mode: bool = True
+    mdns_hostnames: list[str] = Field(default_factory=list)
+    lan_ipv4_addresses: list[str] = Field(default_factory=list)
+    http_port: int = 80
+    https_port: int = 443
+    ca_cert_available: bool = False
+    breathcapsule_apk_available: bool = False
+    shortcuts: list[PublicShortcutSummary] = Field(default_factory=list)
+    server_time_ist: datetime
+
+
+class SystemLogEntryItem(_ImmutableContract):
+    """Sanitized structured log entry surfaced on /logs once operator is authenticated."""
+
+    seq: int
+    timestamp: str
+    level: str
+    logger: str
+    event: str
+    source: str
+    fields: dict[str, Any] = Field(default_factory=dict)
+
+
+class SystemLogsPageResponse(_ImmutableContract):
+    """Authenticated combined Core/Edge/journald sanitized system log response."""
+
+    source: str
+    entries: list[SystemLogEntryItem] = Field(default_factory=list)
+    total_buffered: int = 0
+    journal_included: bool = False
+
+
+class EdgeWorkstationSetupProfileRequest(_ImmutableContract):
+    """Guided /home workstation setup payload persisted locally on afs-edge-agent."""
+
+    workstation_code: str = Field(min_length=2, max_length=64)
+    assigned_gate_id: str = Field(min_length=2, max_length=64)
+    ba_gate_id: str | None = Field(default=None, max_length=64)
+    ba_device_serials: list[str] = Field(default_factory=list)
+    core_server_url: str | None = Field(default=None, max_length=256)
+
+    @field_validator("workstation_code", "assigned_gate_id")
+    @classmethod
+    def _validate_upper_code(cls, value: str, info: Any) -> str:
+        cleaned = _normalize_required_text(value, str(info.field_name)).upper()
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name))
+
+    @field_validator("ba_gate_id")
+    @classmethod
+    def _validate_ba_gate(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "ba_gate_id")
+        return _assert_dpdp_safe_str(cleaned.upper(), "ba_gate_id") if cleaned else None
+
+    @field_validator("core_server_url")
+    @classmethod
+    def _validate_core_url(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "core_server_url")
+        if cleaned is None:
+            return None
+        validated = validate_local_only_target_url(cleaned)
+        if validated.startswith("/"):
+            raise ValueError("core_server_url must include http:// or https:// local LAN address")
+        return validated.rstrip("/")
+
+
+class EdgeWorkstationSetupProfileResponse(_ImmutableContract):
+    """Confirmed local workstation configuration active on afs-edge-agent."""
+
+    workstation_code: str
+    assigned_gate_id: str
+    ba_gate_id: str
+    ba_device_serials: list[str] = Field(default_factory=list)
+    core_server_url: str
+    discovered_core_url: str | None = None

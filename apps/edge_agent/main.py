@@ -26,11 +26,11 @@ from fastapi import (
     status,
 )
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse
+from fastapi.responses import FileResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from fastapi.staticfiles import StaticFiles
 
-from core_server.logging_guard import configure_logging
+from core_server.logging_guard import configure_logging, get_buffered_system_logs
 from core_server.security.auth_rbac import (
     AuthenticationError,
     KioskDisplayPrincipal,
@@ -43,6 +43,7 @@ from core_server.security.crypto_vault import CryptoVault
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.vehicle_service import InvalidPlateFormatError
 from edge_agent.config import EdgeSettings, get_edge_settings
+from edge_agent.core_discovery import CoreServerResolver
 from edge_agent.edge_store import EdgeStore
 from edge_agent.hardware.adb_ba_adapter import (
     AdbBreathalyzerReading,
@@ -89,6 +90,8 @@ from shared_contracts.schemas import (
     EdgeAnprIngestResponse,
     EdgeHardwareCapabilitiesResponse,
     EdgeHardwareLiveEvent,
+    EdgeWorkstationSetupProfileRequest,
+    EdgeWorkstationSetupProfileResponse,
     GateWallLiveEvent,
     GateWallStateSnapshotResponse,
     LocalQrDecodeRequest,
@@ -97,6 +100,8 @@ from shared_contracts.schemas import (
     ManualCheckoutResponse,
     RecentFrtPunchesResponse,
     RecentFrtPunchItem,
+    SystemLogEntryItem,
+    SystemLogsPageResponse,
     VisitorPassCheckoutRequest,
     VisitorPassEdgeCacheItem,
     WorkstationBaConfigResponse,
@@ -214,6 +219,10 @@ def _get_ba_bridge_state(request: Request) -> dict[str, Any]:
 
 def _get_hw_bus(request: Request) -> EdgeHardwareEventBus:
     return cast(EdgeHardwareEventBus, request.app.state.hardware_event_bus)
+
+
+def _get_core_resolver(request: Request) -> CoreServerResolver:
+    return cast(CoreServerResolver, request.app.state.core_resolver)
 
 
 def _require_local_adb_loopback(
@@ -740,17 +749,20 @@ def create_edge_app(
         command_timeout_sec=resolved_settings.ADB_COMMAND_TIMEOUT_SEC,
         runner=adb_runner,
     )
+    core_resolver = CoreServerResolver(settings=resolved_settings, store=edge_store)
     sync_worker = EdgeSyncWorker(
         settings=resolved_settings,
         store=edge_store,
         http_client=sync_client,
         adb_ba_adapter=adb_ba_adapter,
         hardware_event_bus=hardware_event_bus,
+        core_resolver=core_resolver,
     )
     upstream_bridge = UpstreamBridge(
         settings=resolved_settings,
         store=edge_store,
         sync_worker=sync_worker,
+        core_resolver=core_resolver,
     )
 
     async def _publish_serial_qr(decoded: LocalQrDecodeResponse) -> None:
@@ -783,6 +795,14 @@ def create_edge_app(
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
         await edge_store.initialize()
+        await core_resolver.load_persisted()
+        if (
+            resolved_settings.AUTO_DISCOVER_CORE_SERVER
+            and resolved_settings.APP_ENV != "test"
+            and sync_client is None
+        ):
+            with suppress(Exception):
+                await core_resolver.discover_and_update()
         if resolved_settings.ENABLE_BACKGROUND_SYNC_LOOP or resolved_settings.START_BACKGROUND_SYNC:
             sync_worker.start_background_loop()
         qr_adapter.start_serial_listener()
@@ -795,6 +815,8 @@ def create_edge_app(
     application = FastAPI(
         title="AFS Sulur — Autonomous Workstation Edge Agent",
         version=resolved_settings.APP_VERSION,
+        docs_url="/api/docs",
+        redoc_url="/api/redoc",
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings
@@ -804,6 +826,7 @@ def create_edge_app(
     application.state.live_event_bus = live_event_bus
     application.state.hardware_event_bus = hardware_event_bus
     application.state.island_evaluator = island_evaluator
+    application.state.core_resolver = core_resolver
     application.state.sync_worker = sync_worker
     application.state.upstream_bridge = upstream_bridge
     application.state.qr_adapter = qr_adapter
@@ -2687,6 +2710,11 @@ def create_edge_app(
         @application.get("/", include_in_schema=False)
         @application.get("/login", include_in_schema=False)
         @application.get("/app", include_in_schema=False)
+        @application.get("/home", include_in_schema=False)
+        @application.get("/setup", include_in_schema=False)
+        @application.get("/docs", include_in_schema=False)
+        @application.get("/help", include_in_schema=False)
+        @application.get("/logs", include_in_schema=False)
         async def serve_edge_spa_root() -> FileResponse:
             return FileResponse(index_html, media_type="text/html; charset=utf-8")
 
@@ -2699,6 +2727,120 @@ def create_edge_app(
         async def serve_edge_spa_wall(gate_id: str) -> FileResponse:
             del gate_id
             return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+    @application.get("/api/v1/edge/system-logs", response_model=SystemLogsPageResponse)
+    async def list_edge_system_logs(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        level: str | None = None,
+        search: str | None = None,
+        limit: Annotated[int, Query(ge=1, le=500)] = 150,
+    ) -> SystemLogsPageResponse:
+        """Return DPDP-scrubbed workstation edge_agent runtime logs (auth required)."""
+        if principal.role is SystemRole.DATA_FEEDER:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="System logs require Gate Sentry, Authorizer, Command, or Admin role",
+            )
+        raw_entries, total_buffered = get_buffered_system_logs(
+            level=level,
+            search=search,
+            limit=limit,
+        )
+        entries = [SystemLogEntryItem(**item) for item in raw_entries]
+        return SystemLogsPageResponse(
+            source="edge_agent",
+            entries=entries,
+            total_buffered=total_buffered,
+            journal_included=False,
+        )
+
+    @application.get(
+        "/api/v1/edge/setup/profile",
+        response_model=EdgeWorkstationSetupProfileResponse,
+    )
+    async def get_edge_setup_profile(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        cfg: Annotated[EdgeSettings, Depends(_get_settings)],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        resolver: Annotated[CoreServerResolver, Depends(_get_core_resolver)],
+    ) -> EdgeWorkstationSetupProfileResponse:
+        """Return effective workstation identity, assigned gate, BA filter, and Core URL."""
+        del principal
+        wks_code = await store_dep.get_effective_workstation_code(cfg.WORKSTATION_CODE)
+        gate_id = await store_dep.get_effective_assigned_gate(cfg.ASSIGNED_GATE_ID)
+        ba_gate_id, _, ba_serials, _ = await sync_dep.get_ba_settings()
+        return EdgeWorkstationSetupProfileResponse(
+            workstation_code=wks_code,
+            assigned_gate_id=gate_id,
+            ba_gate_id=ba_gate_id,
+            ba_device_serials=ba_serials,
+            core_server_url=resolver.active_url,
+            discovered_core_url=resolver.discovered_url,
+        )
+
+    @application.put(
+        "/api/v1/edge/setup/profile",
+        response_model=EdgeWorkstationSetupProfileResponse,
+    )
+    async def update_edge_setup_profile(
+        payload: EdgeWorkstationSetupProfileRequest,
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(
+                _require_edge_operator(
+                    SystemRole.MASTER_ADMIN,
+                    SystemRole.PASS_AUTHORIZER,
+                    SystemRole.GATE_SENTRY,
+                )
+            ),
+        ],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+        sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
+        resolver: Annotated[CoreServerResolver, Depends(_get_core_resolver)],
+    ) -> EdgeWorkstationSetupProfileResponse:
+        """Persist /home guided workstation setup locally (code, gate, FRTs, Core URL)."""
+        del principal
+        wks_code = await store_dep.set_effective_workstation_code(payload.workstation_code)
+        gate_id = await store_dep.set_effective_assigned_gate(payload.assigned_gate_id)
+        ba_gate = payload.ba_gate_id or gate_id
+        next_ba_gate, _, next_serials, _ = await sync_dep.set_ba_settings(
+            gate_id=ba_gate,
+            device_serials=payload.ba_device_serials,
+        )
+        if payload.core_server_url is not None:
+            await resolver.set_manual_url(payload.core_server_url)
+        return EdgeWorkstationSetupProfileResponse(
+            workstation_code=wks_code,
+            assigned_gate_id=gate_id,
+            ba_gate_id=next_ba_gate,
+            ba_device_serials=next_serials,
+            core_server_url=resolver.active_url,
+            discovered_core_url=resolver.discovered_url,
+        )
+
+    @application.get("/{shortcut_slug}", include_in_schema=False)
+    async def resolve_edge_navigation_shortcut(
+        shortcut_slug: str,
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+    ) -> RedirectResponse:
+        target = await store_dep.resolve_cached_shortcut(shortcut_slug)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shortcut '/{shortcut_slug}' not found",
+            )
+        return RedirectResponse(
+            url=target,
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return application
 

@@ -3,10 +3,12 @@
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
+from typing import Annotated
 
-from fastapi import FastAPI, Request, Response
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI, HTTPException, Request, Response, status
+from fastapi.responses import FileResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.api.access_windows import router as access_windows_router
 from core_server.api.adms_admin import router as adms_admin_router
@@ -26,12 +28,13 @@ from core_server.api.operators import router as operators_router
 from core_server.api.pass_cards import router as pass_cards_router
 from core_server.api.policies import router as policies_router
 from core_server.api.search import router as search_router
+from core_server.api.shortcuts import router as shortcuts_router
 from core_server.api.system_updates import router as system_updates_router
 from core_server.api.vehicles import router as vehicles_router
 from core_server.api.visitors import router as visitors_router
 from core_server.api.ws_live import router as ws_live_router
 from core_server.config import Settings, get_settings
-from core_server.db import InfraManager
+from core_server.db import InfraManager, get_db_session
 from core_server.logging_guard import configure_logging
 from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import TokenService
@@ -49,12 +52,14 @@ from core_server.services.form_template_service import FormTemplateService
 from core_server.services.ha_backup_service import HaBackupService
 from core_server.services.identity_document_service import IdentityDocumentService
 from core_server.services.identity_service import IdentityService
+from core_server.services.lan_discovery import LanDiscoveryResponder
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.pass_card_service import PassCardService
 from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.sbom_compliance_service import SbomComplianceService
 from core_server.services.search_service import SearchService
+from core_server.services.shortcut_service import ShortcutService
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.usb_update_service import UsbUpdateService
 from core_server.services.vehicle_service import VehicleService
@@ -182,6 +187,8 @@ def create_app(
     )
     pass_card_service = PassCardService(audit_service=audit_service)
     search_service = SearchService(form_service=form_template_service)
+    shortcut_service = ShortcutService(audit_service=audit_service)
+    lan_discovery_responder = LanDiscoveryResponder(resolved_settings)
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -213,18 +220,25 @@ def create_app(
         application.state.sbom_compliance_service = sbom_compliance_service
         application.state.pass_card_service = pass_card_service
         application.state.search_service = search_service
+        application.state.shortcut_service = shortcut_service
+        application.state.lan_discovery_responder = lan_discovery_responder
         if resolved_settings.AUTO_BOOT_RECONCILE:
             async with resolved_infra.session_factory() as boot_session:
                 await boot_reconciler.run_cold_boot_reconciliation(boot_session)
+        if resolved_settings.LAN_DISCOVERY_ENABLED and resolved_settings.APP_ENV != "test":
+            await lan_discovery_responder.start()
         try:
             yield
         finally:
+            await lan_discovery_responder.stop()
             if owns_infra:
                 await resolved_infra.close()
 
     application = FastAPI(
         title="AFS Sulur — Trident Access Management Core Server",
         version=resolved_settings.APP_VERSION,
+        docs_url="/api/docs",
+        redoc_url="/api/redoc",
         lifespan=lifespan,
     )
     application.state.settings = resolved_settings
@@ -255,6 +269,8 @@ def create_app(
     application.state.sbom_compliance_service = sbom_compliance_service
     application.state.pass_card_service = pass_card_service
     application.state.search_service = search_service
+    application.state.shortcut_service = shortcut_service
+    application.state.lan_discovery_responder = lan_discovery_responder
 
     _ui_csp = (
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; "
@@ -297,6 +313,7 @@ def create_app(
     application.include_router(forms_router)
     application.include_router(pass_cards_router)
     application.include_router(search_router)
+    application.include_router(shortcuts_router)
     application.include_router(edge_sync_router)
     application.include_router(ha_cluster_router)
     application.include_router(system_updates_router)
@@ -350,6 +367,11 @@ def create_app(
         @application.get("/", include_in_schema=False)
         @application.get("/login", include_in_schema=False)
         @application.get("/app", include_in_schema=False)
+        @application.get("/home", include_in_schema=False)
+        @application.get("/setup", include_in_schema=False)
+        @application.get("/docs", include_in_schema=False)
+        @application.get("/help", include_in_schema=False)
+        @application.get("/logs", include_in_schema=False)
         async def serve_spa_root() -> FileResponse:
             return FileResponse(index_html, media_type="text/html; charset=utf-8")
 
@@ -362,6 +384,23 @@ def create_app(
         async def serve_spa_wall(gate_id: str) -> FileResponse:
             del gate_id
             return FileResponse(index_html, media_type="text/html; charset=utf-8")
+
+    @application.get("/{shortcut_slug}", include_in_schema=False)
+    async def resolve_navigation_shortcut(
+        shortcut_slug: str,
+        session: Annotated[AsyncSession, Depends(get_db_session)],
+    ) -> RedirectResponse:
+        target = await shortcut_service.resolve_active_target(session, shortcut_slug)
+        if target is None:
+            raise HTTPException(
+                status_code=status.HTTP_404_NOT_FOUND,
+                detail=f"Shortcut '/{shortcut_slug}' not found",
+            )
+        return RedirectResponse(
+            url=target,
+            status_code=status.HTTP_307_TEMPORARY_REDIRECT,
+            headers={"Cache-Control": "no-store"},
+        )
 
     return application
 

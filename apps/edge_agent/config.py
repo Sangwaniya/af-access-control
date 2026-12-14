@@ -41,6 +41,12 @@ class EdgeSettings(BaseSettings):
     RELEASE_ED25519_PUBKEY_B64: str | None = None
     BACKUP_RETENTION_DAYS: int = Field(default=200, ge=185, le=3650)
     CORE_SERVER_URL: str = "http://127.0.0.1:8000"
+    AUTO_DISCOVER_CORE_SERVER: bool = True
+    LAN_DISCOVERY_PORT: int = Field(default=43430, ge=1024, le=65535)
+    MDNS_CANDIDATE_HOSTS: list[str] = Field(
+        default_factory=lambda: ["trident.local", "biometric.local", "afs-sulur.local"]
+    )
+    CADDY_UPSTREAM_FILE_PATH: str | None = None
     EDGE_NODE_TOKEN: str = ""
     WORKSTATION_MAC_ADDRESS: str | None = None
     TIMEZONE: str = "Asia/Kolkata"

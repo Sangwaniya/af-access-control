@@ -52,6 +52,7 @@ from shared_contracts.schemas import (
 )
 
 if TYPE_CHECKING:
+    from edge_agent.core_discovery import CoreServerResolver
     from edge_agent.hardware.adb_ba_adapter import WorkstationAdbBreathalyzerAdapter
     from edge_agent.main import EdgeHardwareEventBus
 
@@ -197,12 +198,14 @@ class EdgeSyncWorker:
         http_client: httpx.AsyncClient | None = None,
         adb_ba_adapter: WorkstationAdbBreathalyzerAdapter | None = None,
         hardware_event_bus: EdgeHardwareEventBus | None = None,
+        core_resolver: CoreServerResolver | None = None,
     ) -> None:
         self._settings = settings
         self._store = store
         self._http_client = http_client
         self._adb_ba_adapter = adb_ba_adapter
         self._hw_bus = hardware_event_bus
+        self._core_resolver = core_resolver
         self._armed_ba_active = False
         self._armed_session: dict[str, Any] | None = None
         self._active_ba_gate_id: str | None = None
@@ -500,6 +503,11 @@ class EdgeSyncWorker:
             has_more=has_more,
         )
 
+    def _active_core_url(self) -> str:
+        if self._core_resolver is not None:
+            return self._core_resolver.active_url
+        return self._settings.CORE_SERVER_URL
+
     async def _fetch_core_recent_punches(
         self,
         *,
@@ -512,7 +520,7 @@ class EdgeSyncWorker:
     ) -> RecentFrtPunchesResponse | None:
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(
-            base_url=self._settings.CORE_SERVER_URL,
+            base_url=self._active_core_url(),
             timeout=self._settings.HTTP_TIMEOUT_SEC,
         )
         try:
@@ -1188,7 +1196,7 @@ class EdgeSyncWorker:
             active_client = client or self._http_client
             if active_client is None:
                 active_client = httpx.AsyncClient(
-                    base_url=self._settings.CORE_SERVER_URL,
+                    base_url=self._active_core_url(),
                     timeout=self._settings.HTTP_TIMEOUT_SEC,
                 )
 
@@ -1240,6 +1248,15 @@ class EdgeSyncWorker:
                 )
             except (httpx.RequestError, httpx.HTTPStatusError) as exc:
                 await self._sync_ba_usb_roster(adb_health)
+                if (
+                    isinstance(exc, httpx.RequestError)
+                    and owns_client
+                    and self._core_resolver is not None
+                    and self._settings.AUTO_DISCOVER_CORE_SERVER
+                    and self._settings.APP_ENV != "test"
+                ):
+                    with suppress(Exception):
+                        await self._core_resolver.discover_and_update()
                 is_server_or_transport = isinstance(exc, httpx.RequestError) or (
                     isinstance(exc, httpx.HTTPStatusError) and exc.response.status_code >= 500
                 )

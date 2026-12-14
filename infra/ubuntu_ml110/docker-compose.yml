@@ -70,13 +70,17 @@ services:
       ACTIVE_KEY_ID: ${ACTIVE_KEY_ID:-k1}
       MASTER_ENCRYPTION_KEY_B64: ${MASTER_ENCRYPTION_KEY_B64:?Set MASTER_ENCRYPTION_KEY_B64}
       AUTH_TOKEN_SECRET: ${AUTH_TOKEN_SECRET:?Set AUTH_TOKEN_SECRET}
+      RELEASE_STAGING_DIR: /var/lib/afs-sulur/releases
+      LOCAL_CA_CERT_PATH: /data/caddy/caddy/pki/authorities/local/root.crt
       TZ: Asia/Kolkata
     expose:
       - "8000"
     ports:
       - "127.0.0.1:8000:8000"
+      - "43430:43430/udp"
     volumes:
       - afs_backup_vault:/var/lib/afs-sulur/backup-vault
+      - afs_caddy_data:/data/caddy:ro
     command: ["uvicorn", "core_server.main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
       test:

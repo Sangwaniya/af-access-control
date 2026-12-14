@@ -49,11 +49,14 @@ import { GateTvWallScreen } from "./pages/GateTvWallScreen";
 import { LoginScreen } from "./pages/LoginScreen";
 import { PassCardStudioTab } from "./pages/PassCardStudioTab";
 import { PolicyAndRuleStudioTab } from "./pages/PolicyAndRuleStudioTab";
+import { StationDocsPage } from "./pages/StationDocsPage";
+import { StationLogsPage } from "./pages/StationLogsPage";
 import { SystemHaAndUpgradeTab } from "./pages/SystemHaAndUpgradeTab";
 import { UniversalSearchTab } from "./pages/UniversalSearchTab";
 import { UsersAndRolesTab } from "./pages/UsersAndRolesTab";
 import { VehicleComplianceTab } from "./pages/VehicleComplianceTab";
 import { VisitorRfidAndBaTab } from "./pages/VisitorRfidAndBaTab";
+import { WorkstationHomePage } from "./pages/WorkstationHomePage";
 
 export type AppTabId =
   | "command"
@@ -72,6 +75,9 @@ export type AppTabId =
 
 type ParsedRoute =
   | { kind: "WALL"; gateId: string; kioskTokenFromUrl: string | null }
+  | { kind: "HOME" }
+  | { kind: "DOCS" }
+  | { kind: "LOGS" }
   | { kind: "LOGIN" }
   | { kind: "APP"; tab: AppTabId };
 
@@ -85,6 +91,15 @@ function parseRoute(pathname: string, search: string): ParsedRoute {
       gateId: decodeURIComponent(wallMatch[1]).toUpperCase(),
       kioskTokenFromUrl: qp.get("kiosk_token") || qp.get("token"),
     };
+  }
+  if (cleanPath === "/home" || cleanPath === "/setup") {
+    return { kind: "HOME" };
+  }
+  if (cleanPath === "/docs" || cleanPath === "/help") {
+    return { kind: "DOCS" };
+  }
+  if (cleanPath === "/logs") {
+    return { kind: "LOGS" };
   }
   if (cleanPath === "/login") {
     return { kind: "LOGIN" };
@@ -427,6 +442,9 @@ export function App() {
 
   function handleLoginSuccess(loginData: OperatorLoginResponse) {
     setToken(loginData.access_token);
+    if (route.kind === "HOME" || route.kind === "LOGS" || route.kind === "DOCS") {
+      return;
+    }
     navigateTo("/app/command");
   }
 
@@ -508,6 +526,35 @@ export function App() {
     );
   }
 
+  if (route.kind === "HOME") {
+    return (
+      <ConsoleProviders mode={colorMode}>
+        <WorkstationHomePage
+          me={me}
+          token={token}
+          onLoginSuccess={handleLoginSuccess}
+          onLogout={handleLogout}
+          onNavigatePath={navigateTo}
+          colorMode={colorMode}
+          onToggleColorMode={handleToggleColorMode}
+        />
+      </ConsoleProviders>
+    );
+  }
+
+  if (route.kind === "DOCS") {
+    return (
+      <ConsoleProviders mode={colorMode}>
+        <StationDocsPage
+          isAuthenticated={Boolean(token && me)}
+          onNavigatePath={navigateTo}
+          colorMode={colorMode}
+          onToggleColorMode={handleToggleColorMode}
+        />
+      </ConsoleProviders>
+    );
+  }
+
   if (!token || route.kind === "LOGIN") {
     return (
       <ConsoleProviders mode={colorMode}>
@@ -515,6 +562,11 @@ export function App() {
           onLoginSuccess={handleLoginSuccess}
           colorMode={colorMode}
           onToggleColorMode={handleToggleColorMode}
+          redirectNotice={
+            route.kind === "LOGS"
+              ? "Sign in with an authorized account to open Station Audit & Live System Logs (/logs)."
+              : undefined
+          }
         />
       </ConsoleProviders>
     );
@@ -571,6 +623,21 @@ export function App() {
     );
   }
 
+  if (route.kind === "LOGS") {
+    return (
+      <ConsoleProviders mode={colorMode}>
+        <StationLogsPage
+          me={me}
+          token={token}
+          onNavigatePath={navigateTo}
+          onLogout={handleLogout}
+          colorMode={colorMode}
+          onToggleColorMode={handleToggleColorMode}
+        />
+      </ConsoleProviders>
+    );
+  }
+
   const permittedTabs = getPermittedTabs(me);
   const requestedTab: AppTabId =
     route.kind === "APP" ? route.tab : "command";
@@ -598,6 +665,7 @@ export function App() {
         permittedTabs={permittedTabs}
         activeTab={effectiveTab}
         onNavigateTab={(tab) => navigateTo(`/app/${tab}`)}
+        onNavigatePath={navigateTo}
         onInspectEntity={setInspectedEntity}
         onLogout={handleLogout}
         colorMode={colorMode}

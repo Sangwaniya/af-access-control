@@ -24,6 +24,7 @@ from core_server.models.identity import (
     SchoolStudentGuardianLink,
 )
 from core_server.models.identity_document import IdentityDocument
+from core_server.models.navigation_shortcut import NavigationShortcut
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.models.pass_card_template import PassCardTemplate, StationUnitEntry
@@ -71,6 +72,7 @@ __all__ = [
     "IdentityGatePermission",
     "IdentityProfile",
     "IdentitySponsorLink",
+    "NavigationShortcut",
     "OperatorBiometricCredential",
     "PassCardTemplate",
     "PendingAdmsDevice",

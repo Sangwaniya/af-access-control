@@ -20,6 +20,7 @@ from shared_contracts.schemas import (
 )
 
 if TYPE_CHECKING:
+    from edge_agent.core_discovery import CoreServerResolver
     from edge_agent.sync_worker import EdgeSyncWorker
 
 _logger = structlog.get_logger(__name__)
@@ -45,12 +46,14 @@ class UpstreamBridge:
         store: EdgeStore,
         sync_worker: EdgeSyncWorker | None = None,
         http_client: httpx.AsyncClient | None = None,
+        core_resolver: CoreServerResolver | None = None,
         push_timeout_sec: float = 2.5,
     ) -> None:
         self._settings = settings
         self._store = store
         self._sync_worker = sync_worker
         self._http_client = http_client
+        self._core_resolver = core_resolver
         self._push_timeout_sec = push_timeout_sec
 
     def set_http_client(self, client: httpx.AsyncClient | None) -> None:
@@ -67,9 +70,14 @@ class UpstreamBridge:
             return (self._http_client, False)
         if self._sync_worker is not None and self._sync_worker.http_client is not None:
             return (self._sync_worker.http_client, False)
+        base_url = (
+            self._core_resolver.active_url
+            if self._core_resolver is not None
+            else self._settings.CORE_SERVER_URL
+        )
         return (
             httpx.AsyncClient(
-                base_url=self._settings.CORE_SERVER_URL,
+                base_url=base_url,
                 timeout=self._push_timeout_sec,
             ),
             True,

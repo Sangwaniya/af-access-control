@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("SetupAll", "SetupServer", "UpdateSoftware", "UpdateServer", "BuildUsbUpdate", "InstallDesktopApp", "Status")]
+    [ValidateSet("SetupAll", "SetupServer", "UpdateSoftware", "UpdateServer", "BuildUsbUpdate", "InstallDesktopApp", "InstallShortcuts", "Status")]
     [string]$Action = "SetupAll",
     [string]$ServerUser = "afs-admin",
     [string]$WorkstationUser = "pc2",
@@ -62,7 +62,7 @@ if ($Action -eq "BuildUsbUpdate") {
     exit 0
 }
 
-if ($Action -eq "InstallDesktopApp") {
+if ($Action -eq "InstallDesktopApp" -or $Action -eq "InstallShortcuts") {
     Write-Host "==> [Laptop] Fetching Trident LAN HTTPS Root CA from $ServerUser@$SshServerIp..." -ForegroundColor Cyan
     $CertScript = @"
 curl -sk https://localhost >/dev/null 2>&1 || true
@@ -81,11 +81,23 @@ cat "`$CA_PATH"
     $IsAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $CertStore = if ($IsAdmin) { "Cert:\LocalMachine\Root" } else { "Cert:\CurrentUser\Root" }
     Import-Certificate -FilePath $CertOut -CertStoreLocation $CertStore | Out-Null
+
+    $Desktop = [Environment]::GetFolderPath("Desktop")
+    $ZeroIpLinks = @(
+        @{ Name = "Trident Biometric.url"; Path = "/biometric" },
+        @{ Name = "Trident Workstation Home.url"; Path = "/home" },
+        @{ Name = "Trident Docs.url"; Path = "/docs" },
+        @{ Name = "Trident Logs.url"; Path = "/logs" }
+    )
+    foreach ($lnk in $ZeroIpLinks) {
+        "[InternetShortcut]`r`nURL=https://trident.local$($lnk.Path)`r`n" | Set-Content -Path (Join-Path $Desktop $lnk.Name) -Encoding ascii
+    }
     Write-Host "======================================================================" -ForegroundColor Green
-    Write-Host " TRIDENT DESKTOP PWA CA TRUSTED ON THIS LAPTOP!" -ForegroundColor Green
-    Write-Host "  Open https://${ServerIp}/login in Chrome or Edge." -ForegroundColor Yellow
-    Write-Host "  Click the Install icon inside Chrome/Edge's search bar" -ForegroundColor Yellow
-    Write-Host "  to install Trident Access as a desktop app with live camera support." -ForegroundColor Yellow
+    Write-Host " TRIDENT DESKTOP PWA CA & ZERO-IP SHORTCUTS INSTALLED!" -ForegroundColor Green
+    Write-Host "  - Zero-IP Dashboard  : https://trident.local/biometric" -ForegroundColor Yellow
+    Write-Host "  - Workstation Setup  : https://trident.local/home  (PWA + Gate/FRT Wizard)" -ForegroundColor Yellow
+    Write-Host "  - Station Docs/Logs  : https://trident.local/docs  |  https://trident.local/logs" -ForegroundColor Yellow
+    Write-Host "  - Fallback Direct IP : https://${ServerIp}/home" -ForegroundColor Cyan
     Write-Host "======================================================================" -ForegroundColor Green
     exit 0
 }
@@ -130,7 +142,9 @@ NET_EOF
 fi
 
 apt-get -o DPkg::Lock::Timeout=120 update -y
-apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg git make jq tar zstd build-essential pkg-config libpq-dev libssl-dev libffi-dev python3 python3-venv python3-pip python3-dev postgresql-client caddy chrony
+apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl gnupg git make jq tar zstd build-essential pkg-config libpq-dev libssl-dev libffi-dev python3 python3-venv python3-pip python3-dev postgresql-client caddy chrony avahi-daemon avahi-utils
+hostnamectl set-hostname trident || true
+systemctl enable --now avahi-daemon || true
 
 if ! command -v docker >/dev/null 2>&1; then
   install -m 0755 -d /etc/apt/keyrings
@@ -184,14 +198,20 @@ docker exec afs-postgres psql -U afs_core -d afs_sulur -c "CREATE EXTENSION IF N
 cat << CADDY_EOF > /etc/caddy/Caddyfile
 {
     auto_https disable_redirects
+    on_demand_tls {
+        interval 2m
+        burst 20
+    }
 }
 
 :80, :88 {
     reverse_proxy 127.0.0.1:8000
 }
 
-https://${ServerIp}, https://192.168.10.10, https://localhost {
-    tls internal
+https://:443 {
+    tls internal {
+        on_demand
+    }
     reverse_proxy 127.0.0.1:8000
 }
 CADDY_EOF
@@ -201,9 +221,18 @@ if command -v ufw >/dev/null 2>&1 && ufw status | grep -q "Status: active"; then
   ufw allow 88/tcp >/dev/null || true
   ufw allow 443/tcp >/dev/null || true
   ufw allow 8000/tcp >/dev/null || true
+  ufw allow 5353/udp >/dev/null || true
+  ufw allow 43430/udp >/dev/null || true
 fi
 systemctl enable --now caddy
 systemctl reload caddy || systemctl restart caddy
+curl -sk https://localhost >/dev/null 2>&1 || true
+CA_PATH=`$(find /var/lib/caddy /root/.local /etc/caddy -name "root.crt" 2>/dev/null | head -n1)
+if [ -n "`$CA_PATH" ]; then
+  cp -f "`$CA_PATH" /etc/afs-sulur/afs-caddy-root.crt
+  chmod 644 /etc/afs-sulur/afs-caddy-root.crt
+  grep -q '^LOCAL_CA_CERT_PATH=' /etc/afs-sulur/secrets.env || echo 'LOCAL_CA_CERT_PATH=/etc/afs-sulur/afs-caddy-root.crt' >> /etc/afs-sulur/secrets.env
+fi
 
 cat << 'CHRONY_EOF' > /etc/chrony/conf.d/afs-sulur-airgap.conf
 local stratum 10
@@ -295,14 +324,20 @@ if command -v caddy >/dev/null 2>&1; then
 cat << CADDY_EOF > /etc/caddy/Caddyfile
 {
     auto_https disable_redirects
+    on_demand_tls {
+        interval 2m
+        burst 20
+    }
 }
 
 :80, :88 {
     reverse_proxy 127.0.0.1:8000
 }
 
-https://${ServerIp}, https://192.168.10.10, https://localhost {
-    tls internal
+https://:443 {
+    tls internal {
+        on_demand
+    }
     reverse_proxy 127.0.0.1:8000
 }
 CADDY_EOF
@@ -312,9 +347,18 @@ caddy validate --config /etc/caddy/Caddyfile
     ufw allow 88/tcp >/dev/null || true
     ufw allow 443/tcp >/dev/null || true
     ufw allow 8000/tcp >/dev/null || true
+    ufw allow 5353/udp >/dev/null || true
+    ufw allow 43430/udp >/dev/null || true
   fi
   systemctl enable --now caddy || true
   systemctl reload caddy || systemctl restart caddy
+  curl -sk https://localhost >/dev/null 2>&1 || true
+  CA_PATH=`$(find /var/lib/caddy /root/.local /etc/caddy -name "root.crt" 2>/dev/null | head -n1)
+  if [ -n "`$CA_PATH" ]; then
+    cp -f "`$CA_PATH" /etc/afs-sulur/afs-caddy-root.crt
+    chmod 644 /etc/afs-sulur/afs-caddy-root.crt
+    grep -q '^LOCAL_CA_CERT_PATH=' /etc/afs-sulur/secrets.env || echo 'LOCAL_CA_CERT_PATH=/etc/afs-sulur/afs-caddy-root.crt' >> /etc/afs-sulur/secrets.env
+  fi
 fi
 
 for i in {1..20}; do curl -fsS http://127.0.0.1:8000/api/v1/system/health >/dev/null && break; sleep 1; done
@@ -483,16 +527,21 @@ if systemctl is-active --quiet NetworkManager; then
 fi
 
 apt-get -o DPkg::Lock::Timeout=120 update -y
-apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl jq tar zstd python3 python3-venv python3-pip adb android-sdk-platform-tools-common caddy
+apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl jq tar zstd python3 python3-venv python3-pip adb android-sdk-platform-tools-common caddy avahi-daemon libnss-mdns
+systemctl enable --now avahi-daemon || true
 usermod -aG plugdev ${WorkstationUser} || true
 
 mkdir -p /opt/afs-sulur-edge /var/lib/afs-sulur-edge/mirrors /var/lib/afs-sulur-edge/releases /etc/afs-sulur
 chown -R ${WorkstationUser}:plugdev /var/lib/afs-sulur-edge
+printf 'reverse_proxy %s:8000\n' "${ServerIp}" > /etc/afs-sulur/caddy_core_upstream.caddy
+chown ${WorkstationUser}:plugdev /etc/afs-sulur/caddy_core_upstream.caddy
 cat << EDGE_EOF > /etc/afs-sulur/edge.env
 AFS_EDGE_WORKSTATION_CODE=WKS-G2-MAIN
 AFS_EDGE_ASSIGNED_GATE_ID=G2_MAIN
 AFS_EDGE_IS_HOT_STANDBY=true
 AFS_EDGE_CORE_SERVER_URL=http://${ServerIp}:8000
+AFS_EDGE_AUTO_DISCOVER_CORE_SERVER=true
+AFS_EDGE_CADDY_UPSTREAM_FILE_PATH=/etc/afs-sulur/caddy_core_upstream.caddy
 AFS_EDGE_EDGE_NODE_TOKEN=$($Pair.edge_token)
 AFS_EDGE_LOCAL_DB_PATH=/var/lib/afs-sulur-edge/edge_cache.sqlite3
 AFS_EDGE_HDD_BACKUP_MIRROR_DIR=/var/lib/afs-sulur-edge/mirrors
@@ -510,7 +559,7 @@ AFS_WALL_KIOSK_TOKEN=$($Pair.kiosk_token)
 EDGE_EOF
 chmod 600 /etc/afs-sulur/edge.env
 
-# Same-Origin Local Gateway (:8080): routes USB BA/QR/ANPR (/api/v1/edge/*) locally and UI/Core to ML110!
+# Same-Origin Local Gateway (:8080): routes USB BA/QR/ANPR (/api/v1/edge/*) locally and UI/Core to auto-discovered ML110!
 cat << WCADDY_EOF > /etc/caddy/Caddyfile
 :8080 {
     handle /api/v1/edge/* {
@@ -520,7 +569,7 @@ cat << WCADDY_EOF > /etc/caddy/Caddyfile
         reverse_proxy 127.0.0.1:8085
     }
     handle {
-        reverse_proxy ${ServerIp}:8000
+        import /etc/afs-sulur/caddy_core_upstream.caddy
     }
 }
 WCADDY_EOF
@@ -587,9 +636,12 @@ systemctl restart afs-edge-agent.service
 Write-Host ""
 Write-Host "======================================================================" -ForegroundColor Green
 Write-Host " AFS SULUR RIG LIVE! CONTROL URLS:" -ForegroundColor Green
-Write-Host "  - From Your Windows Laptop : https://${ServerIp}/login (PWA Desktop Install)" -ForegroundColor Yellow
-Write-Host "  - Fallback Direct HTTP     : http://${ServerIp}:8000/login" -ForegroundColor Yellow
-Write-Host "  - On Ubuntu Workstation    : http://127.0.0.1:8080/login (USB BA + QR enabled!)" -ForegroundColor Yellow
+Write-Host "  - Zero-IP Dashboard (mDNS) : https://trident.local/biometric" -ForegroundColor Yellow
+Write-Host "  - Workstation Setup & PWA  : https://trident.local/home" -ForegroundColor Yellow
+Write-Host "  - Docs & Help / Logs       : https://trident.local/docs  |  https://trident.local/logs" -ForegroundColor Yellow
+Write-Host "  - From Your Windows Laptop : https://${ServerIp}/home (PWA + Shortcuts)" -ForegroundColor Cyan
+Write-Host "  - Fallback Direct HTTP     : http://${ServerIp}:8000/home" -ForegroundColor Cyan
+Write-Host "  - On Ubuntu Workstation    : http://127.0.0.1:8080/home (USB BA + QR enabled!)" -ForegroundColor Yellow
 if ($Pair) {
     Write-Host "  - 55-Inch Gate TV Wall URL : http://127.0.0.1:8080/wall/G2_MAIN?kiosk_token=$($Pair.kiosk_token)" -ForegroundColor Cyan
 }

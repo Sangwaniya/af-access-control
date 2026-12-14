@@ -2,17 +2,23 @@ import type {
   CommandKpiBoxKey,
   CommandKpiDrilldownResponse,
   EdgeHardwareCapabilitiesResponse,
+  EdgeWorkstationSetupProfileRequest,
+  EdgeWorkstationSetupProfileResponse,
   IdentityDetailResponse,
   LivingInCutoffUpdateRequest,
   LivingInLeaveRequest,
   LivingInManualPresenceRequest,
   LivingInTrackerResponse,
+  NavigationShortcutResponse,
+  NavigationShortcutUpsertRequest,
   PassCardTemplateCreateRequest,
   PassCardTemplateResponse,
   PassCardTemplateUpdateRequest,
   RfidDailyResetResponse,
+  ServerDiscoveryInfoResponse,
   StationUnitCreateRequest,
   StationUnitResponse,
+  SystemLogsPageResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -573,5 +579,96 @@ export async function deletePassCardTemplate(
   return await apiRequest<{ template_key: string; deleted: boolean }>(
     `/api/v1/pass-cards/templates/${encodeURIComponent(templateKey)}`,
     { method: "DELETE", token }
+  );
+}
+
+export function buildLocalOriginUrl(host: string, path = "/"): string {
+  const protocol =
+    typeof window !== "undefined" && window.location?.protocol
+      ? window.location.protocol
+      : "https:";
+  const cleanHost = host.trim().replace(/^\/+|\/+$/g, "");
+  const cleanPath = path.startsWith("/") ? path : `/${path}`;
+  return `${protocol}//${cleanHost}${cleanPath}`;
+}
+
+export async function fetchDiscoveryInfo(): Promise<ServerDiscoveryInfoResponse> {
+  return await apiRequest<ServerDiscoveryInfoResponse>(
+    "/api/v1/system/discovery-info",
+    { token: null }
+  );
+}
+
+export async function listNavigationShortcuts(
+  token: string | null = getStoredOperatorToken()
+): Promise<NavigationShortcutResponse[]> {
+  return await apiRequest<NavigationShortcutResponse[]>("/api/v1/shortcuts", {
+    token,
+  });
+}
+
+export async function upsertNavigationShortcut(
+  body: NavigationShortcutUpsertRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<NavigationShortcutResponse> {
+  return await apiRequest<NavigationShortcutResponse>("/api/v1/shortcuts", {
+    method: "PUT",
+    body,
+    token,
+  });
+}
+
+export async function deleteNavigationShortcut(
+  slug: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<{ slug: string; deleted: boolean }> {
+  return await apiRequest<{ slug: string; deleted: boolean }>(
+    `/api/v1/shortcuts/${encodeURIComponent(slug)}`,
+    { method: "DELETE", token }
+  );
+}
+
+export async function fetchSystemLogs(
+  params?: { level?: string; search?: string; limit?: number; include_journal?: boolean },
+  token: string | null = getStoredOperatorToken()
+): Promise<SystemLogsPageResponse> {
+  return await apiRequest<SystemLogsPageResponse>("/api/v1/audit/system-logs", {
+    token,
+    params,
+  });
+}
+
+export async function fetchEdgeSystemLogs(
+  baseUrl: string,
+  params?: { level?: string; search?: string; limit?: number },
+  token: string | null = getStoredOperatorToken()
+): Promise<SystemLogsPageResponse> {
+  return await edgeHardwareRequest<SystemLogsPageResponse>(
+    baseUrl,
+    "/api/v1/edge/system-logs",
+    { token, params }
+  );
+}
+
+export async function fetchEdgeSetupProfile(
+  baseUrl: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<EdgeWorkstationSetupProfileResponse> {
+  return await edgeHardwareRequest<EdgeWorkstationSetupProfileResponse>(
+    baseUrl,
+    "/api/v1/edge/setup/profile",
+    { token }
+  );
+}
+
+export async function updateEdgeSetupProfile(
+  baseUrl: string,
+  body: EdgeWorkstationSetupProfileRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<EdgeWorkstationSetupProfileResponse> {
+  return await edgeHardwareRequest<EdgeWorkstationSetupProfileResponse>(
+    baseUrl,
+    "/api/v1/edge/setup/profile",
+    { method: "PUT", body, token }
   );
 }

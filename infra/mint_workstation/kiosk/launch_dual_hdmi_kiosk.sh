@@ -16,7 +16,7 @@ fi
 
 AFS_GATE_ID="${AFS_GATE_ID:?Set AFS_GATE_ID in /etc/afs-sulur/edge.env}"
 AFS_WALL_KIOSK_TOKEN="${AFS_WALL_KIOSK_TOKEN:?Set AFS_WALL_KIOSK_TOKEN in /etc/afs-sulur/edge.env}"
-AFS_CORE_HOST="${AFS_CORE_HOST:-10.43.0.10}"
+AFS_CORE_HOST="${AFS_CORE_HOST:-trident.local}"
 BROWSER_BIN="${AFS_KIOSK_BROWSER:-/usr/bin/chromium}"
 
 if [[ ! -x "${BROWSER_BIN}" ]] && command -v google-chrome >/dev/null 2>&1; then

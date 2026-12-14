@@ -2212,3 +2212,80 @@ export interface PassCardTemplateResponse {
   created_at: string;
   updated_at: string;
 }
+
+export interface NavigationShortcutResponse {
+  id: string;
+  slug: string;
+  label: string;
+  description: string | null;
+  target_url: string;
+  is_active: boolean;
+  is_system_default: boolean;
+  updated_by_service_no: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface NavigationShortcutUpsertRequest {
+  slug: string;
+  label: string;
+  description?: string | null;
+  target_url: string;
+  is_active?: boolean;
+}
+
+export interface PublicShortcutSummary {
+  slug: string;
+  label: string;
+  description: string | null;
+  target_url: string;
+  is_system_default: boolean;
+}
+
+export interface ServerDiscoveryInfoResponse {
+  station_code: string;
+  version: string;
+  air_gapped_mode: boolean;
+  mdns_hostnames: string[];
+  lan_ipv4_addresses: string[];
+  http_port: number;
+  https_port: number;
+  ca_cert_available: boolean;
+  breathcapsule_apk_available: boolean;
+  shortcuts: PublicShortcutSummary[];
+  server_time_ist: string;
+}
+
+export interface SystemLogEntryItem {
+  seq: number;
+  timestamp: string;
+  level: string;
+  logger: string;
+  event: string;
+  source: string;
+  fields: Record<string, unknown>;
+}
+
+export interface SystemLogsPageResponse {
+  source: string;
+  entries: SystemLogEntryItem[];
+  total_buffered: number;
+  journal_included: boolean;
+}
+
+export interface EdgeWorkstationSetupProfileRequest {
+  workstation_code: string;
+  assigned_gate_id: string;
+  ba_gate_id?: string | null;
+  ba_device_serials: string[];
+  core_server_url?: string | null;
+}
+
+export interface EdgeWorkstationSetupProfileResponse {
+  workstation_code: string;
+  assigned_gate_id: string;
+  ba_gate_id: string;
+  ba_device_serials: string[];
+  core_server_url: string;
+  discovered_core_url: string | null;
+}

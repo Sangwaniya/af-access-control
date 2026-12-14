@@ -17,6 +17,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core_server.logging_guard import scrub_sensitive_identifiers, scrub_value
 from core_server.models.device import DeviceRecord, GateAccessWindow
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.navigation_shortcut import NavigationShortcut
 from core_server.models.transaction import GateTransaction
 from core_server.models.vehicle import VehicleGateLog, VehicleRecord
 from core_server.models.visitor_rfid import (
@@ -68,6 +69,7 @@ from shared_contracts.schemas import (
     GateAccessWindowResponse,
     GatePermissionInput,
     IdentityEdgeCacheItem,
+    NavigationShortcutResponse,
     OfflineAdmsPunchPayload,
     OfflineBaCheckPayload,
     OfflineManualCheckoutPayload,
@@ -1053,6 +1055,18 @@ class EdgeSyncService:
             )
             for card in rfid_rows
         ]
+        shortcut_rows = (
+            (
+                await session.execute(
+                    select(NavigationShortcut)
+                    .where(NavigationShortcut.is_active.is_(True))
+                    .order_by(NavigationShortcut.slug.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        shortcuts_out = [NavigationShortcutResponse.model_validate(s) for s in shortcut_rows]
 
         next_candidates = [
             ts for ts in (dev_next_ts, id_next_ts, veh_next_ts, vp_next_ts, rfid_next_ts) if ts
@@ -1081,6 +1095,7 @@ class EdgeSyncService:
             vehicles=vehicles_out,
             visitor_passes=visitors_out,
             rfid_cards=rfid_out,
+            shortcuts=shortcuts_out,
             next_since_utc=next_since_utc,
             next_cursor=next_cursor,
             has_more=has_more,

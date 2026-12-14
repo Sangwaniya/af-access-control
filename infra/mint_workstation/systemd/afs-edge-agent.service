@@ -7,7 +7,7 @@ Wants=network-online.target
 Type=simple
 WorkingDirectory=/opt/afs-sulur
 EnvironmentFile=/etc/afs-sulur/edge.env
-Environment="AFS_EDGE_ENABLE_BACKGROUND_SYNC_LOOP=true" "AFS_EDGE_SYNC_INTERVAL_SEC=5" "AFS_EDGE_LOCAL_DB_PATH=/mnt/nvme_ssd/afs-edge/edge_cache.sqlite3" "AFS_EDGE_STORAGE_SSD_PATH=/mnt/nvme_ssd" "AFS_EDGE_STORAGE_HDD_PATH=/mnt/sata_hdd" "AFS_EDGE_HDD_BACKUP_MIRROR_DIR=/mnt/sata_hdd/afs-backup-mirror"
+Environment="AFS_EDGE_ENABLE_BACKGROUND_SYNC_LOOP=true" "AFS_EDGE_SYNC_INTERVAL_SEC=5" "AFS_EDGE_AUTO_DISCOVER_CORE_SERVER=true" "AFS_EDGE_CADDY_UPSTREAM_FILE_PATH=/etc/afs-sulur/caddy_core_upstream.caddy" "AFS_EDGE_LOCAL_DB_PATH=/mnt/nvme_ssd/afs-edge/edge_cache.sqlite3" "AFS_EDGE_STORAGE_SSD_PATH=/mnt/nvme_ssd" "AFS_EDGE_STORAGE_HDD_PATH=/mnt/sata_hdd" "AFS_EDGE_HDD_BACKUP_MIRROR_DIR=/mnt/sata_hdd/afs-backup-mirror"
 ExecStart=/opt/afs-sulur/.venv/bin/uvicorn edge_agent.main:app --host 127.0.0.1 --port 8010
 Restart=always
 RestartSec=3

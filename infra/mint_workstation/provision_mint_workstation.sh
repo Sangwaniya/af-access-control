@@ -55,6 +55,25 @@ install -d -m 0755 /etc/udev/rules.d /etc/chromium/policies/managed /etc/opt/chr
 install -m 0644 "${SCRIPT_DIR}/51-afs-workstation-hardware.rules" /etc/udev/rules.d/51-afs-workstation-hardware.rules
 install -m 0644 "${SCRIPT_DIR}/afs_chromium_local_network_policy.json" /etc/chromium/policies/managed/afs_chromium_local_network_policy.json
 install -m 0644 "${SCRIPT_DIR}/afs_chromium_local_network_policy.json" /etc/opt/chrome/policies/managed/afs_chromium_local_network_policy.json
+AFS_MDNS_HOST="${AFS_MDNS_HOST:-trident.local}"
+cat > /etc/chromium/policies/managed/afs_shortcuts_policy.json <<EOF
+{
+  "ManagedBookmarks": [
+    { "toplevel_name": "Trident Station Shortcuts" },
+    { "name": "Trident Biometric (/biometric)", "url": "https://${AFS_MDNS_HOST}/biometric" },
+    { "name": "Workstation Setup & PWA (/home)", "url": "https://${AFS_MDNS_HOST}/home" },
+    { "name": "Station Docs & Help (/docs)", "url": "https://${AFS_MDNS_HOST}/docs" },
+    { "name": "Station Logs (/logs)", "url": "https://${AFS_MDNS_HOST}/logs" }
+  ]
+}
+EOF
+cp -f /etc/chromium/policies/managed/afs_shortcuts_policy.json /etc/opt/chrome/policies/managed/afs_shortcuts_policy.json
+if command -v avahi-daemon >/dev/null 2>&1; then
+  systemctl enable --now avahi-daemon || true
+fi
+if [ ! -f /etc/afs-sulur/caddy_core_upstream.caddy ]; then
+  printf 'reverse_proxy %s:8000\n' "${AFS_MDNS_HOST}" > /etc/afs-sulur/caddy_core_upstream.caddy
+fi
 if command -v udevadm >/dev/null 2>&1; then
   udevadm control --reload-rules || true
   udevadm trigger || true
