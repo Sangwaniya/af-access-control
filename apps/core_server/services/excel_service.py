@@ -331,7 +331,7 @@ def _package_xlsx(
         zf.writestr("xl/sharedStrings.xml", sst.to_xml())
         sheet_tags = "".join(
             f'<sheet name="{escape(name[:31])}" sheetId="{idx}" '
-            f'{"state=\"hidden\" " if hidden else ""}r:id="rId{idx}"/>'
+            f'{'state="hidden" ' if hidden else ""}r:id="rId{idx}"/>'
             for idx, (name, _, hidden) in enumerate(sheets, start=1)
         )
         zf.writestr(

@@ -335,7 +335,11 @@ class SearchService:
                     ("phone", "Phone", row.phone),
                     ("father_name", "Father's Name", row.father_name),
                     ("id_card_number_masked", "ID Ref", row.id_card_number_masked),
-                    ("visible_identification_mark", "Identification Mark", row.visible_identification_mark),
+                    (
+                        "visible_identification_mark",
+                        "Identification Mark",
+                        row.visible_identification_mark,
+                    ),
                     ("work_type", "Work Type", row.work_type),
                     ("work_place", "Work Place", row.work_place),
                     ("purpose_or_place", "ESM Purpose/Place", row.purpose_or_place),
@@ -368,7 +372,8 @@ class SearchService:
                     primary_code=row.display_pass_code,
                     title=f"{name_prefix}{row.full_name}",
                     subtitle=(
-                        f"{row.category.value} · {str(row.residency_type)} · {row.presence_state.value}"
+                        f"{row.category.value} · {row.residency_type!s} "
+                        f"· {row.presence_state.value}"
                         + (f" · {row.unit_or_org}" if row.unit_or_org else "")
                     ),
                     status_label=row.status.value,

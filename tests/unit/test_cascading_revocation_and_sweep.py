@@ -183,7 +183,7 @@ async def test_multi_house_servant_survival_and_final_sponsor_drop(
     """Officer A POSTED_OUT cascades .F1/.G1, spares co-sponsored .S1 until Officer B drops."""
     client, infra, _ = lifecycle_env
     sharma_hdrs = await _login(client, "28491-F", "Sharma!123")
-    feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
+    await _login(client, "FEEDER-01", "Feeder!123")
 
     today_ist = datetime.now(_IST_TZ).date()
     valid_from = (today_ist - timedelta(days=5)).isoformat()
@@ -450,7 +450,7 @@ async def test_safe_reinstatement_no_blacklist_leak_and_guardrails(
     """Reinstating MES-SUP-104 restores .W1 while preserving .W2 MANUAL_SUSPENSION."""
     client, infra, _ = lifecycle_env
     sharma_hdrs = await _login(client, "28491-F", "Sharma!123")
-    feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
+    await _login(client, "FEEDER-01", "Feeder!123")
     sentry_hdrs = await _login(client, "SENTRY-01", "Sentry!123")
 
     today_ist = datetime.now(_IST_TZ).date()

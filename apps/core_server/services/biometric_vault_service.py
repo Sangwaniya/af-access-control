@@ -464,7 +464,9 @@ class BiometricVaultService:
                 row.slot_no,
             )
             b64_payload = self._vault.decrypt_str(row.template_encrypted, aad_context=aad_context)
-            cleaned_b64 = b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+            cleaned_b64 = (
+                b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+            )
             raw_bytes = base64.b64decode(cleaned_b64.encode("ascii"), validate=False)
             if not raw_bytes:
                 continue

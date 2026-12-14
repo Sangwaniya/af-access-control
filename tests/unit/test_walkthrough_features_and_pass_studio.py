@@ -5,7 +5,7 @@ from __future__ import annotations
 import base64
 import importlib.util
 from collections.abc import AsyncIterator, Callable
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID
@@ -23,7 +23,6 @@ from core_server.models.adms_queue import DeviceCommandQueue
 from core_server.models.device import DeviceRecord
 from core_server.models.identity import DevicePinAllocator, IdentityProfile
 from core_server.models.operator import SystemOperator
-from core_server.models.transaction import GateTransaction
 from core_server.models.visitor_rfid import RfidCardInventory, VisitorPass
 from shared_contracts.enums import (
     AdmsCommandVerb,
@@ -34,7 +33,6 @@ from shared_contracts.enums import (
     LaneType,
     PoliceVerificationStatus,
     PresenceState,
-    PunchDecision,
     ResidencyType,
     RfidCardStatus,
     SecurityZone,
@@ -193,7 +191,9 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
 
     # 1. National ID masking contract: 12-digit Aadhaar masked, non-Aadhaar full
     assert mask_id_card_number("2345 6789 1357", gov_id_type="AADHAAR") == "XXXX-XXXX-1357"
-    assert mask_id_card_number("DL-TN38-2026-99", gov_id_type="DRIVING_LICENSE") == "DL-TN38-2026-99"
+    assert (
+        mask_id_card_number("DL-TN38-2026-99", gov_id_type="DRIVING_LICENSE") == "DL-TN38-2026-99"
+    )
 
     # Seed 200 RFID cards
     r_seed = await client.post("/api/v1/visitors/rfid-cards/seed", headers=admin_hdrs)
@@ -335,10 +335,13 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
 
     # Punch Living-In Cpl OUT at Main Gate -> summary reflects living_in_outside=1
     out_punch_ist = datetime.now(_IST_TZ).replace(microsecond=0) + timedelta(minutes=2)
+    att_out_line = (
+        f"{living_in_person['device_pin']}\t{out_punch_ist:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n"
+    )
     att_out = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "101"},
-        content=f"{living_in_person['device_pin']}\t{out_punch_ist:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+        content=att_out_line,
     )
     assert att_out.status_code == 200
 
@@ -437,7 +440,11 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
     assert any(h["primary_code"] == "SGT-88210" for h in univ.json()["hits"])
 
     # Offline PDF / DOCX / XLSX exports across Command and Universal Search
-    for export_fmt, magic in (("pdf", b"%PDF-1.4"), ("docx", b"PK\x03\x04"), ("xlsx", b"PK\x03\x04")):
+    for export_fmt, magic in (
+        ("pdf", b"%PDF-1.4"),
+        ("docx", b"PK\x03\x04"),
+        ("xlsx", b"PK\x03\x04"),
+    ):
         cmd_exp = await client.get(
             "/api/v1/command/reports/export",
             headers=admin_hdrs,
@@ -459,6 +466,7 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
         vp_row = (
             await session.execute(select(VisitorPass).where(VisitorPass.id == UUID(vis_pass["id"])))
         ).scalar_one()
+        vp_row.valid_from = datetime.now(UTC) - timedelta(days=1)
         vp_row.valid_until = datetime.now(UTC) - timedelta(minutes=5)
         await session.commit()
 
@@ -483,13 +491,13 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
 async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_adms(
     walkthrough_env: tuple[httpx.AsyncClient, InfraManager],
 ) -> None:
-    """Verify DATA_FEEDER defaults, Station Units, Pass Studio RBAC, Standby Super Admin & CLEAR LOG."""
+    """Verify DATA_FEEDER defaults, Station Units, Pass Studio RBAC, Standby Admin & CLEAR."""
     client, infra = walkthrough_env
     admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
     feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
     today_ist = datetime.now(_IST_TZ).date()
 
-    # 1. DATA_FEEDER default RBAC: blocked on Master/Contractor/30d Veteran, allowed on 1-day EX_SERVICEMAN
+    # 1. DATA_FEEDER RBAC: blocked on Master/Contractor/30d Veteran, allowed on 1-day ESM
     t_df1 = await _mint_ticket(client, admin_hdrs)
     r_30d_esm = await client.post(
         "/api/v1/identities",
@@ -617,7 +625,7 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
     assert off_resp.status_code == 201, off_resp.text
     rao_identity = off_resp.json()
 
-    # Pass Section BIOPHOTO capture counts OUTSIDE active user as ACCEPTED_IN & serves decrypted photo
+    # Pass Section BIOPHOTO capture marks OUTSIDE user as ACCEPTED_IN & serves decrypted photo
     fake_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKE_FACE_PHOTO_PAYLOAD").decode("ascii")
     async with infra.session_factory() as session:
         rao_db = (
@@ -631,7 +639,10 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
     bio_push = await client.post(
         "/iclock/cdata.aspx",
         params={"SN": "ESSL-SULUR-001", "table": "BIOPHOTO", "Stamp": "20"},
-        content=f"BIOPHOTO PIN={rao_identity['device_pin']}\tNo=0\tIndex=0\tValid=1\tDuress=0\tType=9\tSize=30\tContent={fake_png_b64}\n",
+        content=(
+            f"BIOPHOTO PIN={rao_identity['device_pin']}\t"
+            f"No=0\tIndex=0\tValid=1\tDuress=0\tType=9\tSize=30\tContent={fake_png_b64}\n"
+        ),
     )
     assert bio_push.status_code == 200
     photo_resp = await client.get(
@@ -689,12 +700,16 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
     async with infra.session_factory() as session:
         gate_cmds = (
             await session.scalars(
-                select(DeviceCommandQueue).where(DeviceCommandQueue.device_serial == "ESSL-SULUR-003")
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-003"
+                )
             )
         ).all()
         dormant_cmds = (
             await session.scalars(
-                select(DeviceCommandQueue).where(DeviceCommandQueue.device_serial == "ESSL-SULUR-026")
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-026"
+                )
             )
         ).all()
         assert len(gate_cmds) >= 7
@@ -747,7 +762,7 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
 
 
 def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
-    """Verify full Alembic 0001..0016 upgrade, Base.metadata schema parity & clean 0016 downgrade."""
+    """Verify Alembic 0001..0016 upgrade, Base.metadata schema parity & clean 0016 downgrade."""
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 

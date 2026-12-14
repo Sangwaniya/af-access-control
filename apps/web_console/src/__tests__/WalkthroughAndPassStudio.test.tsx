@@ -272,9 +272,9 @@ describe("WalkthroughAndPassStudio", () => {
               living_in_total: 12,
               living_in_inside: 10,
               living_in_outside: 2,
-              living_in_outside_after_cutoff: 1,
-              living_in_on_leave: 0,
-              living_in_cutoff_time: "22:00",
+              living_in_overdue_outside: 1,
+              living_in_on_leave_outside: 0,
+              living_in_cutoff_time_ist: "22:00",
             }),
             { status: 200 }
           );
@@ -296,6 +296,20 @@ describe("WalkthroughAndPassStudio", () => {
               items: [],
               living_in_items: [],
               alerts: [],
+            }),
+            { status: 200 }
+          );
+        }
+        if (url.includes("/api/v1/command/reports/daily-summary")) {
+          return new Response(
+            JSON.stringify({
+              report_date_ist: "2026-12-13",
+              total_accepted_in: 48,
+              total_accepted_out: 10,
+              total_denied: 0,
+              total_duplicate_ignored: 0,
+              unique_personnel_seen: 48,
+              unit_breakdown: [],
             }),
             { status: 200 }
           );
@@ -338,7 +352,7 @@ describe("WalkthroughAndPassStudio", () => {
         "Living In (Cpl & Below) — Out-of-Station & Holiday Tracker"
       )
     ).toBeTruthy();
-    expect(screen.getByText("Arjun Dass")).toBeTruthy();
+    expect(screen.getByText(/Arjun Dass/i)).toBeTruthy();
 
     fireEvent.click(screen.getByRole("button", { name: "Update Cutoff" }));
     await waitFor(() => {
@@ -350,8 +364,19 @@ describe("WalkthroughAndPassStudio", () => {
       expect(cutCall).toBeDefined();
     });
 
+    fireEvent.click(screen.getByRole("button", { name: "Check In" }));
+    await waitFor(() => {
+      const manCall = fetchMock.mock.calls.find(
+        ([u, i]) =>
+          String(u).includes("/manual-presence") &&
+          (i?.method ?? "GET").toUpperCase() === "POST"
+      );
+      expect(manCall).toBeDefined();
+    });
+
     // Close Living-In dialog & open Total Inside Base KPI drilldown popup
-    fireEvent.click(screen.getByRole("button", { name: "Close Dialog" }));
+    const closeBtns = screen.getAllByRole("button", { name: "Close" });
+    fireEvent.click(closeBtns[closeBtns.length - 1]!);
     const detailBtns = await screen.findAllByRole("button", { name: "Details" });
     fireEvent.click(detailBtns[0]!);
     expect(await screen.findByText("All Personnel Inside Base (1)")).toBeTruthy();
@@ -389,6 +414,11 @@ describe("WalkthroughAndPassStudio", () => {
         />
       </ConsoleProviders>
     );
+
+    const addBtn = await screen.findByRole("button", {
+      name: "Add User / Officer",
+    });
+    fireEvent.click(addBtn);
 
     const stbySwitch = await screen.findByRole("switch", {
       name: /Standby Device Super Admin/i,

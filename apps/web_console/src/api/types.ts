@@ -946,10 +946,12 @@ export interface LivePresenceSummaryResponse {
   living_in_total?: number;
   living_in_inside?: number;
   living_in_outside?: number;
-  living_in_on_leave?: number;
-  living_in_outside_after_cutoff?: number;
-  living_in_cutoff_time?: string;
+  living_in_overdue_outside?: number;
+  living_in_on_leave_outside?: number;
+  living_in_cutoff_time_ist?: string;
   by_category_inside: Record<string, number>;
+  by_residency_inside?: Record<string, number>;
+  by_residency_total?: Record<string, number>;
   active_visitors_inside: number;
   visitors_by_zone: Record<string, number>;
   vehicles_inside: number;
@@ -1162,7 +1164,7 @@ export interface StationPolicyPayload {
   watchdog_shift_grace_minutes: number;
   watchdog_max_outsider_hours: number;
   watchdog_max_vehicle_hours: number;
-  living_in_cutoff_time?: string;
+  living_in_cutoff_time_ist?: string;
   custom_field_definitions: CustomFieldDefinition[];
 }
 
@@ -2041,46 +2043,47 @@ export interface LivingInPersonItem {
   presence_state: PresenceState;
   last_accepted_punch_at: string | null;
   last_gate_id: string | null;
+  minutes_outside: number | null;
+  is_overdue_outside: boolean;
+  is_on_leave_ignored: boolean;
   leave_ignored_from: string | null;
   leave_ignored_until: string | null;
   leave_reason: string | null;
-  is_on_leave: boolean;
-  is_after_cutoff_alert: boolean;
 }
 
 export interface LivingInTrackerResponse {
   as_of_utc: string;
   cutoff_time_ist: string;
-  is_currently_after_cutoff: boolean;
-  total_count: number;
+  total_living_in: number;
   inside_count: number;
   outside_count: number;
-  on_leave_count: number;
-  outside_after_cutoff_count: number;
+  overdue_outside_count: number;
+  on_leave_outside_count: number;
   items: LivingInPersonItem[];
 }
 
 export interface LivingInLeaveRequest {
   leave_from: string;
   leave_until: string;
-  reason?: string | null;
+  reason: string;
 }
 
 export interface LivingInManualPresenceRequest {
-  target_state: PresenceState;
+  target_presence: PresenceState;
   gate_id?: string;
-  reason?: string | null;
+  reason_note?: string;
 }
 
 export interface LivingInCutoffUpdateRequest {
-  cutoff_time: string;
-  reason?: string;
+  cutoff_time_ist: string;
+  change_summary?: string;
 }
 
 export type CommandKpiBoxKey =
   | "TOTAL_IDENTITIES_INSIDE"
   | "QUARTER_RESIDENTS_INSIDE"
   | "OUTSIDE_WORKERS_INSIDE"
+  | "LIVING_IN_ALL"
   | "LIVING_IN_OUTSIDE"
   | "ACTIVE_VISITORS_INSIDE"
   | "VEHICLES_INSIDE"
@@ -2089,9 +2092,10 @@ export type CommandKpiBoxKey =
 export interface CommandKpiDrilldownResponse {
   box_key: CommandKpiBoxKey;
   title: string;
-  as_of_utc: string;
   total_count: number;
   items: EnteredNotExitedItem[];
+  living_in_items?: LivingInPersonItem[];
+  alerts?: WatchdogAlertResponse[];
 }
 
 export interface StationUnitCreateRequest {

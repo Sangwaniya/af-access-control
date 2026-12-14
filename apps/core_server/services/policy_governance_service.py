@@ -27,7 +27,6 @@ from shared_contracts.enums import (
     EnrollmentModule,
     GatePostureLevel,
     PoliceVerificationStatus,
-    ResidencyType,
     RoleCapabilityKey,
     RuleEffectKind,
     RuleTargetScope,
@@ -1055,7 +1054,8 @@ class PolicyGovernanceService:
         except CapabilityDeniedError as exc:
             if actor.role is SystemRole.DATA_FEEDER and category is StationCategory.EX_SERVICEMAN:
                 raise CapabilityDeniedError(
-                    "Temporary clerk (DATA_FEEDER) is restricted to 1-day Ex-Serviceman entries only."
+                    "Temporary clerk (DATA_FEEDER) is restricted to "
+                    "1-day Ex-Serviceman entries only."
                 ) from exc
             raise
 

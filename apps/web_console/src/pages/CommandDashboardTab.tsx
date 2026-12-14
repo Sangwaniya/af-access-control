@@ -454,7 +454,7 @@ export function CommandDashboardTab({
 
   const categoryBreakdown = useMemo(() => {
     if (!summary) return [];
-    const entries = Object.entries(summary.by_category_inside).filter(
+    const entries = Object.entries(summary.by_category_inside ?? {}).filter(
       ([, count]) => count > 0
     );
     const total = entries.reduce((acc, [, count]) => acc + count, 0) || 1;
@@ -596,18 +596,25 @@ export function CommandDashboardTab({
 
   async function handleExportCommandDoc(format: "pdf" | "docx" | "xlsx") {
     setErrorMsg(null);
+    const activeDate = reportDate || new Date().toISOString().slice(0, 10);
+    const fromTimeIso = searchFromTime
+      ? `${activeDate}T${searchFromTime.slice(0, 5)}:00+05:30`
+      : undefined;
+    const toTimeIso = searchToTime
+      ? `${activeDate}T${searchToTime.slice(0, 5)}:59+05:30`
+      : undefined;
     try {
       await downloadCommandReport(
         format,
         {
-          report_kind: "gate-logs",
-          date_ist: reportDate || undefined,
+          kind: "logs",
           gate_id: searchGate || undefined,
+          unit_or_org: searchUnit.trim() || undefined,
           decision: searchDecision || undefined,
           residency_type: searchResidency || undefined,
-          from_time_ist: searchFromTime || undefined,
-          to_time_ist: searchToTime || undefined,
-          search: searchName.trim() || undefined,
+          from_time: fromTimeIso,
+          to_time: toTimeIso,
+          name: searchName.trim() || undefined,
         },
         token
       );
@@ -621,7 +628,13 @@ export function CommandDashboardTab({
     setKpiLoading(true);
     setErrorMsg(null);
     try {
-      const resp = await fetchCommandKpiDrilldown(boxKey, { limit: 150 }, token);
+      const resp = await fetchCommandKpiDrilldown(
+        boxKey,
+        {
+          residency_type: residencyRosterFilter || undefined,
+        },
+        token
+      );
       setKpiPopup(resp);
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Unable to load KPI breakdown"));
@@ -662,9 +675,9 @@ export function CommandDashboardTab({
       await setLivingInManualPresence(
         item.identity_id,
         {
-          target_state: targetState,
+          target_presence: targetState,
           gate_id: "PASS_SECTION",
-          reason: `Living-In manual ${targetState} from Station Command`,
+          reason_note: `Living-In manual ${targetState} from Station Command`,
         },
         token
       );
@@ -685,8 +698,8 @@ export function CommandDashboardTab({
       await setLivingInLeave(
         leaveTarget.identity_id,
         {
-          leave_from: leaveFromDate,
-          leave_until: leaveUntilDate,
+          leave_from: `${leaveFromDate}T00:00:00+05:30`,
+          leave_until: `${leaveUntilDate}T23:59:59+05:30`,
           reason: leaveReason.trim() || "Station Leave / Holiday",
         },
         token
@@ -724,8 +737,8 @@ export function CommandDashboardTab({
     try {
       const updated = await updateLivingInCutoff(
         {
-          cutoff_time: livingInCutoffInput,
-          reason: "Updated from Station Live Command",
+          cutoff_time_ist: livingInCutoffInput,
+          change_summary: "Updated from Station Live Command",
         },
         token
       );
@@ -871,7 +884,7 @@ export function CommandDashboardTab({
               <Card
                 padding={3}
                 variant={
-                  (summary.living_in_outside_after_cutoff ?? 0) > 0
+                  (summary.living_in_overdue_outside ?? 0) > 0
                     ? "yellow"
                     : "muted"
                 }
@@ -899,15 +912,15 @@ export function CommandDashboardTab({
                     />
                     <Badge
                       variant="blue"
-                      label={`Leave: ${summary.living_in_on_leave ?? 0}`}
+                      label={`Leave: ${summary.living_in_on_leave_outside ?? 0}`}
                     />
                     <Badge
                       variant={
-                        (summary.living_in_outside_after_cutoff ?? 0) > 0
+                        (summary.living_in_overdue_outside ?? 0) > 0
                           ? "red"
                           : "neutral"
                       }
-                      label={`Post-${summary.living_in_cutoff_time ?? "22:00"}: ${summary.living_in_outside_after_cutoff ?? 0}`}
+                      label={`Post-${summary.living_in_cutoff_time_ist ?? "20:00"}: ${summary.living_in_overdue_outside ?? 0}`}
                     />
                   </HStack>
                 </VStack>
@@ -1573,7 +1586,7 @@ export function CommandDashboardTab({
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {dailyReport.unit_breakdown.map((u) => (
+                    {(dailyReport.unit_breakdown ?? []).map((u) => (
                       <TableRow key={u.unit_or_org}>
                         <TableCell>{u.unit_or_org}</TableCell>
                         <TableCell>
@@ -1845,7 +1858,67 @@ export function CommandDashboardTab({
               <LayoutContent>
                 <VStack gap={3}>
                   {kpiLoading && <Text size="sm">Loading live details...</Text>}
-                  <Table density="compact" hasHover>
+                      {(kpiPopup.alerts ?? []).length > 0 && (
+                        <VStack gap={1.5}>
+                          {(kpiPopup.alerts ?? []).map((al) => (
+                            <Card key={al.id} padding={2} variant="yellow">
+                              <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                                <VStack gap={0.5}>
+                                  <Text weight="semibold">
+                                    {al.subject_display_name} ({al.subject_code})
+                                  </Text>
+                                  <Text size="sm" color="secondary">
+                                    {al.detail_message}
+                                  </Text>
+                                </VStack>
+                                {canWatchdog && (
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    label="Acknowledge"
+                                    onClick={() => {
+                                      setKpiPopup(null);
+                                      void handleAlertAction(al.id, "acknowledge");
+                                    }}
+                                  />
+                                )}
+                              </HStack>
+                            </Card>
+                          ))}
+                        </VStack>
+                      )}
+                      {(kpiPopup.living_in_items ?? []).length > 0 && (
+                        <Table density="compact" hasHover>
+                          <TableHeader>
+                            <TableRow>
+                              <TableHeaderCell>Pass Code</TableHeaderCell>
+                              <TableHeaderCell>Rank &amp; Name</TableHeaderCell>
+                              <TableHeaderCell>Phone &amp; Unit</TableHeaderCell>
+                              <TableHeaderCell>Status</TableHeaderCell>
+                            </TableRow>
+                          </TableHeader>
+                          <TableBody>
+                            {(kpiPopup.living_in_items ?? []).map((li) => (
+                              <TableRow key={li.identity_id}>
+                                <TableCell>
+                                  <Text type="code" weight="bold">
+                                    {li.display_pass_code}
+                                  </Text>
+                                </TableCell>
+                                <TableCell>
+                                  {li.rank_or_title ? `${li.rank_or_title} ` : ""}
+                                  {li.full_name}
+                                </TableCell>
+                                <TableCell>
+                                  {li.phone ?? "No phone"} · {li.unit_or_org ?? "—"}
+                                </TableCell>
+                                <TableCell>{li.presence_state}</TableCell>
+                              </TableRow>
+                            ))}
+                          </TableBody>
+                        </Table>
+                      )}
+                      <Table density="compact" hasHover>
                     <TableHeader>
                       <TableRow>
                         <TableHeaderCell>Pass / Plate</TableHeaderCell>
@@ -2070,13 +2143,13 @@ export function CommandDashboardTab({
                               }
                               label={item.presence_state}
                             />
-                            {item.is_on_leave && (
+                            {item.is_on_leave_ignored && (
                               <Badge
                                 variant="blue"
                                 label={`On Leave until ${item.leave_ignored_until ?? ""}`}
                               />
                             )}
-                            {item.is_after_cutoff_alert && (
+                            {item.is_overdue_outside && (
                               <Badge variant="red" label="After Cutoff Alert" />
                             )}
                           </HStack>
@@ -2110,7 +2183,7 @@ export function CommandDashboardTab({
                               label="Set Holiday"
                               onClick={() => setLeaveTarget(item)}
                             />
-                            {item.is_on_leave && (
+                            {item.is_on_leave_ignored && (
                               <Button
                                 size="sm"
                                 variant="ghost"

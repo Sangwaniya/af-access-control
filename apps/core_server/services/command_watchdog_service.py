@@ -487,9 +487,7 @@ class CommandWatchdogService:
         unit_filter = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
         gate_filter = gate_id.strip().upper() if gate_id and gate_id.strip() else None
         res_filter = (
-            residency_type.strip().upper()
-            if residency_type and residency_type.strip()
-            else None
+            residency_type.strip().upper() if residency_type and residency_type.strip() else None
         )
 
         active_alert_pairs = set(
@@ -1829,7 +1827,9 @@ class CommandWatchdogService:
         await session.commit()
         cutoff_time_ist = "20:00"
         if self._policy_service is not None:
-            cutoff_time_ist = (await self._policy_service.get_active_policy(session)).living_in_cutoff_time_ist
+            cutoff_time_ist = (
+                await self._policy_service.get_active_policy(session)
+            ).living_in_cutoff_time_ist
         return LivingInPersonItem(
             identity_id=person.id,
             display_pass_code=person.display_pass_code,
@@ -1952,7 +1952,9 @@ class CommandWatchdogService:
             await self._policy_service.ensure_persisted_defaults(session)
         current_row = (
             await session.execute(
-                select(StationPolicyVersion).where(StationPolicyVersion.is_active.is_(True)).limit(1)
+                select(StationPolicyVersion)
+                .where(StationPolicyVersion.is_active.is_(True))
+                .limit(1)
             )
         ).scalar_one_or_none()
         base_payload = (
@@ -1961,7 +1963,10 @@ class CommandWatchdogService:
             else StationPolicyPayload()
         )
         next_payload = StationPolicyPayload.model_validate(
-            {**base_payload.model_dump(mode="python"), "living_in_cutoff_time_ist": payload.cutoff_time_ist}
+            {
+                **base_payload.model_dump(mode="python"),
+                "living_in_cutoff_time_ist": payload.cutoff_time_ist,
+            }
         )
         max_ver = (
             await session.execute(select(func.max(StationPolicyVersion.version_no)))
@@ -2145,7 +2150,12 @@ class CommandWatchdogService:
         if norm_kind == "living_in":
             tracker = await self.get_living_in_tracker(session, unit_or_org=unit_or_org)
             title = "AFS Sulur — Living-In (Cpl & Below) Roster"
-            subtitle = f"Daily Return Cutoff: {tracker.cutoff_time_ist} IST | Total: {tracker.total_living_in} | Outside: {tracker.outside_count} | Overdue: {tracker.overdue_outside_count}"
+            subtitle = (
+                f"Daily Return Cutoff: {tracker.cutoff_time_ist} IST | "
+                f"Total: {tracker.total_living_in} | "
+                f"Outside: {tracker.outside_count} | "
+                f"Overdue: {tracker.overdue_outside_count}"
+            )
             headers = [
                 "Pass Number",
                 "Service No",
@@ -2257,7 +2267,7 @@ class CommandWatchdogService:
                     item.phone or "",
                     item.gate_id,
                     item.entered_at.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M"),
-                    item.duration_inside_minutes,
+                    str(item.duration_inside_minutes),
                     "YES" if item.is_overstay else "NO",
                 ]
                 for item in muster
@@ -2272,13 +2282,17 @@ class CommandWatchdogService:
             )
         if norm_fmt == "docx":
             return (
-                build_tabular_docx_bytes(title=title, subtitle=subtitle, headers=headers, rows=rows),
+                build_tabular_docx_bytes(
+                    title=title, subtitle=subtitle, headers=headers, rows=rows
+                ),
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 f"{file_stem}.docx",
             )
         if norm_fmt == "xlsx":
             return (
-                build_tabular_xlsx_bytes(sheet_name=norm_kind or "Report", headers=headers, rows=rows),
+                build_tabular_xlsx_bytes(
+                    sheet_name=norm_kind or "Report", headers=headers, rows=rows
+                ),
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                 f"{file_stem}.xlsx",
             )

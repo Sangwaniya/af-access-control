@@ -422,7 +422,7 @@ export async function setLivingInManualPresence(
   token: string | null = getStoredOperatorToken()
 ): Promise<IdentityDetailResponse> {
   return await apiRequest<IdentityDetailResponse>(
-    `/api/v1/command/living-in/${encodeURIComponent(identityId)}/presence`,
+    `/api/v1/command/living-in/${encodeURIComponent(identityId)}/manual-presence`,
     { method: "POST", body, token }
   );
 }
@@ -439,34 +439,35 @@ export async function updateLivingInCutoff(
 
 export async function fetchCommandKpiDrilldown(
   boxKey: CommandKpiBoxKey,
-  params?: { gate_id?: string; search?: string; limit?: number },
+  params?: { unit_or_org?: string; residency_type?: string },
   token: string | null = getStoredOperatorToken()
 ): Promise<CommandKpiDrilldownResponse> {
   return await apiRequest<CommandKpiDrilldownResponse>(
-    `/api/v1/command/kpi-drilldown/${encodeURIComponent(boxKey)}`,
-    { token, params }
+    "/api/v1/command/kpi-drilldown",
+    { token, params: { box_key: boxKey, ...params } }
   );
 }
 
 export async function downloadCommandReport(
   format: "pdf" | "docx" | "xlsx",
   params?: {
-    report_kind?: "gate-logs" | "entered-not-exited" | "living-in";
-    date_ist?: string;
-    gate_id?: string;
-    decision?: string;
+    kind?: "evacuation" | "living_in" | "logs";
+    exclude_quarter_residents?: boolean;
     residency_type?: string;
-    from_time_ist?: string;
-    to_time_ist?: string;
-    search?: string;
+    unit_or_org?: string;
+    gate_id?: string;
+    name?: string;
+    decision?: string;
+    from_time?: string;
+    to_time?: string;
   },
   token: string | null = getStoredOperatorToken()
 ): Promise<void> {
+  const kind = params?.kind ?? "logs";
   const blob = await apiRequestBlob("/api/v1/command/reports/export", {
     token,
-    params: { ...params, format },
+    params: { ...params, kind, export_format: format },
   });
-  const kind = params?.report_kind ?? "gate-logs";
   triggerBlobDownload(`afs-sulur-${kind}.${format}`, blob);
 }
 
@@ -488,7 +489,7 @@ export async function downloadUniversalSearchExport(
 ): Promise<void> {
   const blob = await apiRequestBlob("/api/v1/search/export", {
     token,
-    params: { ...params, format },
+    params: { ...params, export_format: format },
   });
   triggerBlobDownload(`afs-sulur-search.${format}`, blob);
 }

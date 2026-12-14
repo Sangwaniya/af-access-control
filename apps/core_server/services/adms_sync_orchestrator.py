@@ -557,7 +557,7 @@ class AdmsSyncOrchestrator:
         *,
         exclude_serial: str | None = None,
     ) -> int:
-        """Push operator Pri=14 USERINFO + biometrics to desk FRTs (and gate FRTs if Standby Admin)."""
+        """Push Pri=14 USERINFO + biometrics to desk FRTs (plus gates if Standby Admin)."""
         operator = (
             await session.execute(
                 select(SystemOperator).where(SystemOperator.id == operator_id).limit(1)
@@ -574,7 +574,9 @@ class AdmsSyncOrchestrator:
 
         stmt = select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))
         if standby_active:
-            stmt = stmt.where(DeviceRecord.operational_mode != DeviceOperationalMode.DORMANT_STANDBY)
+            stmt = stmt.where(
+                DeviceRecord.operational_mode != DeviceOperationalMode.DORMANT_STANDBY
+            )
         else:
             stmt = stmt.where(
                 DeviceRecord.operational_mode.in_(
@@ -1060,10 +1062,7 @@ class AdmsSyncOrchestrator:
         now_utc: datetime | None = None,
     ) -> int:
         """Queue ZKTeco/eSSL ADMS duplicate-punch interval options for gate FRTs."""
-        if (
-            not device.is_enabled
-            or device.operational_mode not in _DUPLICATE_INTERVAL_OPTION_MODES
-        ):
+        if not device.is_enabled or device.operational_mode not in _DUPLICATE_INTERVAL_OPTION_MODES:
             return 0
 
         interval_minutes = compute_device_duplicate_interval_minutes(device.duplicate_cooldown_sec)

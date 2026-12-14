@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, time, timedelta
+import base64
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
-
-import base64
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -176,8 +175,10 @@ async def unlink_expired_visitor_rfid_cards_in_session(
     linked_passes: dict[UUID, VisitorPass] = {}
     if linked_ids:
         p_rows = (
-            await session.execute(select(VisitorPass).where(VisitorPass.id.in_(linked_ids)))
-        ).scalars().all()
+            (await session.execute(select(VisitorPass).where(VisitorPass.id.in_(linked_ids))))
+            .scalars()
+            .all()
+        )
         linked_passes = {p.id: p for p in p_rows}
 
     released_nums: list[int] = []
@@ -516,7 +517,7 @@ class VisitorService:
         actor: OperatorPrincipal | None = None,
         commit: bool = True,
     ) -> RfidDailyResetResponse:
-        """Return expired or completed visitor RFID cards to AVAILABLE while keeping pass history."""
+        """Return expired/completed visitor RFID cards to AVAILABLE, keeping pass history."""
         return await unlink_expired_visitor_rfid_cards_in_session(
             session,
             as_of_time=as_of_time,
@@ -928,7 +929,9 @@ class VisitorService:
             visitor_pass.visitor_photo_encrypted,
             aad_context=f"visitor_photo:{visitor_pass.id}",
         )
-        cleaned = b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+        cleaned = (
+            b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+        )
         raw_bytes = base64.b64decode(cleaned.encode("ascii"), validate=False)
         mime = "image/png" if raw_bytes.startswith(b"\x89PNG") else "image/jpeg"
         return raw_bytes, mime

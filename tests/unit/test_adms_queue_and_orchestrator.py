@@ -1189,7 +1189,10 @@ async def test_duplicate_punch_ignored_without_persisting_transaction(
                 .order_by(GateTransaction.event_time.asc())
             )
         ).all()
-        assert [tx.decision for tx in txs] == [PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT]
+        assert [tx.decision for tx in txs] == [
+            PunchDecision.ACCEPTED_IN,
+            PunchDecision.ACCEPTED_OUT,
+        ]
 
     daily_resp = await client.get(
         "/api/v1/command/reports/daily-summary",

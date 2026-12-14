@@ -208,7 +208,7 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     admin_hdrs = await _login(identity_client, "CMD-ADMIN", "CmdAdmin!123")
     sharma_hdrs = await _login(identity_client, "28491-F", "Sharma!123")
     verma_hdrs = await _login(identity_client, "29104-F", "Verma!123")
-    feeder_hdrs = await _login(identity_client, "FEEDER-01", "Feeder!123")
+    await _login(identity_client, "FEEDER-01", "Feeder!123")
     sentry_hdrs = await _login(identity_client, "SENTRY-01", "Sentry!123")
 
     # Seed GateAccessWindow (08:00-17:50, G2_MAIN + G5_TECH)

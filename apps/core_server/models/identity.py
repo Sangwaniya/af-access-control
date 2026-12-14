@@ -24,7 +24,6 @@ from shared_contracts.enums import (
     IdentityStatus,
     PoliceVerificationStatus,
     PresenceState,
-    ResidencyType,
     SponsorType,
     StationCategory,
 )

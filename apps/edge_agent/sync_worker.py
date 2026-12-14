@@ -62,9 +62,7 @@ _MIN_LOCAL_MIRROR_FILES = 2
 _LOGCAT_D_KV_RE = re.compile(
     r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*key\s*=\s*([A-Z0-9_]+)\s*,value\s*=\s*(.*?)\s*$"
 )
-_LOGCAT_UPLOAD_RE = re.compile(
-    r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*uploadWebService:"
-)
+_LOGCAT_UPLOAD_RE = re.compile(r"^[A-Z]/([A-Za-z0-9_]+)\(\s*\d+\):\s*uploadWebService:")
 
 
 def _scale_sc806_unit_to_bac(raw_val: float, unit: str) -> float:
@@ -327,11 +325,7 @@ class EdgeSyncWorker:
     ) -> RecentFrtPunchesResponse:
         """Return paginated, gate-filtered recent FRT punches across Core + local Island."""
         active_ba_gate = await self.get_active_ba_gate_id()
-        normalized_gate = (
-            gate_id.strip().upper()
-            if gate_id and gate_id.strip()
-            else None
-        )
+        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
         local_items = await self._store.list_recent_local_punches(
             limit=max(offset + limit + 25, 50),
             offset=0,
@@ -522,10 +516,7 @@ class EdgeSyncWorker:
                 if (
                     ok_install
                     and not was_cached
-                    and (
-                        provisioned_ver is None
-                        or provisioned_ver < _COMPANION_APK_VERSION_CODE
-                    )
+                    and (provisioned_ver is None or provisioned_ver < _COMPANION_APK_VERSION_CODE)
                 ):
                     await self._store.mark_ba_companion_provisioned_version(
                         serial, _COMPANION_APK_VERSION_CODE
@@ -541,9 +532,7 @@ class EdgeSyncWorker:
             roster_items: list[dict[str, Any]] = []
             for p in page.items:
                 label = (
-                    f"{p.rank_or_title} {p.full_name}".strip()
-                    if p.rank_or_title
-                    else p.full_name
+                    f"{p.rank_or_title} {p.full_name}".strip() if p.rank_or_title else p.full_name
                 )
                 roster_items.append(
                     {

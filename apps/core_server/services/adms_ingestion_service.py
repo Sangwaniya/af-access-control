@@ -7,7 +7,7 @@ import ipaddress
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import UTC, datetime, time, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -1731,7 +1731,7 @@ class AdmsIngestionService:
         self,
         session: AsyncSession,
         pin: int,
-        as_of_date: Any,
+        as_of_date: date,
     ) -> bool:
         op = (
             await session.execute(
@@ -1746,7 +1746,9 @@ class AdmsIngestionService:
         ).scalar_one_or_none()
         if op is None:
             return False
-        return not (op.device_admin_valid_until is not None and op.device_admin_valid_until < as_of_date)
+        return not (
+            op.device_admin_valid_until is not None and op.device_admin_valid_until < as_of_date
+        )
 
     async def _store_captured_credential(
         self,

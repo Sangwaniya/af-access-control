@@ -890,12 +890,12 @@ class WorkstationAdbBreathalyzerAdapter:
             "pm grant com.afs.breathcapsule android.permission.WRITE_EXTERNAL_STORAGE "
             "2>/dev/null || true; "
             "cur=$(settings get secure enabled_accessibility_services 2>/dev/null); "
-            "case \"$cur\" in "
+            'case "$cur" in '
             "*com.afs.breathcapsule*) ;; "
             "''|null) settings put secure enabled_accessibility_services "
             f"'{_BA_ACCESSIBILITY_COMPONENT}' 2>/dev/null || true ;; "
             "*) settings put secure enabled_accessibility_services "
-            f"\"$cur:{_BA_ACCESSIBILITY_COMPONENT}\" 2>/dev/null || true ;; "
+            f'"$cur:{_BA_ACCESSIBILITY_COMPONENT}" 2>/dev/null || true ;; '
             "esac; "
             "settings put secure accessibility_enabled 1 2>/dev/null || true"
         )
@@ -918,10 +918,7 @@ class WorkstationAdbBreathalyzerAdapter:
         norm_serial = validate_adb_serial(serial)
         if norm_serial in self._companion_checked_serials:
             return True
-        if (
-            provisioned_version is not None
-            and provisioned_version >= _COMPANION_APK_VERSION_CODE
-        ):
+        if provisioned_version is not None and provisioned_version >= _COMPANION_APK_VERSION_CODE:
             self._companion_checked_serials.add(norm_serial)
             return True
         pm_probe_cmd = (
@@ -1011,9 +1008,7 @@ class WorkstationAdbBreathalyzerAdapter:
             return False
         norm_serial = validate_adb_serial(serial)
         safe_gate = (
-            gate_id.strip().upper()
-            if _SAFE_ADB_TOKEN_RE.fullmatch(gate_id.strip())
-            else "G2_MAIN"
+            gate_id.strip().upper() if _SAFE_ADB_TOKEN_RE.fullmatch(gate_id.strip()) else "G2_MAIN"
         )
         safe_wks = (
             workstation_code.strip().upper()
@@ -1056,9 +1051,7 @@ class WorkstationAdbBreathalyzerAdapter:
         if event_note and event_note.strip():
             svc_args.extend(["--es", "event_note", event_note.strip()[:180]])
         arg_tail = " ".join(shlex.quote(arg) for arg in svc_args)
-        svc_cmd = (
-            f"am startservice {arg_tail} 2>&1 || am start-foreground-service {arg_tail} 2>&1"
-        )
+        svc_cmd = f"am startservice {arg_tail} 2>&1 || am start-foreground-service {arg_tail} 2>&1"
         with suppress(AdbCommandError):
             rc, out_b, err_b = await self._runner.run(
                 ["-s", norm_serial, "shell", svc_cmd],

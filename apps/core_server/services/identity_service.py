@@ -31,7 +31,6 @@ from core_server.services.form_template_service import (
 from core_server.services.policy_governance_service import (
     PolicyGovernanceService,
     PolicyValidationError,
-    capability_for_enrollment_module,
 )
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import reinstate_owner_vehicles_in_session
@@ -985,7 +984,9 @@ class IdentityService:
                 "father_name": payload.father_name,
                 "gender": payload.gender,
                 "id_card_number_masked": payload.id_card_number_masked,
-                "date_of_birth": payload.date_of_birth.isoformat() if payload.date_of_birth else None,
+                "date_of_birth": payload.date_of_birth.isoformat()
+                if payload.date_of_birth
+                else None,
                 "height_cm": payload.height_cm,
                 "eye_color": payload.eye_color,
                 "hair_color": payload.hair_color,
@@ -1667,9 +1668,8 @@ class IdentityService:
             "pv_status",
             "pv_valid_until",
         }
-        demographic_only_feeder_edit = (
-            principal.role is SystemRole.DATA_FEEDER
-            and not (restricted_feeder_keys & set(fields_set))
+        demographic_only_feeder_edit = principal.role is SystemRole.DATA_FEEDER and not (
+            restricted_feeder_keys & set(fields_set)
         )
         if self._policy_service is not None and not demographic_only_feeder_edit:
             await self._policy_service.assert_enrollment_allowed(

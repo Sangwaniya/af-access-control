@@ -39,7 +39,6 @@ from core_server.services.identity_service import IdentityNotFoundError, Identit
 from shared_contracts.enums import (
     AdmsCommandVerb,
     BiometricCredentialKind,
-    DeviceOperationalMode,
     FormTargetScope,
     IdentityStatus,
     SystemRole,
@@ -80,12 +79,10 @@ async def _validate_linked_identity(
             detail=f"Linked identity {identity_id} not found",
         )
     if identity.status is not IdentityStatus.ACTIVE:
+        label = identity.service_or_emp_no or identity.display_pass_code
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=(
-                f"Linked identity {identity.service_no} must be ACTIVE "
-                f"(currently {identity.status.value})"
-            ),
+            detail=(f"Linked identity {label} must be ACTIVE (currently {identity.status.value})"),
         )
     return identity
 

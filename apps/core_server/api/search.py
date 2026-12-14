@@ -89,8 +89,21 @@ async def export_universal_search(
     )
     stamp = datetime.now(UTC).astimezone(_IST_TZ).strftime("%Y%m%d_%H%M")
     title = "AFS Sulur — Station Directory & Universal Search Export"
-    subtitle = f"Hits: {len(res.hits)} of {res.total_hits} | Unit: {unit_or_org or 'All'} | Residency: {residency_type or 'All'} | Presence: {presence_state.value if presence_state else 'All'}"
-    headers = ["Category", "Code", "Title", "Details / Summary", "Status", "Form Template", "Updated (IST)"]
+    subtitle = (
+        f"Hits: {len(res.hits)} of {res.total_hits} | "
+        f"Unit: {unit_or_org or 'All'} | "
+        f"Residency: {residency_type or 'All'} | "
+        f"Presence: {presence_state.value if presence_state else 'All'}"
+    )
+    headers = [
+        "Category",
+        "Code",
+        "Title",
+        "Details / Summary",
+        "Status",
+        "Form Template",
+        "Updated (IST)",
+    ]
     rows = [
         [
             h.category.value,
@@ -99,13 +112,17 @@ async def export_universal_search(
             h.subtitle,
             h.status_label,
             h.form_template_key or "",
-            h.timestamp_utc.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M") if h.timestamp_utc else "",
+            h.timestamp_utc.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M")
+            if h.timestamp_utc
+            else "",
         ]
         for h in res.hits
     ]
     fmt = export_format.strip().lower()
     if fmt == "docx":
-        content = build_tabular_docx_bytes(title=title, subtitle=subtitle, headers=headers, rows=rows)
+        content = build_tabular_docx_bytes(
+            title=title, subtitle=subtitle, headers=headers, rows=rows
+        )
         mime = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         ext = "docx"
     elif fmt == "xlsx":
@@ -113,7 +130,9 @@ async def export_universal_search(
         mime = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
         ext = "xlsx"
     else:
-        content = build_tabular_pdf_bytes(title=title, subtitle=subtitle, headers=headers, rows=rows)
+        content = build_tabular_pdf_bytes(
+            title=title, subtitle=subtitle, headers=headers, rows=rows
+        )
         mime = "application/pdf"
         ext = "pdf"
     return Response(

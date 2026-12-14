@@ -897,15 +897,56 @@ def _default_pass_domestic_and_guest() -> tuple[
             "police_verification",
             7,
         ),
-        _builtin_field("father_name", "Father's / Husband Name", FormFieldInputType.TEXT, "identity_details", 11),
-        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 12, options=_GENDER_OPTIONS),
-        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13),
-        _builtin_field("height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 14),
-        _builtin_field("eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 15),
-        _builtin_field("hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 16),
-        _builtin_field("visible_identification_mark", "Visible Identification Mark", FormFieldInputType.TEXT, "identity_details", 17),
-        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 18, default_value="00:00"),
-        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 19, default_value="23:59"),
+        _builtin_field(
+            "father_name",
+            "Father's / Husband Name",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            11,
+        ),
+        _builtin_field(
+            "gender",
+            "Gender",
+            FormFieldInputType.DROPDOWN,
+            "identity_details",
+            12,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13
+        ),
+        _builtin_field(
+            "height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 14
+        ),
+        _builtin_field(
+            "eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 15
+        ),
+        _builtin_field(
+            "hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 16
+        ),
+        _builtin_field(
+            "visible_identification_mark",
+            "Visible Identification Mark",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            17,
+        ),
+        _builtin_field(
+            "valid_from_time",
+            "Valid From Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            18,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Valid Until Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            19,
+            default_value="23:59",
+        ),
     ]
     return (
         "Domestic Helper & Quarter Guest Pass",
@@ -1111,17 +1152,66 @@ def _default_pass_contractor() -> tuple[str, str, str, StationCategory, FormTemp
             "police_verification",
             7,
         ),
-        _builtin_field("work_type", "Nature / Type of Work", FormFieldInputType.TEXT, "identity_details", 10),
-        _builtin_field("work_place", "Work Place / Site Location", FormFieldInputType.TEXT, "identity_details", 11),
-        _builtin_field("father_name", "Father's / Husband Name", FormFieldInputType.TEXT, "identity_details", 12),
-        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 13, options=_GENDER_OPTIONS),
-        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 14),
-        _builtin_field("height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 15),
-        _builtin_field("eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 16),
-        _builtin_field("hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 17),
-        _builtin_field("visible_identification_mark", "Visible Identification Mark", FormFieldInputType.TEXT, "identity_details", 18),
-        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 19, default_value="00:00"),
-        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 20, default_value="23:59"),
+        _builtin_field(
+            "work_type", "Nature / Type of Work", FormFieldInputType.TEXT, "identity_details", 10
+        ),
+        _builtin_field(
+            "work_place",
+            "Work Place / Site Location",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            11,
+        ),
+        _builtin_field(
+            "father_name",
+            "Father's / Husband Name",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            12,
+        ),
+        _builtin_field(
+            "gender",
+            "Gender",
+            FormFieldInputType.DROPDOWN,
+            "identity_details",
+            13,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 14
+        ),
+        _builtin_field(
+            "height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 15
+        ),
+        _builtin_field(
+            "eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 16
+        ),
+        _builtin_field(
+            "hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 17
+        ),
+        _builtin_field(
+            "visible_identification_mark",
+            "Visible Identification Mark",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            18,
+        ),
+        _builtin_field(
+            "valid_from_time",
+            "Valid From Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            19,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Valid Until Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            20,
+            default_value="23:59",
+        ),
     ]
     return (
         "Contractor, Agency & Shop Pass",
@@ -1311,11 +1401,40 @@ def _default_pass_school_veteran() -> tuple[
             "school_veteran_meta",
             9,
         ),
-        _builtin_field("father_name", "Father's / Guardian Name", FormFieldInputType.TEXT, "identity_details", 11),
-        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 12, options=_GENDER_OPTIONS),
-        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13),
-        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 14, default_value="00:00"),
-        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 15, default_value="23:59"),
+        _builtin_field(
+            "father_name",
+            "Father's / Guardian Name",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            11,
+        ),
+        _builtin_field(
+            "gender",
+            "Gender",
+            FormFieldInputType.DROPDOWN,
+            "identity_details",
+            12,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13
+        ),
+        _builtin_field(
+            "valid_from_time",
+            "Valid From Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            14,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Valid Until Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            15,
+            default_value="23:59",
+        ),
     ]
     return (
         "KV School & Ex-Serviceman Pass",
@@ -1609,16 +1728,64 @@ def _default_visitor_pass() -> tuple[
             "rfid_gate",
             2,
         ),
-        _builtin_field("visitor_gender", "Visitor Gender", FormFieldInputType.DROPDOWN, "visitor_details", 3, options=_GENDER_OPTIONS),
-        _builtin_field("permanent_address", "Permanent Address", FormFieldInputType.TEXT, "visitor_details", 4),
-        _builtin_field("id_card_number_masked", "Visitor ID Reference", FormFieldInputType.TEXT, "visitor_details", 5),
-        _builtin_field("nationality", "Nationality", FormFieldInputType.TEXT, "visitor_details", 6, default_value="INDIAN"),
-        _builtin_field("visit_kind", "Visit Type", FormFieldInputType.DROPDOWN, "host_escort", 5, options=[_opt("OFFICIAL", "Official"), _opt("PERSONAL", "Personal")], default_value="PERSONAL"),
-        _builtin_field("place_of_visit", "Place / Building of Visit", FormFieldInputType.TEXT, "host_escort", 6),
-        _builtin_field("rc_dl_verified", "Vehicle RC / DL Check", FormFieldInputType.TEXT, "host_escort", 7),
+        _builtin_field(
+            "visitor_gender",
+            "Visitor Gender",
+            FormFieldInputType.DROPDOWN,
+            "visitor_details",
+            3,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "permanent_address", "Permanent Address", FormFieldInputType.TEXT, "visitor_details", 4
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "Visitor ID Reference",
+            FormFieldInputType.TEXT,
+            "visitor_details",
+            5,
+        ),
+        _builtin_field(
+            "nationality",
+            "Nationality",
+            FormFieldInputType.TEXT,
+            "visitor_details",
+            6,
+            default_value="INDIAN",
+        ),
+        _builtin_field(
+            "visit_kind",
+            "Visit Type",
+            FormFieldInputType.DROPDOWN,
+            "host_escort",
+            5,
+            options=[_opt("OFFICIAL", "Official"), _opt("PERSONAL", "Personal")],
+            default_value="PERSONAL",
+        ),
+        _builtin_field(
+            "place_of_visit", "Place / Building of Visit", FormFieldInputType.TEXT, "host_escort", 6
+        ),
+        _builtin_field(
+            "rc_dl_verified", "Vehicle RC / DL Check", FormFieldInputType.TEXT, "host_escort", 7
+        ),
         _builtin_field("remarks", "Sentry Remarks", FormFieldInputType.TEXT, "rfid_gate", 3),
-        _builtin_field("valid_from_time", "Entry Time (24H)", FormFieldInputType.TIME, "rfid_gate", 4, default_value="00:00"),
-        _builtin_field("valid_until_time", "Exit Cutoff Time (24H)", FormFieldInputType.TIME, "rfid_gate", 5, default_value="23:59"),
+        _builtin_field(
+            "valid_from_time",
+            "Entry Time (24H)",
+            FormFieldInputType.TIME,
+            "rfid_gate",
+            4,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Exit Cutoff Time (24H)",
+            FormFieldInputType.TIME,
+            "rfid_gate",
+            5,
+            default_value="23:59",
+        ),
     ]
     return (
         "Daily Visitor Pass Check-In",
@@ -2710,9 +2877,7 @@ class FormTemplateService:
         session: AsyncSession,
     ) -> None:
         """Seed station-standard units/squadrons cleanly when the unit catalog is empty."""
-        existing = set(
-            (await session.execute(select(StationUnitEntry.unit_code))).scalars().all()
-        )
+        existing = set((await session.execute(select(StationUnitEntry.unit_code))).scalars().all())
         if existing:
             return
         now_utc = datetime.now(UTC)

@@ -1338,7 +1338,7 @@ class DependentFamilyEnrollRequest(_BaseIdentityEnrollRequest):
 
 
 class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
-    """Module 3: Multi-employer domestic servants (.S1), their family/guests, and quarter guests (.G1)."""
+    """Module 3: Domestic staff (.S1), their family/guests, and quarter guests (.G1)."""
 
     enrollment_module: Literal[EnrollmentModule.DOMESTIC_AND_GUEST] = (
         EnrollmentModule.DOMESTIC_AND_GUEST
@@ -1368,16 +1368,20 @@ class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
         primary_count = sum(1 for item in self.sponsors if item.is_primary_sponsor)
         if primary_count > 1:
             raise ValueError("At most one sponsor may be marked is_primary_sponsor=True")
-        if self.category in {
-            StationCategory.QUARTER_GUEST,
-            StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST,
-        } and len(self.sponsors) != 1:
+        if (
+            self.category
+            in {
+                StationCategory.QUARTER_GUEST,
+                StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST,
+            }
+            and len(self.sponsors) != 1
+        ):
             raise ValueError(f"{self.category.value} requires exactly one sponsoring identity")
         return self
 
 
 class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
-    """Module 4: 2-tier contractors, MES, partner agencies, service visitors, shops, dhabas, and mess staff."""
+    """Module 4: 2-tier contractors, MES, partner agencies, service visitors, and shops/mess."""
 
     enrollment_module: Literal[EnrollmentModule.CONTRACTOR_INSTITUTIONAL] = (
         EnrollmentModule.CONTRACTOR_INSTITUTIONAL
@@ -1686,6 +1690,7 @@ class SchoolGuardianInput(_ImmutableContract):
     @classmethod
     def _validate_guardian_residency(cls, value: Any) -> str:
         return normalize_residency_type(value)
+
     rfid_card_no: str | None = None
     gov_id_verified_offline: bool = False
     gov_id_type: str | None = None
@@ -1722,6 +1727,7 @@ class SchoolEnrollRequest(_ImmutableContract):
     @classmethod
     def _validate_school_residency(cls, value: Any) -> str:
         return normalize_residency_type(value)
+
     valid_from: date
     valid_until: date
     guardians: list[SchoolGuardianInput] = Field(min_length=1)
@@ -2242,7 +2248,9 @@ class VisitorPassCreateRequest(_ImmutableContract):
         if value is True:
             return "RC/DL Verified"
         normalized = _normalize_optional_text(str(value), "rc_dl_verified")
-        return _assert_dpdp_safe_str(normalized, "rc_dl_verified") if normalized is not None else None
+        return (
+            _assert_dpdp_safe_str(normalized, "rc_dl_verified") if normalized is not None else None
+        )
 
     @field_validator("visit_kind", mode="before")
     @classmethod
@@ -2449,6 +2457,7 @@ class VisitorPassResponse(_ResponseContract):
     def _coerce_visitor_resp_times(cls, value: Any, info: Any) -> str:
         default_val = "00:00" if str(info.field_name) == "valid_from_time" else "23:59"
         return normalize_time_24h(value, str(info.field_name)) or default_val
+
     checked_out_at: datetime | None
     checked_out_gate_id: str | None
     status: VisitorPassStatus
@@ -3505,6 +3514,7 @@ class RuleConditionSpec(_ImmutableContract):
         if not value:
             return []
         return [normalize_residency_type(item, field_label="residency_types") for item in value]
+
     pv_statuses: list[PoliceVerificationStatus] = Field(default_factory=list)
     custom_metadata_equals: dict[str, Any] = Field(default_factory=dict)
 

@@ -1008,9 +1008,7 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
             super().__init__()
             self.written_roster: dict[str, Any] | None = None
 
-        async def run(
-            self, args: Sequence[str], *, timeout_sec: float
-        ) -> tuple[int, bytes, bytes]:
+        async def run(self, args: Sequence[str], *, timeout_sec: float) -> tuple[int, bytes, bytes]:
             self.commands.append(list(args))
             if args == ["devices", "-l"]:
                 return (0, self.devices_stdout.encode("utf-8"), b"")
@@ -1022,9 +1020,7 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
                 cmd_str = " ".join(args[3:])
                 if "/sdcard/user/afs_roster.json" in cmd_str and "printf '%s' '" in cmd_str:
                     b64_part = cmd_str.split("printf '%s' '", 1)[1].split("'", 1)[0]
-                    self.written_roster = json.loads(
-                        base64.b64decode(b64_part).decode("utf-8")
-                    )
+                    self.written_roster = json.loads(base64.b64decode(b64_part).decode("utf-8"))
                     return (0, b"OK", b"")
                 return (0, self.shell_stdout.encode("utf-8"), b"")
             return await super().run(args, timeout_sec=timeout_sec)
@@ -1211,7 +1207,8 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
     assert runner.written_roster["has_more"] is True
     assert runner.written_roster["total_count"] == 13
     assert any(
-        cmd[2:] == [
+        cmd[2:]
+        == [
             "shell",
             "am",
             "start",
@@ -1296,9 +1293,7 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
             super().__init__()
             self.installed = False
 
-        async def run(
-            self, args: Sequence[str], *, timeout_sec: float
-        ) -> tuple[int, bytes, bytes]:
+        async def run(self, args: Sequence[str], *, timeout_sec: float) -> tuple[int, bytes, bytes]:
             self.commands.append(list(args))
             if len(args) >= 3 and args[2] == "install":
                 self.installed = True
@@ -1314,9 +1309,7 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
     assert await apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk) is True
 
     class _ApkFailRunner(_MockAdbRunner):
-        async def run(
-            self, args: Sequence[str], *, timeout_sec: float
-        ) -> tuple[int, bytes, bytes]:
+        async def run(self, args: Sequence[str], *, timeout_sec: float) -> tuple[int, bytes, bytes]:
             if len(args) >= 3 and args[2] == "install":
                 return (1, b"", b"INSTALL_FAILED_ABORTED")
             if len(args) >= 3 and args[2] == "shell" and "pm path" in " ".join(args[3:]):
@@ -1328,8 +1321,7 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
 
     disabled_apk_adapter = WorkstationAdbBreathalyzerAdapter(enabled=False, runner=apk_runner)
     assert (
-        await disabled_apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk)
-        is False
+        await disabled_apk_adapter.ensure_companion_apk_installed("SC806DEV01", fake_apk) is False
     )
     await disabled_apk_adapter.sync_roster_to_device("SC806DEV01", roster_items=[])
     await disabled_apk_adapter.trigger_device_popup(

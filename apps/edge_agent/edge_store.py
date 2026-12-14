@@ -26,7 +26,6 @@ from shared_contracts.enums import (
     PoliceVerificationStatus,
     PresenceState,
     PunchDecision,
-    ResidencyType,
     RfidCardColorBatch,
     RfidCardStatus,
     SecurityZone,
@@ -1761,9 +1760,7 @@ class EdgeStore:
             try:
                 parsed = json.loads(raw)
                 if isinstance(parsed, dict):
-                    mapping = {
-                        str(k): int(v) for k, v in parsed.items() if isinstance(v, int)
-                    }
+                    mapping = {str(k): int(v) for k, v in parsed.items() if isinstance(v, int)}
             except (json.JSONDecodeError, ValueError):
                 mapping = {}
         if mapping.get(cleaned) == version_code:

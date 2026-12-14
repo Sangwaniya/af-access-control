@@ -211,7 +211,7 @@ async def test_adms_live_38_fleet_wire_flow(
         assert opts["TimeZone"] == "330"
         assert opts["DuplicatePunchInterval"] == "1"
         assert (await term.ping()).status_code == 200
-    # Clear initial sync_pending_gate_purge barrier on PASS_SECTION desk after operator USERINFO queue
+    # Clear initial sync_pending_gate_purge barrier on PASS_SECTION desk after USERINFO queue
     await pass_gate_term.poll_commands_once()
 
     # Create Contractor Day window (08:00-17:50 Mon-Sat on G2_MAIN + G5_TECH)
@@ -304,7 +304,7 @@ async def test_adms_live_38_fleet_wire_flow(
     assert trig_resp.status_code == 200, trig_resp.text
     assert trig_resp.json()["queued_commands"] == 2
 
-    # Pass Gate polls /getrequest.aspx, executes CLEAR_LOG + USERINFO + ENROLL_BIO, pushes BIODATA + BIOPHOTO
+    # Pass Gate polls /getrequest.aspx, runs CLEAR_LOG+USERINFO+ENROLL_BIO, pushes bio back
     pass_gate_cmds = await pass_gate_term.poll_commands_once()
     assert len(pass_gate_cmds) == 3
     assert {"CLEAR_LOG", "DATA", "ENROLL_BIO"}.issubset({item["cmd"] for item in pass_gate_cmds})

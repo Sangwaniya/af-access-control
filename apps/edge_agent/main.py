@@ -503,8 +503,10 @@ async def _record_and_publish_ba_result(
             saved_keys.clear()
         saved_keys.add(dedup_key)
 
-    mode_label = "Passive" if notes and "passive" in notes.lower() else (
-        "Auto" if notes and "auto" in notes.lower() else actor_service_no
+    mode_label = (
+        "Passive"
+        if notes and "passive" in notes.lower()
+        else ("Auto" if notes and "auto" in notes.lower() else actor_service_no)
     )
     local_record = {
         "id": str(response.id),
@@ -887,9 +889,7 @@ def create_edge_app(
         async with lock:
             armed_snap = cast(dict[str, Any] | None, ba_bridge_state.get("armed_session"))
             armed_uid = (
-                str(armed_snap.get("session_uid") or "").strip() or None
-                if armed_snap
-                else None
+                str(armed_snap.get("session_uid") or "").strip() or None if armed_snap else None
             )
             if _is_duplicate_live_signal(
                 ba_bridge_state,
@@ -931,15 +931,9 @@ def create_edge_app(
                     bac_val=bac_val,
                     captured_at=now_utc,
                     session_uid=armed_uid,
-                    employee_id=(
-                        str(armed_snap.get("employee_id") or "")
-                        if armed_snap
-                        else None
-                    ),
+                    employee_id=(str(armed_snap.get("employee_id") or "") if armed_snap else None),
                     display_pass_code=(
-                        str(armed_snap.get("display_pass_code") or "")
-                        if armed_snap
-                        else None
+                        str(armed_snap.get("display_pass_code") or "") if armed_snap else None
                     ),
                 )
             elif matched_name == "No User Selected":
@@ -1426,10 +1420,9 @@ def create_edge_app(
             live_mem = cast(dict[str, Any] | None, ba_state.get("last_live_capture"))
             if not payload.refused_test and live_mem is not None:
                 captured_at_mem = cast(datetime | None, live_mem.get("captured_at"))
-                if (
-                    captured_at_mem is not None
-                    and (datetime.now(UTC) - captured_at_mem) <= timedelta(seconds=90)
-                ):
+                if captured_at_mem is not None and (
+                    datetime.now(UTC) - captured_at_mem
+                ) <= timedelta(seconds=90):
                     health = await adb_dep.probe_device_health()
                     if (
                         health.state is EdgeHardwareDeviceState.CONNECTED_READY
@@ -1497,15 +1490,11 @@ def create_edge_app(
                 with suppress(AdbDeviceError, AdbCommandError):
                     xls_recs = await adb_dep.pull_xls_records(reading.device_serial)
                     if xls_recs:
-                        ba_state["last_synced_xls_serial_no"] = max(
-                            r.serial_no for r in xls_recs
-                        )
+                        ba_state["last_synced_xls_serial_no"] = max(r.serial_no for r in xls_recs)
             subject_label = "Selected Subject"
             prev_armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
             prev_uid = (
-                str(prev_armed.get("session_uid") or "").strip() or None
-                if prev_armed
-                else None
+                str(prev_armed.get("session_uid") or "").strip() or None if prev_armed else None
             )
             subject_code: str | None = (
                 str(prev_armed.get("display_pass_code") or "") if prev_armed else None
@@ -1528,9 +1517,7 @@ def create_edge_app(
                 bac_val=ba_req.bac_mg_per_100ml,
                 captured_at=response.checked_at,
                 session_uid=prev_uid,
-                employee_id=(
-                    str(prev_armed.get("employee_id") or "") if prev_armed else None
-                ),
+                employee_id=(str(prev_armed.get("employee_id") or "") if prev_armed else None),
                 display_pass_code=subject_code,
             )
             await _clear_armed_ba_session(
@@ -1595,14 +1582,10 @@ def create_edge_app(
             armed_active=armed is not None,
             armed_employee_name=str(armed.get("employee_name")) if armed else None,
             armed_pass_code=(
-                str(armed.get("display_pass_code") or armed.get("employee_id"))
-                if armed
-                else None
+                str(armed.get("display_pass_code") or armed.get("employee_id")) if armed else None
             ),
             armed_identity_id=(
-                str(armed.get("identity_id"))
-                if armed and armed.get("identity_id")
-                else None
+                str(armed.get("identity_id")) if armed and armed.get("identity_id") else None
             ),
         )
 
@@ -1702,14 +1685,10 @@ def create_edge_app(
             armed_active=armed is not None,
             armed_employee_name=str(armed.get("employee_name")) if armed else None,
             armed_pass_code=(
-                str(armed.get("display_pass_code") or armed.get("employee_id"))
-                if armed
-                else None
+                str(armed.get("display_pass_code") or armed.get("employee_id")) if armed else None
             ),
             armed_identity_id=(
-                str(armed.get("identity_id"))
-                if armed and armed.get("identity_id")
-                else None
+                str(armed.get("identity_id")) if armed and armed.get("identity_id") else None
             ),
         )
 
@@ -1881,11 +1860,7 @@ def create_edge_app(
         """Return paginated recent punch-in users for this BA workstation's gate."""
         del principal
         active_gate = await sync_dep.get_active_ba_gate_id()
-        target_gate = (
-            gate_id.strip().upper()
-            if gate_id and gate_id.strip()
-            else active_gate
-        )
+        target_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else active_gate
         page = await sync_dep.list_recent_punches_page(
             gate_id=target_gate,
             limit=limit,
@@ -2000,11 +1975,7 @@ def create_edge_app(
     ) -> dict[str, Any]:
         """Serve real recent FRT punches over USB adb-reverse for com.afs.breathcapsule."""
         active_gate = await sync_dep.get_active_ba_gate_id()
-        target_gate = (
-            gate_id.strip().upper()
-            if gate_id and gate_id.strip()
-            else active_gate
-        )
+        target_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else active_gate
         page = await sync_dep.list_recent_punches_page(
             gate_id=target_gate,
             limit=limit,
@@ -2090,9 +2061,7 @@ def create_edge_app(
             cached.display_pass_code
             if cached is not None
             else (
-                punch_match.display_pass_code
-                if punch_match is not None
-                else (pass_raw or emp_raw)
+                punch_match.display_pass_code if punch_match is not None else (pass_raw or emp_raw)
             )
         )
         resolved_emp_id = (
@@ -2287,17 +2256,12 @@ def create_edge_app(
             device_serial_hint: str | None = None
             if adb_dep.enabled:
                 health = await adb_dep.probe_device_health()
-                if (
-                    health.state is EdgeHardwareDeviceState.CONNECTED_READY
-                    and health.device_serial
-                ):
+                if health.state is EdgeHardwareDeviceState.CONNECTED_READY and health.device_serial:
                     device_serial_hint = health.device_serial
 
             armed_snap = cast(dict[str, Any] | None, ba_state.get("armed_session"))
             active_uid = session_uid or (
-                str(armed_snap.get("session_uid") or "").strip() or None
-                if armed_snap
-                else None
+                str(armed_snap.get("session_uid") or "").strip() or None if armed_snap else None
             )
             dedup_key = (
                 f"LIVE:{active_uid or emp_hint or 'AUTO'}:{date_str}:{time_str}:{bac_val:.3f}"

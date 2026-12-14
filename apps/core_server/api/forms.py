@@ -363,11 +363,7 @@ async def export_form_configs(
     except FormTemplateNotFoundError as exc:
         raise _translate_form_error(exc) from exc
     await session.commit()
-    slug = (
-        template_key.strip().lower()
-        if template_key
-        else "all_templates"
-    )
+    slug = template_key.strip().lower() if template_key else "all_templates"
     safe_slug = "".join(ch if ch.isalnum() or ch in {"-", "_"} else "_" for ch in slug)
     return Response(
         content=bundle.model_dump_json(indent=2),
