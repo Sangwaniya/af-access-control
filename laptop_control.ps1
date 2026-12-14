@@ -1,5 +1,5 @@
 param(
-    [ValidateSet("SetupAll", "SetupServer", "UpdateSoftware", "BuildUsbUpdate", "InstallDesktopApp", "Status")]
+    [ValidateSet("SetupAll", "SetupServer", "UpdateSoftware", "UpdateServer", "BuildUsbUpdate", "InstallDesktopApp", "Status")]
     [string]$Action = "SetupAll",
     [string]$ServerUser = "afs-admin",
     [string]$WorkstationUser = "pc2",
@@ -24,7 +24,9 @@ function Invoke-RemoteBash([string]$TargetUser, [string]$TargetIp, [string]$Scri
 }
 
 function Build-LocalBundle {
-    Write-Host "==> [Laptop] Building offline React UI (ui_dist) & packaging repo..." -ForegroundColor Cyan
+    Write-Host "==> [Laptop] Typechecking, building offline React UI (ui_dist) & packaging repo..." -ForegroundColor Cyan
+    npm.cmd --prefix apps/web_console run typecheck
+    if ($LASTEXITCODE -ne 0) { throw "UI typecheck failed" }
     npm.cmd --prefix apps/web_console run build
     if ($LASTEXITCODE -ne 0) { throw "UI build failed" }
 
@@ -221,7 +223,7 @@ Write-Host "==> [2/4] Deploying Software Bundle & Running DB Migrations on Serve
 scp ".\dist\afs-bundle.tar.gz" "${ServerUser}@${SshServerIp}:/tmp/afs-bundle.tar.gz"
 Invoke-RemoteBash $ServerUser $SshServerIp @"
 mkdir -p /opt/afs-sulur
-rm -rf /opt/afs-sulur/apps/core_server/ui_dist/assets
+rm -rf /opt/afs-sulur/apps/core_server/ui_dist
 tar -xzf /tmp/afs-bundle.tar.gz -C /opt/afs-sulur
 if [ ! -d /opt/afs-sulur/.venv ]; then
   python3 -m venv /opt/afs-sulur/.venv
@@ -527,10 +529,11 @@ systemctl restart caddy
 "@
 }
 
-Write-Host "==> Syncing Software Bundle to Ubuntu Workstation ($WorkstationUser@$SshWorkstationIp)..." -ForegroundColor Cyan
-scp ".\dist\afs-bundle.tar.gz" "${WorkstationUser}@${SshWorkstationIp}:/tmp/afs-bundle.tar.gz"
-Invoke-RemoteBash $WorkstationUser $SshWorkstationIp @"
-rm -rf /opt/afs-sulur-edge/apps/core_server/ui_dist/assets
+if ($Action -ne "UpdateServer") {
+    Write-Host "==> Syncing Software Bundle to Ubuntu Workstation ($WorkstationUser@$SshWorkstationIp)..." -ForegroundColor Cyan
+    scp ".\dist\afs-bundle.tar.gz" "${WorkstationUser}@${SshWorkstationIp}:/tmp/afs-bundle.tar.gz"
+    Invoke-RemoteBash $WorkstationUser $SshWorkstationIp @"
+rm -rf /opt/afs-sulur-edge/apps/core_server/ui_dist
 tar -xzf /tmp/afs-bundle.tar.gz -C /opt/afs-sulur-edge
 cp -f /opt/afs-sulur-edge/infra/mint_workstation/51-afs-workstation-hardware.rules /etc/udev/rules.d/ 2>/dev/null || true
 udevadm control --reload-rules && udevadm trigger || true
@@ -568,6 +571,9 @@ systemctl daemon-reload
 systemctl enable afs-edge-agent.service
 systemctl restart afs-edge-agent.service
 "@
+} else {
+    Write-Host "==> Skipping Ubuntu Workstation sync (-Action UpdateServer)." -ForegroundColor Yellow
+}
 
 Write-Host ""
 Write-Host "======================================================================" -ForegroundColor Green
