@@ -80,10 +80,12 @@ export type StationCategory =
   | "DSC_PERSONNEL"
   | "FAMILY_DEPENDENT"
   | "DOMESTIC_SERVANT"
+  | "DOMESTIC_SERVANT_FAMILY_GUEST"
   | "QUARTER_GUEST"
   | "MES_WORKER"
   | "PARTNER_AGENCY"
   | "COMMERCIAL_SHOP_MESS"
+  | "SERVICE_VISITOR"
   | "SCHOOL_GUARDIAN_STUDENT"
   | "EX_SERVICEMAN";
 
@@ -109,7 +111,9 @@ export type IdentityStatus =
 export type ResidencyType =
   | "INSIDE_QUARTER"
   | "OUTSIDE_CIVIL"
-  | "INSTITUTIONAL_ENCLAVE";
+  | "INSTITUTIONAL_ENCLAVE"
+  | "LIVING_IN_CPL_BELOW"
+  | (string & {});
 
 export type PoliceVerificationStatus =
   | "NOT_REQUIRED"
@@ -138,6 +142,7 @@ export type VisitorPassStatus =
   | "CHECKED_IN_ACTIVE"
   | "CHECKED_OUT_CLOSED"
   | "OVERSTAY_ALERT"
+  | "EXPIRED"
   | "REVOKED";
 
 export type BreathalyzerResult =
@@ -244,11 +249,16 @@ export const MODULE_CATEGORY_OPTIONS: Record<
     "DSC_PERSONNEL",
   ],
   DEPENDENT_FAMILY: ["FAMILY_DEPENDENT"],
-  DOMESTIC_AND_GUEST: ["DOMESTIC_SERVANT", "QUARTER_GUEST"],
+  DOMESTIC_AND_GUEST: [
+    "DOMESTIC_SERVANT",
+    "DOMESTIC_SERVANT_FAMILY_GUEST",
+    "QUARTER_GUEST",
+  ],
   CONTRACTOR_INSTITUTIONAL: [
     "MES_WORKER",
     "PARTNER_AGENCY",
     "COMMERCIAL_SHOP_MESS",
+    "SERVICE_VISITOR",
   ],
   SCHOOL_AND_VETERAN: ["SCHOOL_GUARDIAN_STUDENT", "EX_SERVICEMAN"],
 };
@@ -456,12 +466,24 @@ export interface IdentityUpdateRequest {
   residency_type?: ResidencyType;
   quarter_or_address?: string | null;
   phone?: string | null;
+  father_name?: string | null;
+  gender?: string | null;
+  id_card_number_masked?: string | null;
+  date_of_birth?: string | null;
+  height_cm?: number | null;
+  eye_color?: string | null;
+  hair_color?: string | null;
+  visible_identification_mark?: string | null;
+  work_type?: string | null;
+  work_place?: string | null;
+  purpose_or_place?: string | null;
   rfid_card_no?: string | null;
   is_govt_employee?: boolean;
   gov_id_verified_offline?: boolean;
   gov_id_type?: string | null;
   pv_status?: PoliceVerificationStatus;
   pv_reference_no?: string | null;
+  pv_reference_date?: string | null;
   pv_valid_until?: string | null;
   valid_from?: string;
   valid_from_time?: string;
@@ -491,11 +513,27 @@ export interface IdentityDetailResponse {
   residency_type: ResidencyType;
   quarter_or_address: string | null;
   phone: string | null;
+  father_name?: string | null;
+  gender?: string | null;
+  id_card_number_masked?: string | null;
+  date_of_birth?: string | null;
+  height_cm?: number | null;
+  eye_color?: string | null;
+  hair_color?: string | null;
+  visible_identification_mark?: string | null;
+  work_type?: string | null;
+  work_place?: string | null;
+  purpose_or_place?: string | null;
   rfid_card_no: string | null;
   is_govt_employee: boolean;
   pv_status: PoliceVerificationStatus;
   pv_reference_no: string | null;
+  pv_reference_date?: string | null;
   pv_valid_until: string | null;
+  has_profile_photo?: boolean;
+  leave_ignored_from?: string | null;
+  leave_ignored_until?: string | null;
+  leave_reason?: string | null;
   gov_id_verified_offline: boolean;
   gov_id_type: string | null;
   valid_from: string;
@@ -587,6 +625,7 @@ export interface RfidPoolSeedResponse {
 export interface VisitorPrintableSummary {
   pass_number: string;
   visitor_full_name: string;
+  visitor_gender?: string | null;
   assigned_zone: SecurityZone;
   granular_subzones: string[];
   host_summary: string;
@@ -594,6 +633,12 @@ export interface VisitorPrintableSummary {
   rfid_card_label: string | null;
   valid_from_ist: string;
   valid_until_ist: string;
+  valid_from_time?: string | null;
+  valid_until_time?: string | null;
+  visit_kind?: string | null;
+  place_of_visit?: string | null;
+  permanent_address?: string | null;
+  remarks?: string | null;
   id_redaction_status: string;
   approved_by: string;
 }
@@ -604,6 +649,14 @@ export interface VisitorPassResponse {
   visitor_full_name: string;
   visitor_phone: string | null;
   locality_summary: string | null;
+  visitor_gender?: string | null;
+  permanent_address?: string | null;
+  id_card_number_masked?: string | null;
+  visit_kind?: string | null;
+  place_of_visit?: string | null;
+  rc_dl_verified?: boolean;
+  nationality?: string | null;
+  remarks?: string | null;
   id_verification_source: string;
   id_redaction_status: string;
   has_visitor_photo: boolean;
@@ -626,7 +679,9 @@ export interface VisitorPassResponse {
   purpose_of_visit: string;
   checked_in_gate_id: string;
   valid_from: string;
+  valid_from_time?: string | null;
   valid_until: string;
+  valid_until_time?: string | null;
   checked_out_at: string | null;
   checked_out_gate_id: string | null;
   status: VisitorPassStatus;
@@ -888,6 +943,12 @@ export interface LivePresenceSummaryResponse {
   total_identities_inside: number;
   quarter_residents_inside: number;
   outside_workers_inside: number;
+  living_in_total?: number;
+  living_in_inside?: number;
+  living_in_outside?: number;
+  living_in_on_leave?: number;
+  living_in_outside_after_cutoff?: number;
+  living_in_cutoff_time?: string;
   by_category_inside: Record<string, number>;
   active_visitors_inside: number;
   visitors_by_zone: Record<string, number>;
@@ -906,6 +967,12 @@ export interface EnteredNotExitedItem {
   category_or_zone: string;
   unit_or_host: string | null;
   residency_type: ResidencyType | null;
+  phone?: string | null;
+  quarter_or_address?: string | null;
+  rank_or_title?: string | null;
+  presence_state?: PresenceState | null;
+  is_on_leave?: boolean;
+  leave_ignored_until?: string | null;
   entered_at: string;
   gate_id: string;
   duration_inside_minutes: number;
@@ -944,6 +1011,7 @@ export interface CommandLogSearchItem {
   full_name_snapshot: string | null;
   category_snapshot: string | null;
   unit_or_org: string | null;
+  residency_type?: string | null;
   verify_method: VerificationMethod;
   decision: PunchDecision;
   resulting_presence: PresenceState | null;
@@ -1094,6 +1162,7 @@ export interface StationPolicyPayload {
   watchdog_shift_grace_minutes: number;
   watchdog_max_outsider_hours: number;
   watchdog_max_vehicle_hours: number;
+  living_in_cutoff_time?: string;
   custom_field_definitions: CustomFieldDefinition[];
 }
 
@@ -1271,6 +1340,9 @@ export interface OperatorDetailResponse {
   can_approve_passes: boolean;
   device_pin: number | null;
   is_active: boolean;
+  is_device_super_admin?: boolean;
+  linked_identity_id?: string | null;
+  device_admin_valid_until?: string | null;
   face_enrolled: boolean;
   fingerprint_enrolled: boolean;
   biometric_count: number;
@@ -1297,6 +1369,9 @@ export interface OperatorCreateRequest {
   password: string;
   can_approve_passes: boolean;
   enroll_on_frt: boolean;
+  is_device_super_admin?: boolean;
+  linked_identity_id?: string | null;
+  device_admin_valid_until?: string | null;
   form_template_key?: string | null;
   custom_metadata?: Record<string, unknown>;
 }
@@ -1309,6 +1384,9 @@ export interface OperatorUpdateRequest {
   is_active?: boolean;
   new_password?: string;
   enroll_on_frt?: boolean;
+  is_device_super_admin?: boolean;
+  linked_identity_id?: string | null;
+  device_admin_valid_until?: string | null;
   custom_metadata?: Record<string, unknown>;
 }
 
@@ -1949,4 +2027,154 @@ export interface FormConfigRestoreResponse {
   updated_count: number;
   restored_keys: string[];
   templates: FormTemplateResponse[];
+}
+
+export interface LivingInPersonItem {
+  identity_id: string;
+  display_pass_code: string;
+  service_or_emp_no: string | null;
+  rank_or_title: string | null;
+  full_name: string;
+  unit_or_org: string | null;
+  quarter_or_address: string | null;
+  phone: string | null;
+  presence_state: PresenceState;
+  last_accepted_punch_at: string | null;
+  last_gate_id: string | null;
+  leave_ignored_from: string | null;
+  leave_ignored_until: string | null;
+  leave_reason: string | null;
+  is_on_leave: boolean;
+  is_after_cutoff_alert: boolean;
+}
+
+export interface LivingInTrackerResponse {
+  as_of_utc: string;
+  cutoff_time_ist: string;
+  is_currently_after_cutoff: boolean;
+  total_count: number;
+  inside_count: number;
+  outside_count: number;
+  on_leave_count: number;
+  outside_after_cutoff_count: number;
+  items: LivingInPersonItem[];
+}
+
+export interface LivingInLeaveRequest {
+  leave_from: string;
+  leave_until: string;
+  reason?: string | null;
+}
+
+export interface LivingInManualPresenceRequest {
+  target_state: PresenceState;
+  gate_id?: string;
+  reason?: string | null;
+}
+
+export interface LivingInCutoffUpdateRequest {
+  cutoff_time: string;
+  reason?: string;
+}
+
+export type CommandKpiBoxKey =
+  | "TOTAL_IDENTITIES_INSIDE"
+  | "QUARTER_RESIDENTS_INSIDE"
+  | "OUTSIDE_WORKERS_INSIDE"
+  | "LIVING_IN_OUTSIDE"
+  | "ACTIVE_VISITORS_INSIDE"
+  | "VEHICLES_INSIDE"
+  | "OPEN_ALERTS";
+
+export interface CommandKpiDrilldownResponse {
+  box_key: CommandKpiBoxKey;
+  title: string;
+  as_of_utc: string;
+  total_count: number;
+  items: EnteredNotExitedItem[];
+}
+
+export interface StationUnitCreateRequest {
+  unit_code: string;
+  display_name: string;
+  parent_group?: string | null;
+}
+
+export interface StationUnitResponse {
+  id: string;
+  unit_code: string;
+  display_name: string;
+  parent_group: string | null;
+  is_active: boolean;
+  created_by_service_no: string;
+  created_at: string;
+}
+
+export interface RfidDailyResetResponse {
+  released_count: number;
+  released_card_numbers: number[];
+  expired_passes_closed: number;
+  as_of_utc: string;
+}
+
+export interface PassCardFieldPlacement {
+  field_key: string;
+  label: string;
+  side: "FRONT" | "BACK";
+  x_pct: number;
+  y_pct: number;
+  width_pct?: number | null;
+  height_pct?: number | null;
+  font_size_px: number;
+  font_weight: "400" | "600" | "700" | "800";
+  color: string;
+  text_align: "left" | "center" | "right";
+  show_label: boolean;
+  is_visible: boolean;
+}
+
+export interface PassCardLayoutConfig {
+  card_width_mm: number;
+  card_height_mm: number;
+  front_bg_color: string;
+  front_accent_color: string;
+  back_bg_color: string;
+  back_accent_color: string;
+  front_bg_image_b64?: string | null;
+  back_bg_image_b64?: string | null;
+  header_title: string;
+  header_subtitle: string;
+  back_terms: string[];
+  fields: PassCardFieldPlacement[];
+}
+
+export interface PassCardTemplateCreateRequest {
+  template_key: string;
+  title: string;
+  target_category?: string | null;
+  description?: string | null;
+  layout_config: PassCardLayoutConfig;
+}
+
+export interface PassCardTemplateUpdateRequest {
+  title?: string | null;
+  target_category?: string | null;
+  description?: string | null;
+  is_active?: boolean | null;
+  layout_config?: PassCardLayoutConfig | null;
+}
+
+export interface PassCardTemplateResponse {
+  id: string;
+  template_key: string;
+  title: string;
+  target_category: string | null;
+  description: string | null;
+  is_builtin_default: boolean;
+  is_active: boolean;
+  version_no: number;
+  layout_config: PassCardLayoutConfig;
+  updated_by_service_no: string;
+  created_at: string;
+  updated_at: string;
 }

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, time, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
+
+import base64
 
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -54,11 +56,13 @@ from shared_contracts.schemas import (
     EdgeDeviceSyncDirective,
     RfidCardResponse,
     RfidCardStatusUpdateRequest,
+    RfidDailyResetResponse,
     RfidPoolSeedResponse,
     VisitorPassCheckoutRequest,
     VisitorPassCreateRequest,
     VisitorPassResponse,
     VisitorPrintableSummary,
+    parse_time_24h_to_time,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -125,6 +129,102 @@ def _visitor_audit_snapshot(visitor_pass: VisitorPass) -> dict[str, Any]:
         "rfid_card_number": visitor_pass.rfid_card_number,
         "status": visitor_pass.status.value,
     }
+
+
+async def unlink_expired_visitor_rfid_cards_in_session(
+    session: AsyncSession,
+    *,
+    as_of_time: datetime | None = None,
+    audit_service: AuditService | None = None,
+    actor: OperatorPrincipal | None = None,
+    commit: bool = False,
+) -> RfidDailyResetResponse:
+    """Return expired or completed visitor RFID cards to AVAILABLE while keeping pass history."""
+    now_utc = _ensure_aware_utc(as_of_time) if as_of_time is not None else datetime.now(UTC)
+    expired_closed = 0
+    active_expired_rows = (
+        (
+            await session.execute(
+                select(VisitorPass).where(
+                    VisitorPass.status.in_(
+                        [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
+                    ),
+                    VisitorPass.valid_until <= now_utc,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    for vp in active_expired_rows:
+        vp.status = VisitorPassStatus.EXPIRED
+        vp.updated_at = now_utc
+        expired_closed += 1
+
+    issued_cards = (
+        (
+            await session.execute(
+                select(RfidCardInventory).where(
+                    RfidCardInventory.status == RfidCardStatus.ISSUED,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    linked_ids = [c.current_visitor_pass_id for c in issued_cards if c.current_visitor_pass_id]
+    linked_passes: dict[UUID, VisitorPass] = {}
+    if linked_ids:
+        p_rows = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id.in_(linked_ids)))
+        ).scalars().all()
+        linked_passes = {p.id: p for p in p_rows}
+
+    released_nums: list[int] = []
+    for card in issued_cards:
+        linked = (
+            linked_passes.get(card.current_visitor_pass_id)
+            if card.current_visitor_pass_id
+            else None
+        )
+        should_release = (
+            linked is None
+            or linked.status
+            not in {VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT}
+            or _ensure_aware_utc(linked.valid_until) <= now_utc
+        )
+        if should_release:
+            card.status = RfidCardStatus.AVAILABLE
+            card.current_visitor_pass_id = None
+            card.updated_at = now_utc
+            released_nums.append(card.card_number)
+
+    if (released_nums or expired_closed) and actor is not None and audit_service is not None:
+        await audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="VISITOR_RFID_DAILY_UNLINK",
+            target_type="rfid_card_inventory",
+            target_id="POOL-001-200",
+            after_state={
+                "released_count": len(released_nums),
+                "released_card_numbers": released_nums,
+                "expired_passes_closed": expired_closed,
+            },
+        )
+    if commit and (released_nums or expired_closed):
+        await session.commit()
+    elif released_nums or expired_closed:
+        await session.flush()
+
+    return RfidDailyResetResponse(
+        released_count=len(released_nums),
+        released_card_numbers=sorted(released_nums),
+        expired_passes_closed=expired_closed,
+        as_of_utc=now_utc,
+    )
 
 
 class VisitorService:
@@ -272,6 +372,10 @@ class VisitorService:
         printable_summary = VisitorPrintableSummary(
             pass_number=visitor_pass.pass_number,
             visitor_full_name=visitor_pass.visitor_full_name,
+            visitor_gender=visitor_pass.visitor_gender,
+            visit_kind=visitor_pass.visit_kind,
+            place_of_visit=visitor_pass.place_of_visit,
+            has_visitor_photo=(visitor_pass.visitor_photo_encrypted is not None),
             assigned_zone=visitor_pass.assigned_zone,
             granular_subzones=list(visitor_pass.granular_subzones),
             host_summary=host_summary,
@@ -292,6 +396,14 @@ class VisitorService:
             visitor_full_name=visitor_pass.visitor_full_name,
             visitor_phone=visitor_pass.visitor_phone,
             locality_summary=visitor_pass.locality_summary,
+            visitor_gender=visitor_pass.visitor_gender,
+            permanent_address=visitor_pass.permanent_address,
+            id_card_number_masked=visitor_pass.id_card_number_masked,
+            visit_kind=visitor_pass.visit_kind,
+            place_of_visit=visitor_pass.place_of_visit,
+            rc_dl_verified=visitor_pass.rc_dl_verified,
+            nationality=visitor_pass.nationality,
+            remarks=visitor_pass.remarks,
             id_verification_source=visitor_pass.id_verification_source,
             id_redaction_status=visitor_pass.id_redaction_status,
             has_visitor_photo=(visitor_pass.visitor_photo_encrypted is not None),
@@ -322,7 +434,17 @@ class VisitorService:
             purpose_of_visit=visitor_pass.purpose_of_visit,
             checked_in_gate_id=visitor_pass.checked_in_gate_id,
             valid_from=valid_from_utc,
+            valid_from_time=(
+                visitor_pass.valid_from_time.strftime("%H:%M")
+                if getattr(visitor_pass, "valid_from_time", None) is not None
+                else "00:00"
+            ),
             valid_until=valid_until_utc,
+            valid_until_time=(
+                visitor_pass.valid_until_time.strftime("%H:%M")
+                if getattr(visitor_pass, "valid_until_time", None) is not None
+                else "23:59"
+            ),
             checked_out_at=_ensure_aware_utc_opt(visitor_pass.checked_out_at),
             checked_out_gate_id=visitor_pass.checked_out_gate_id,
             status=visitor_pass.status,
@@ -386,6 +508,23 @@ class VisitorService:
             already_existing_count=len(existing_nums),
         )
 
+    async def unlink_expired_visitor_rfid_cards(
+        self,
+        session: AsyncSession,
+        *,
+        as_of_time: datetime | None = None,
+        actor: OperatorPrincipal | None = None,
+        commit: bool = True,
+    ) -> RfidDailyResetResponse:
+        """Return expired or completed visitor RFID cards to AVAILABLE while keeping pass history."""
+        return await unlink_expired_visitor_rfid_cards_in_session(
+            session,
+            as_of_time=as_of_time,
+            audit_service=self._audit_service,
+            actor=actor,
+            commit=commit,
+        )
+
     async def list_rfid_cards(
         self,
         session: AsyncSession,
@@ -394,7 +533,8 @@ class VisitorService:
         color_batch: RfidCardColorBatch | None = None,
         allowed_zone: SecurityZone | None = None,
     ) -> list[RfidCardResponse]:
-        """List physical visitor RFID cards with optional status, batch, and zone filters."""
+        """List physical visitor RFID cards after auto-unlinking any expired pass cards."""
+        await self.unlink_expired_visitor_rfid_cards(session, commit=True)
         stmt = select(RfidCardInventory)
         if status is not None:
             stmt = stmt.where(RfidCardInventory.status == status)
@@ -487,6 +627,16 @@ class VisitorService:
 
         now_utc = datetime.now(UTC)
         now_ist = now_utc.astimezone(_IST_TZ)
+
+        if (
+            payload.checked_in_gate_id == "G4_KV_SCHOOL"
+            and payload.assigned_zone is not SecurityZone.SCHOOL_AMBER
+        ):
+            raise VisitorValidationError(
+                "KV School gate (G4_KV_SCHOOL) is strictly scoped to SCHOOL_AMBER visitor passes"
+            )
+
+        await self.unlink_expired_visitor_rfid_cards(session, as_of_time=now_utc, commit=False)
 
         visitor_full_name = payload.visitor_full_name
         locality_summary = payload.locality_summary
@@ -593,6 +743,14 @@ class VisitorService:
                 "visitor_full_name": visitor_full_name,
                 "visitor_phone": payload.visitor_phone,
                 "locality_summary": locality_summary,
+                "visitor_gender": payload.visitor_gender,
+                "permanent_address": payload.permanent_address,
+                "id_card_number_masked": payload.id_card_number_masked,
+                "visit_kind": payload.visit_kind,
+                "place_of_visit": payload.place_of_visit,
+                "rc_dl_verified": payload.rc_dl_verified,
+                "nationality": payload.nationality,
+                "remarks": payload.remarks,
                 "assigned_zone": payload.assigned_zone.value,
                 "granular_subzones": ",".join(payload.granular_subzones),
                 "host_identity_id": str(host.id),
@@ -605,6 +763,8 @@ class VisitorService:
                 "purpose_of_visit": payload.purpose_of_visit,
                 "checked_in_gate_id": payload.checked_in_gate_id,
                 "rfid_card_number": payload.rfid_card_number,
+                "valid_from_time": payload.valid_from_time,
+                "valid_until_time": payload.valid_until_time,
             }
             try:
                 (
@@ -637,6 +797,14 @@ class VisitorService:
             visitor_full_name=visitor_full_name,
             visitor_phone=payload.visitor_phone,
             locality_summary=locality_summary,
+            visitor_gender=payload.visitor_gender,
+            permanent_address=payload.permanent_address,
+            id_card_number_masked=payload.id_card_number_masked,
+            visit_kind=payload.visit_kind,
+            place_of_visit=payload.place_of_visit,
+            rc_dl_verified=payload.rc_dl_verified,
+            nationality=payload.nationality,
+            remarks=payload.remarks,
             id_verification_source=verification_source,
             id_redaction_status=REDACTED_MARKER,
             visitor_photo_encrypted=visitor_photo_encrypted,
@@ -649,7 +817,15 @@ class VisitorService:
             purpose_of_visit=resolved_purpose,
             checked_in_gate_id=payload.checked_in_gate_id,
             valid_from=valid_from_utc,
+            valid_from_time=parse_time_24h_to_time(
+                payload.valid_from_time,
+                default=valid_from_utc.astimezone(_IST_TZ).time().replace(second=0, microsecond=0),
+            ),
             valid_until=valid_until_utc,
+            valid_until_time=parse_time_24h_to_time(
+                payload.valid_until_time,
+                default=valid_until_utc.astimezone(_IST_TZ).time().replace(second=0, microsecond=0),
+            ),
             status=VisitorPassStatus.CHECKED_IN_ACTIVE,
             created_approver_stamp=stamp_dict,
             form_template_key=form_template_key,
@@ -736,6 +912,26 @@ class VisitorService:
         )
         rows = (await session.execute(stmt)).scalars().all()
         return [await self._build_visitor_response(session, row) for row in rows]
+
+    async def get_visitor_photo_bytes(
+        self,
+        session: AsyncSession,
+        pass_id: UUID,
+    ) -> tuple[bytes, str]:
+        """Decrypt stored visitor photo bytes for visitor slip display."""
+        visitor_pass = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == pass_id).limit(1))
+        ).scalar_one_or_none()
+        if visitor_pass is None or visitor_pass.visitor_photo_encrypted is None:
+            raise VisitorNotFoundError(f"No photo stored for visitor pass {pass_id}")
+        b64_payload = self._vault.decrypt_str(
+            visitor_pass.visitor_photo_encrypted,
+            aad_context=f"visitor_photo:{visitor_pass.id}",
+        )
+        cleaned = b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+        raw_bytes = base64.b64decode(cleaned.encode("ascii"), validate=False)
+        mime = "image/png" if raw_bytes.startswith(b"\x89PNG") else "image/jpeg"
+        return raw_bytes, mime
 
     async def get_visitor_pass(
         self,

@@ -11,8 +11,8 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
+import { Time24Input } from "./Time24Input";
 import type {
   AttachedVehicleEnrollInput,
   FormTemplateSchemaPayload,
@@ -461,14 +461,6 @@ export function PassAttachedVehicleSection({
                     <Divider />
 
                     <Grid columns={{ minWidth: 210, max: 3 }} gap={2}>
-                      <SchemaAdaptableField
-                        schema={vehicleSchema}
-                        fieldKey="rc_number"
-                        fallbackLabel="RC Number"
-                        fallbackPlaceholder="Registration certificate no"
-                        value={d.rcNumber}
-                        onChange={(v) => updateDraft(d.localId, { rcNumber: v })}
-                      />
                       {isBuiltinFieldVisible(vehicleSchema, "rc_expiry", true) && (
                         <DateInput
                           label={getBuiltinFieldLabel(
@@ -601,10 +593,8 @@ export function PassAttachedVehicleSection({
                         presentation="native"
                         isRequired
                       />
-                      <TimeInput
+                      <Time24Input
                         label="Permit From Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
                         value={toIsoTimeString(d.permitValidFromTime, "00:00")}
                         onChange={(v) =>
                           updateDraft(d.localId, {
@@ -640,10 +630,8 @@ export function PassAttachedVehicleSection({
                         presentation="native"
                         isRequired
                       />
-                      <TimeInput
+                      <Time24Input
                         label="Permit Until Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
                         value={toIsoTimeString(d.permitValidUntilTime, "23:59")}
                         onChange={(v) =>
                           updateDraft(d.localId, {

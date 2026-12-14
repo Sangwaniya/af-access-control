@@ -243,7 +243,7 @@ describe("AstryxUxAndDrawerFlow", () => {
     ).toBeInTheDocument();
     expect(screen.getByLabelText(/Rank or Role Title/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Unit \/ Squadron \/ Organization/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Trade \/ Branch \/ Skill/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Trade \/ Branch/i)).toBeInTheDocument();
 
     // Required fields show '*' marker (with hidden bullet separator) and no Required/Optional text
     expect(screen.queryByText(/^(Required|Optional)$/i)).not.toBeInTheDocument();
@@ -907,7 +907,7 @@ describe("AstryxUxAndDrawerFlow", () => {
     expect(
       screen.getByLabelText(/Unit \/ Squadron \/ Organization/i)
     ).toBeInTheDocument();
-    expect(screen.getByLabelText(/Trade \/ Branch \/ Skill/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/^Trade \/ Branch/i)).toBeInTheDocument();
 
     // Switch back to regular dependent -> Rank/Unit/Trade hidden cleanly
     fireEvent.click(govtSpouseToggle);
@@ -916,7 +916,7 @@ describe("AstryxUxAndDrawerFlow", () => {
       screen.queryByLabelText(/Unit \/ Squadron \/ Organization/i)
     ).not.toBeInTheDocument();
     expect(
-      screen.queryByLabelText(/Trade \/ Branch \/ Skill/i)
+      screen.queryByLabelText(/^Trade \/ Branch/i)
     ).not.toBeInTheDocument();
 
     // Sponsor Search appears FIRST and lets clerk find & select by ID No

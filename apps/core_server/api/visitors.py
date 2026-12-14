@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.api.biometrics import consume_pass_approver_ticket, get_approver_manager
@@ -41,6 +41,7 @@ from shared_contracts.schemas import (
     ParsedOfflineVisitorDemographics,
     RfidCardResponse,
     RfidCardStatusUpdateRequest,
+    RfidDailyResetResponse,
     RfidPoolSeedResponse,
     VisitorPassCheckoutRequest,
     VisitorPassCreateRequest,
@@ -103,6 +104,30 @@ async def list_rfid_cards(
         status=status_filter,
         color_batch=color_batch,
         allowed_zone=allowed_zone,
+    )
+
+
+@router.post("/rfid-cards/daily-reset", response_model=RfidDailyResetResponse)
+async def unlink_expired_visitor_rfid_cards(
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.GATE_SENTRY,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+) -> RfidDailyResetResponse:
+    """Release expired/completed visitor pass RFID cards back to AVAILABLE pool."""
+    return await visitor_service.unlink_expired_visitor_rfid_cards(
+        session,
+        actor=principal,
+        commit=True,
     )
 
 
@@ -214,6 +239,26 @@ async def list_visitor_passes(
         assigned_zone=assigned_zone,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get("/passes/{pass_id}/photo")
+async def get_visitor_pass_photo(
+    pass_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+) -> Response:
+    """Serve decrypted visitor photo bytes for slip/badge printing."""
+    del principal
+    try:
+        raw_bytes, mime_type = await visitor_service.get_visitor_photo_bytes(session, pass_id)
+    except VisitorNotFoundError as exc:
+        raise _translate_visitor_error(exc) from exc
+    return Response(
+        content=raw_bytes,
+        media_type=mime_type,
+        headers={"Cache-Control": "no-store"},
     )
 
 

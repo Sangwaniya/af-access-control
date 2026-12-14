@@ -118,6 +118,8 @@ function navIconForTab(id: AppTabId) {
       return <SlidersIcon width={16} height={16} />;
     case "forms":
       return <FormBuilderIcon width={16} height={16} />;
+    case "pass_cards":
+      return <IdBadgeIcon width={16} height={16} />;
     case "audit":
       return <ShieldIcon width={16} height={16} />;
     case "system":

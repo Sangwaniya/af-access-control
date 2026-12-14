@@ -15,7 +15,6 @@ import type {
   PoliceVerificationStatus,
   PunchDecision,
   ReleaseRolloutStatus,
-  ResidencyType,
   RfidCardColorBatch,
   RfidCardStatus,
   RoleCapabilityKey,
@@ -177,16 +176,18 @@ export const ENROLLMENT_MODULE_META: Record<
 };
 
 export const CATEGORY_LABELS: Record<StationCategory, string> = {
-  IAF_SERVING: "IAF Serving Personnel (.F)",
-  DEFENCE_CIVILIAN: "Defence Civilian (.G)",
+  IAF_SERVING: "IAF Serving Personnel",
+  DEFENCE_CIVILIAN: "Defence Civilian",
   ALLIED_FORCE_DRDO: "Allied Force / DRDO",
   DSC_PERSONNEL: "DSC Security Personnel",
-  FAMILY_DEPENDENT: "Family Dependent (.W)",
-  DOMESTIC_SERVANT: "Domestic Staff (.S)",
+  FAMILY_DEPENDENT: "Family Dependent",
+  DOMESTIC_SERVANT: "Domestic Staff",
+  DOMESTIC_SERVANT_FAMILY_GUEST: "Domestic Servant Family Guest",
   QUARTER_GUEST: "Quarter Guest",
   MES_WORKER: "MES Contractor Worker",
   PARTNER_AGENCY: "Partner Agency Staff",
   COMMERCIAL_SHOP_MESS: "Commercial Shop / Mess Staff",
+  SERVICE_VISITOR: "Service Visitor (Official Work)",
   SCHOOL_GUARDIAN_STUDENT: "School Guardian / Student",
   EX_SERVICEMAN: "Ex-Serviceman / Veteran",
 };
@@ -216,11 +217,17 @@ export const IDENTITY_STATUS_LABELS: Record<IdentityStatus, string> = {
   SOFT_DELETED: "Archived / Expired",
 };
 
-export const RESIDENCY_LABELS: Record<ResidencyType, string> = {
+export const RESIDENCY_LABELS: Record<string, string> = {
   INSIDE_QUARTER: "Inside Station Quarters",
   OUTSIDE_CIVIL: "Outside Civil Area",
   INSTITUTIONAL_ENCLAVE: "Institutional Enclave",
+  LIVING_IN_CPL_BELOW: "Living In (Cpl & Below)",
 };
+
+export function humanResidencyLabel(residency: string | null | undefined): string {
+  if (!residency) return "Not Specified";
+  return RESIDENCY_LABELS[residency] ?? residency.replace(/_/g, " ");
+}
 
 export const PV_STATUS_LABELS: Record<PoliceVerificationStatus, string> = {
   NOT_REQUIRED: "Not Required",
@@ -271,6 +278,7 @@ export const VISITOR_STATUS_LABELS: Record<VisitorPassStatus, string> = {
   CHECKED_IN_ACTIVE: "Checked In (Active)",
   CHECKED_OUT_CLOSED: "Checked Out",
   OVERSTAY_ALERT: "Overstay Alert",
+  EXPIRED: "Expired",
   REVOKED: "Revoked",
 };
 

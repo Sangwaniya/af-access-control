@@ -423,6 +423,55 @@ class BiometricVaultService:
             batches=batches,
         )
 
+    async def get_decrypted_profile_photo(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+    ) -> tuple[bytes, str]:
+        """Decrypt stored USER_REFERENCE_PIC or VISIBLE_FACE_BIOPHOTO bytes for pass display."""
+        identity = await self._get_identity_or_404(session, identity_id)
+        rows = (
+            (
+                await session.execute(
+                    select(BiometricCredential)
+                    .where(
+                        BiometricCredential.identity_id == identity.id,
+                        BiometricCredential.credential_kind.in_(
+                            [
+                                BiometricCredentialKind.USER_REFERENCE_PIC,
+                                BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                            ]
+                        ),
+                    )
+                    .order_by(BiometricCredential.updated_at.desc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        preferred = sorted(
+            rows,
+            key=lambda r: (
+                0 if r.credential_kind is BiometricCredentialKind.USER_REFERENCE_PIC else 1,
+                r.slot_no,
+            ),
+        )
+        for row in preferred:
+            aad_context = build_biometric_aad_context(
+                identity.id,
+                row.credential_kind,
+                row.slot_no,
+            )
+            b64_payload = self._vault.decrypt_str(row.template_encrypted, aad_context=aad_context)
+            cleaned_b64 = b64_payload.split(",", 1)[1].strip() if "," in b64_payload else b64_payload.strip()
+            raw_bytes = base64.b64decode(cleaned_b64.encode("ascii"), validate=False)
+            if not raw_bytes:
+                continue
+            mime_type = "image/png" if raw_bytes.startswith(b"\x89PNG") else "image/jpeg"
+            return raw_bytes, mime_type
+        raise IdentityNotFoundError(f"No reference face photo stored for identity {identity_id}")
+
     async def delete_credentials(
         self,
         session: AsyncSession,

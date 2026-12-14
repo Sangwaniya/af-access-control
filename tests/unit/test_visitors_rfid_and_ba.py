@@ -704,7 +704,7 @@ async def test_breathalyzer_ba_check_auto_lock_and_audit_chain(
     )
     w1 = await _enroll_identity(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
@@ -721,7 +721,7 @@ async def test_breathalyzer_ba_check_auto_lock_and_audit_chain(
     )
     w2 = await _enroll_identity(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,

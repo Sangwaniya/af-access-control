@@ -228,7 +228,10 @@ describe("VisitorRfidGridAndPrint", () => {
       </ConsoleProviders>
     );
 
-    // Wait for RFID pool to load in Domestic Green default mode
+    // Expand collapsible 200-RFID pool grid and verify Domestic Green default mode
+    fireEvent.click(
+      screen.getByRole("button", { name: /Show 200-RFID Pool/i })
+    );
     await waitFor(() => {
       expect(
         screen.getByRole("button", { name: /RFID Card 001/i })

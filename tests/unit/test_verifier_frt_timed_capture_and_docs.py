@@ -380,7 +380,6 @@ async def test_pass_section_not_a_gate_and_auto_in_online_and_offline(
         )
         assert [tx.decision for tx in txs] == [
             PunchDecision.ACCEPTED_IN,
-            PunchDecision.DUPLICATE_IGNORED,
             PunchDecision.ACCEPTED_IN,
         ]
 

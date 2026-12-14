@@ -508,7 +508,7 @@ async def test_encrypted_queue_pagination_superseding_stale_recovery_and_acks(
     )
     assert resync_resp.status_code == 200, resync_resp.text
     assert resync_resp.json()["serial_number"] == "ESSL-SPARE-999"
-    assert resync_resp.json()["queued_commands"] == 3  # USERINFO + BIODATA + BIOPHOTO
+    assert resync_resp.json()["queued_commands"] == 5  # USERINFO + BIODATA + BIOPHOTO + SET OPTIONs
 
     # Verify spare FRT receives commands on /iclock/getrequest.aspx
     spare_poll = await client.get(
@@ -550,7 +550,7 @@ async def test_adms_admin_and_wire_edge_guards(
     t_en = await _mint_ticket(client, admin_hdrs)
     en_resp = await client.post(
         "/api/v1/identities",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_en},
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_en},
         json={
             "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
             "category": StationCategory.DSC_PERSONNEL.value,
@@ -1005,3 +1005,196 @@ def test_alembic_0006_upgrade_and_downgrade_on_sqlite(tmp_path: Path) -> None:
                     mod.downgrade()
     finally:
         engine.dispose()
+
+
+async def test_cancel_enroll_1002_and_1004_ack_transitions_to_superseded(
+    queue_env: tuple[httpx.AsyncClient, InfraManager, AdmsSyncOrchestrator, CryptoVault],
+) -> None:
+    """Benign -1002/-1004 on CANCEL_ENROLL clears queue as SUPERSEDED."""
+    _, infra, orchestrator, _ = queue_env
+    t0 = datetime(2026, 6, 1, 9, 0, 0, tzinfo=UTC)
+
+    async with infra.session_factory() as session:
+        cancel_1002 = await orchestrator.enqueue_command(
+            session,
+            device_serial="ESSL-SULUR-001",
+            identity_id=None,
+            command_verb=AdmsCommandVerb.RAW_ADMIN,
+            raw_body="CANCEL_ENROLL\tPIN=1001",
+            now_utc=t0,
+        )
+        cancel_1004 = await orchestrator.enqueue_command(
+            session,
+            device_serial="ESSL-SULUR-001",
+            identity_id=None,
+            command_verb=AdmsCommandVerb.RAW_ADMIN,
+            raw_body="CANCEL_ENROLL\tPIN=1002",
+            now_utc=t0,
+        )
+        unsupported_opt = await orchestrator.enqueue_command(
+            session,
+            device_serial="ESSL-SULUR-001",
+            identity_id=None,
+            command_verb=AdmsCommandVerb.RAW_ADMIN,
+            raw_body="SET OPTION ReVerifyTime=1",
+            now_utc=t0,
+        )
+        await session.commit()
+
+        await orchestrator.checkout_next_command_batch(session, "ESSL-SULUR-001", t0)
+        ack_body = "\n".join(
+            [
+                f"ID={cancel_1002.cmd_id}&Return=-1002&CMD=CANCEL_ENROLL",
+                f"ID={cancel_1004.cmd_id}&Return=-1004&CMD=CANCEL_ENROLL",
+                f"ID={unsupported_opt.cmd_id}&Return=-1002&CMD=SET_OPTION",
+            ]
+        )
+        processed = await orchestrator.process_device_cmd_ack(
+            session,
+            "ESSL-SULUR-001",
+            ack_body,
+            t0 + timedelta(seconds=2),
+        )
+        await session.commit()
+        assert processed == 3
+
+        await session.refresh(cancel_1002)
+        await session.refresh(cancel_1004)
+        await session.refresh(unsupported_opt)
+
+        assert DeviceCommandStatus(cancel_1002.status) is DeviceCommandStatus.SUPERSEDED
+        assert cancel_1002.last_return_code == -1002
+        assert cancel_1002.acked_at is not None
+
+        assert DeviceCommandStatus(cancel_1004.status) is DeviceCommandStatus.SUPERSEDED
+        assert cancel_1004.last_return_code == -1004
+        assert cancel_1004.acked_at is not None
+
+        assert DeviceCommandStatus(unsupported_opt.status) is DeviceCommandStatus.FAILED_TERMINAL
+        assert unsupported_opt.last_return_code == -1002
+
+
+async def test_gate_frt_pushes_duplicate_interval_options_on_connect_and_cooldown_update(
+    queue_env: tuple[httpx.AsyncClient, InfraManager, AdmsSyncOrchestrator, CryptoVault],
+) -> None:
+    """Gate FRTs push DuplicatePunchInterval/ReVerifyTime options on connect and PATCH."""
+    client, _, _, _ = queue_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+
+    # Initial handshake on BIDIRECTIONAL_GATE auto-syncs duplicate interval options
+    hs_gate = await client.get(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "options": "all"},
+    )
+    assert hs_gate.status_code == 200
+    assert "DuplicatePunchInterval=1" in hs_gate.text
+
+    poll_gate = await client.get(
+        "/iclock/getrequest.aspx",
+        params={"SN": "ESSL-SULUR-003"},
+    )
+    assert poll_gate.status_code == 200
+    assert "SET OPTION DuplicatePunchInterval=1" in poll_gate.text
+    assert "SET OPTION ReVerifyTime=1" in poll_gate.text
+
+    # PASS_GATE_ENROLL_IN must NOT receive gate SET OPTION duplicate lockouts
+    hs_desk = await client.get(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-001", "options": "all"},
+    )
+    assert hs_desk.status_code == 200
+    poll_desk = await client.get(
+        "/iclock/getrequest.aspx",
+        params={"SN": "ESSL-SULUR-001"},
+    )
+    assert poll_desk.status_code == 200
+    assert "SET OPTION DuplicatePunchInterval=" not in poll_desk.text
+
+    # Updating duplicate_cooldown_sec via PATCH pushes updated interval minutes immediately
+    patch_resp = await client.patch(
+        "/api/v1/devices/ESSL-SULUR-003",
+        headers=admin_hdrs,
+        json={"duplicate_cooldown_sec": 120},
+    )
+    assert patch_resp.status_code == 200, patch_resp.text
+    assert patch_resp.json()["duplicate_cooldown_sec"] == 120
+
+    hs_after = await client.get(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "options": "all"},
+    )
+    assert hs_after.status_code == 200
+    assert "DuplicatePunchInterval=2" in hs_after.text
+
+    poll_after = await client.get(
+        "/iclock/getrequest.aspx",
+        params={"SN": "ESSL-SULUR-003"},
+    )
+    assert poll_after.status_code == 200
+    assert "SET OPTION DuplicatePunchInterval=2" in poll_after.text
+    assert "SET OPTION ReVerifyTime=2" in poll_after.text
+
+
+async def test_duplicate_punch_ignored_without_persisting_transaction(
+    queue_env: tuple[httpx.AsyncClient, InfraManager, AdmsSyncOrchestrator, CryptoVault],
+) -> None:
+    """Repeat ADMS punch inside cooldown is ignored without storing DUPLICATE_IGNORED in DB."""
+    client, infra, _, _ = queue_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    t_en = await _mint_ticket(client, admin_hdrs)
+    en_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_en},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "DUP-TEST-01",
+            "rank_or_title": "Flt Lt",
+            "full_name": "NO DUP STORE",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=30)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert en_resp.status_code == 201, en_resp.text
+    uid = UUID(en_resp.json()["id"])
+    pin = int(en_resp.json()["device_pin"])
+
+    future_day = today_ist + timedelta(days=1)
+    t0 = datetime(future_day.year, future_day.month, future_day.day, 10, 0, 0, tzinfo=_IST_TZ)
+    r1 = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "300"},
+        content=f"{pin}\t{t0:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert r1.status_code == 200
+    assert r1.text == "OK: 1"
+
+    r2 = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "301"},
+        content=f"{pin}\t{(t0 + timedelta(seconds=20)):%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert r2.status_code == 200
+    assert r2.text == "OK: 1"
+
+    async with infra.session_factory() as session:
+        txs = (
+            await session.scalars(
+                select(GateTransaction)
+                .where(GateTransaction.identity_id == uid)
+                .order_by(GateTransaction.event_time.asc())
+            )
+        ).all()
+        assert [tx.decision for tx in txs] == [PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT]
+
+    daily_resp = await client.get(
+        "/api/v1/command/reports/daily-summary",
+        headers=admin_hdrs,
+        params={"report_date": future_day.isoformat()},
+    )
+    assert daily_resp.status_code == 200, daily_resp.text
+    assert daily_resp.json()["total_duplicate_ignored"] == 0

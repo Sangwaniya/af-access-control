@@ -101,10 +101,12 @@ DEFAULT_MAX_VALIDITY_DAYS_BY_CATEGORY: dict[str, int] = {
     StationCategory.DSC_PERSONNEL.value: 1827,
     StationCategory.FAMILY_DEPENDENT.value: 1827,
     StationCategory.DOMESTIC_SERVANT.value: 730,
+    StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST.value: 730,
     StationCategory.QUARTER_GUEST.value: 730,
     StationCategory.MES_WORKER.value: 730,
     StationCategory.PARTNER_AGENCY.value: 730,
     StationCategory.COMMERCIAL_SHOP_MESS.value: 730,
+    StationCategory.SERVICE_VISITOR.value: 1,
     StationCategory.SCHOOL_GUARDIAN_STUDENT.value: 730,
     StationCategory.EX_SERVICEMAN.value: 1827,
 }
@@ -292,6 +294,37 @@ def _validate_gate_id_set(value: frozenset[str]) -> frozenset[str]:
     if not normalized:
         raise ValueError("allowed_gate_ids must contain at least one gate_id")
     return normalized
+
+
+_RESIDENCY_SLUG_RE = re.compile(r"[^A-Z0-9_]+")
+_AADHAAR_TYPE_HINT_RE = re.compile(r"aadhaar|aadhar|uidai", re.IGNORECASE)
+
+
+def normalize_residency_type(value: Any, *, field_label: str = "residency_type") -> str:
+    """Normalize built-in ResidencyType enums or custom SUPER_ADMIN residency codes."""
+    raw = value.value if hasattr(value, "value") else str(value)
+    cleaned = _RESIDENCY_SLUG_RE.sub("_", raw.strip().upper()).strip("_")
+    if len(cleaned) < 2 or len(cleaned) > 64:
+        raise ValueError(f"{field_label} must be 2..64 characters of A-Z, 0-9, or '_'")
+    return _assert_dpdp_safe_str(cleaned, field_label)
+
+
+def mask_id_card_number(raw_value: str | None, *, gov_id_type: str | None = None) -> str | None:
+    """Mask 12-digit / Aadhaar numbers to last-4 digits while preserving full non-Aadhaar IDs."""
+    if raw_value is None:
+        return None
+    stripped = raw_value.strip()
+    if not stripped:
+        return None
+    is_aadhaar_type = bool(gov_id_type and _AADHAAR_TYPE_HINT_RE.search(gov_id_type))
+    digits_only = re.sub(r"\D", "", stripped)
+    if _AADHAAR_DIGITS_RE.search(stripped) or len(digits_only) == 12 or is_aadhaar_type:
+        if len(digits_only) >= 4:
+            return f"XXXX-XXXX-{digits_only[-4:]}"
+    if _TAGGED_FORBIDDEN_ID_RE.search(stripped):
+        if len(digits_only) >= 4:
+            return f"XXXX-XXXX-{digits_only[-4:]}"
+    return _assert_dpdp_safe_str(stripped, "id_card_number_masked")
 
 
 class _ImmutableContract(BaseModel):
@@ -1118,12 +1151,23 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
     rank_or_title: str | None = None
     unit_or_org: str | None = None
     trade_or_branch: str | None = None
-    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    residency_type: str = ResidencyType.OUTSIDE_CIVIL.value
     quarter_or_address: str | None = None
     phone: str | None = None
     rfid_card_no: str | None = None
     gov_id_verified_offline: bool = False
     gov_id_type: str | None = None
+    father_name: str | None = None
+    gender: str | None = None
+    id_card_number_masked: str | None = None
+    date_of_birth: date | None = None
+    height_cm: int | None = Field(default=None, ge=40, le=260)
+    eye_color: str | None = None
+    hair_color: str | None = None
+    visible_identification_mark: str | None = None
+    work_type: str | None = None
+    work_place: str | None = None
+    purpose_or_place: str | None = None
     valid_from: date
     valid_from_time: str = "00:00"
     valid_until: date
@@ -1135,6 +1179,25 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
     )
     form_template_key: str | None = None
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _mask_aadhaar_id_before_validation(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("id_card_number_masked") is not None:
+            raw_id = str(data.get("id_card_number_masked"))
+            gov_type = data.get("gov_id_type")
+            copied = dict(data)
+            copied["id_card_number_masked"] = mask_id_card_number(
+                raw_id,
+                gov_id_type=str(gov_type) if gov_type is not None else None,
+            )
+            return copied
+        return data
+
+    @field_validator("residency_type", mode="before")
+    @classmethod
+    def _validate_residency_type(cls, value: Any) -> str:
+        return normalize_residency_type(value)
 
     @field_validator("valid_from_time", mode="before")
     @classmethod
@@ -1151,7 +1214,20 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
     def _validate_full_name(cls, value: str) -> str:
         return _assert_dpdp_safe_str(_normalize_required_text(value, "full_name"), "full_name")
 
-    @field_validator("rank_or_title", "unit_or_org", "trade_or_branch", "quarter_or_address")
+    @field_validator(
+        "rank_or_title",
+        "unit_or_org",
+        "trade_or_branch",
+        "quarter_or_address",
+        "father_name",
+        "gender",
+        "eye_color",
+        "hair_color",
+        "visible_identification_mark",
+        "work_type",
+        "work_place",
+        "purpose_or_place",
+    )
     @classmethod
     def _validate_optional_safe_text(cls, value: str | None, info: Any) -> str | None:
         normalized = _normalize_optional_text(value, str(info.field_name))
@@ -1159,7 +1235,7 @@ class _BaseIdentityEnrollRequest(_ImmutableContract):
             return None
         return _assert_dpdp_safe_str(normalized, str(info.field_name))
 
-    @field_validator("phone", "rfid_card_no", "gov_id_type")
+    @field_validator("phone", "rfid_card_no", "gov_id_type", "id_card_number_masked")
     @classmethod
     def _validate_optional_cred_text(cls, value: str | None, info: Any) -> str | None:
         normalized = _normalize_optional_text(value, str(info.field_name))
@@ -1210,7 +1286,7 @@ class MasterPersonnelEnrollRequest(_BaseIdentityEnrollRequest):
     )
     category: StationCategory
     service_or_emp_no: str
-    residency_type: ResidencyType = ResidencyType.INSIDE_QUARTER
+    residency_type: str = ResidencyType.INSIDE_QUARTER.value
 
     @field_validator("service_or_emp_no")
     @classmethod
@@ -1237,7 +1313,7 @@ class DependentFamilyEnrollRequest(_BaseIdentityEnrollRequest):
     quarter_no: str | None = None
     service_or_emp_no: str | None = None
     is_govt_employee: bool = False
-    residency_type: ResidencyType = ResidencyType.INSIDE_QUARTER
+    residency_type: str = ResidencyType.INSIDE_QUARTER.value
 
     @field_validator("relationship_label")
     @classmethod
@@ -1262,7 +1338,7 @@ class DependentFamilyEnrollRequest(_BaseIdentityEnrollRequest):
 
 
 class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
-    """Module 3: Multi-employer domestic servants (.S1) and quarter guests (.G1)."""
+    """Module 3: Multi-employer domestic servants (.S1), their family/guests, and quarter guests (.G1)."""
 
     enrollment_module: Literal[EnrollmentModule.DOMESTIC_AND_GUEST] = (
         EnrollmentModule.DOMESTIC_AND_GUEST
@@ -1272,6 +1348,7 @@ class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
     service_or_emp_no: str | None = None
     pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
     pv_reference_no: str | None = None
+    pv_reference_date: date | None = None
     pv_valid_until: date | None = None
 
     @field_validator("service_or_emp_no", "pv_reference_no")
@@ -1291,13 +1368,16 @@ class DomesticGuestEnrollRequest(_BaseIdentityEnrollRequest):
         primary_count = sum(1 for item in self.sponsors if item.is_primary_sponsor)
         if primary_count > 1:
             raise ValueError("At most one sponsor may be marked is_primary_sponsor=True")
-        if self.category is StationCategory.QUARTER_GUEST and len(self.sponsors) != 1:
-            raise ValueError("QUARTER_GUEST requires exactly one sponsoring identity")
+        if self.category in {
+            StationCategory.QUARTER_GUEST,
+            StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST,
+        } and len(self.sponsors) != 1:
+            raise ValueError(f"{self.category.value} requires exactly one sponsoring identity")
         return self
 
 
 class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
-    """Module 4: 2-tier contractors, MES, partner agencies, shops, dhabas, and mess staff."""
+    """Module 4: 2-tier contractors, MES, partner agencies, service visitors, shops, dhabas, and mess staff."""
 
     enrollment_module: Literal[EnrollmentModule.CONTRACTOR_INSTITUTIONAL] = (
         EnrollmentModule.CONTRACTOR_INSTITUTIONAL
@@ -1311,6 +1391,7 @@ class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
     is_org_anchor_only: bool = False
     pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
     pv_reference_no: str | None = None
+    pv_reference_date: date | None = None
     pv_valid_until: date | None = None
 
     @field_validator("org_prefix", "service_or_emp_no", "pv_reference_no")
@@ -1407,6 +1488,7 @@ class IdentityRenewRequest(_ImmutableContract):
     valid_until_time: str | None = None
     pv_status: PoliceVerificationStatus | None = None
     pv_reference_no: str | None = None
+    pv_reference_date: date | None = None
     pv_valid_until: date | None = None
 
     @field_validator("valid_from_time", "valid_until_time", mode="before")
@@ -1457,21 +1539,54 @@ class IdentityUpdateRequest(_ImmutableContract):
     unit_or_org: str | None = None
     trade_or_branch: str | None = None
     service_or_emp_no: str | None = None
-    residency_type: ResidencyType | None = None
+    residency_type: str | None = None
     quarter_or_address: str | None = None
     phone: str | None = None
     rfid_card_no: str | None = None
     is_govt_employee: bool | None = None
     gov_id_verified_offline: bool | None = None
     gov_id_type: str | None = None
+    father_name: str | None = None
+    gender: str | None = None
+    id_card_number_masked: str | None = None
+    date_of_birth: date | None = None
+    height_cm: int | None = Field(default=None, ge=40, le=260)
+    eye_color: str | None = None
+    hair_color: str | None = None
+    visible_identification_mark: str | None = None
+    work_type: str | None = None
+    work_place: str | None = None
+    purpose_or_place: str | None = None
     pv_status: PoliceVerificationStatus | None = None
     pv_reference_no: str | None = None
+    pv_reference_date: date | None = None
     pv_valid_until: date | None = None
     valid_from: date | None = None
     valid_from_time: str | None = None
     valid_until: date | None = None
     valid_until_time: str | None = None
     custom_metadata: dict[str, Any] | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _mask_aadhaar_id_before_validation(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("id_card_number_masked") is not None:
+            raw_id = str(data.get("id_card_number_masked"))
+            gov_type = data.get("gov_id_type")
+            copied = dict(data)
+            copied["id_card_number_masked"] = mask_id_card_number(
+                raw_id,
+                gov_id_type=str(gov_type) if gov_type is not None else None,
+            )
+            return copied
+        return data
+
+    @field_validator("residency_type", mode="before")
+    @classmethod
+    def _validate_residency_type_opt(cls, value: Any) -> str | None:
+        if value is None:
+            return None
+        return normalize_residency_type(value)
 
     @field_validator("valid_from_time", "valid_until_time", mode="before")
     @classmethod
@@ -1488,6 +1603,15 @@ class IdentityUpdateRequest(_ImmutableContract):
         "phone",
         "rfid_card_no",
         "gov_id_type",
+        "father_name",
+        "gender",
+        "id_card_number_masked",
+        "eye_color",
+        "hair_color",
+        "visible_identification_mark",
+        "work_type",
+        "work_place",
+        "purpose_or_place",
         "pv_reference_no",
     )
     @classmethod
@@ -1555,8 +1679,13 @@ class SchoolGuardianInput(_ImmutableContract):
     full_name: str
     relation_to_student: Literal["FATHER", "MOTHER", "GRANDFATHER", "GRANDMOTHER", "GUARDIAN"]
     phone: str | None = None
-    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    residency_type: str = ResidencyType.OUTSIDE_CIVIL.value
     quarter_or_address: str | None = None
+
+    @field_validator("residency_type", mode="before")
+    @classmethod
+    def _validate_guardian_residency(cls, value: Any) -> str:
+        return normalize_residency_type(value)
     rfid_card_no: str | None = None
     gov_id_verified_offline: bool = False
     gov_id_type: str | None = None
@@ -1586,8 +1715,13 @@ class SchoolEnrollRequest(_ImmutableContract):
     student_roll: str
     student_full_name: str
     student_class_section: str
-    residency_type: ResidencyType = ResidencyType.OUTSIDE_CIVIL
+    residency_type: str = ResidencyType.OUTSIDE_CIVIL.value
     quarter_or_address: str | None = None
+
+    @field_validator("residency_type", mode="before")
+    @classmethod
+    def _validate_school_residency(cls, value: Any) -> str:
+        return normalize_residency_type(value)
     valid_from: date
     valid_until: date
     guardians: list[SchoolGuardianInput] = Field(min_length=1)
@@ -1689,16 +1823,32 @@ class IdentityDetailResponse(_ResponseContract):
     full_name: str
     unit_or_org: str | None
     trade_or_branch: str | None
-    residency_type: ResidencyType
+    residency_type: str
     quarter_or_address: str | None
     phone: str | None
     rfid_card_no: str | None
     is_govt_employee: bool
     pv_status: PoliceVerificationStatus
     pv_reference_no: str | None
+    pv_reference_date: date | None = None
     pv_valid_until: date | None
     gov_id_verified_offline: bool
     gov_id_type: str | None
+    father_name: str | None = None
+    gender: str | None = None
+    id_card_number_masked: str | None = None
+    date_of_birth: date | None = None
+    height_cm: int | None = None
+    eye_color: str | None = None
+    hair_color: str | None = None
+    visible_identification_mark: str | None = None
+    work_type: str | None = None
+    work_place: str | None = None
+    purpose_or_place: str | None = None
+    has_profile_photo: bool = False
+    leave_ignored_from: datetime | None = None
+    leave_ignored_until: datetime | None = None
+    leave_reason: str | None = None
     valid_from: date
     valid_from_time: str = "00:00"
     valid_until: date
@@ -2045,6 +2195,14 @@ class VisitorPassCreateRequest(_ImmutableContract):
     visitor_full_name: str | None = None
     visitor_phone: str | None = None
     locality_summary: str | None = None
+    visitor_gender: str | None = None
+    permanent_address: str | None = None
+    id_card_number_masked: str | None = None
+    visit_kind: str = "PERSONAL"
+    place_of_visit: str | None = None
+    rc_dl_verified: str | None = None
+    nationality: str = "INDIAN"
+    remarks: str | None = None
     id_verification_source: Literal["OFFLINE_QR_SCAN", "MANUAL_GOVT_ID"] | None = None
     visitor_photo_b64: str | None = None
     assigned_zone: SecurityZone
@@ -2056,9 +2214,56 @@ class VisitorPassCreateRequest(_ImmutableContract):
     purpose_of_visit: str | None = None
     checked_in_gate_id: str
     valid_from: datetime | None = None
+    valid_from_time: str | None = None
     valid_until: datetime | None = None
+    valid_until_time: str | None = None
     form_template_key: str | None = None
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _mask_visitor_id_before_validation(cls, data: Any) -> Any:
+        if isinstance(data, dict) and data.get("id_card_number_masked") is not None:
+            raw_id = str(data.get("id_card_number_masked"))
+            src = data.get("id_verification_source")
+            copied = dict(data)
+            copied["id_card_number_masked"] = mask_id_card_number(
+                raw_id,
+                gov_id_type="AADHAAR" if src == "OFFLINE_QR_SCAN" else None,
+            )
+            return copied
+        return data
+
+    @field_validator("rc_dl_verified", mode="before")
+    @classmethod
+    def _coerce_rc_dl_verified(cls, value: Any) -> str | None:
+        if value is None or value is False:
+            return None
+        if value is True:
+            return "RC/DL Verified"
+        normalized = _normalize_optional_text(str(value), "rc_dl_verified")
+        return _assert_dpdp_safe_str(normalized, "rc_dl_verified") if normalized is not None else None
+
+    @field_validator("visit_kind", mode="before")
+    @classmethod
+    def _coerce_visit_kind(cls, value: Any) -> str:
+        if value is None:
+            return "PERSONAL"
+        normalized = _normalize_required_text(str(value), "visit_kind").upper()
+        return _assert_dpdp_safe_str(normalized, "visit_kind")
+
+    @field_validator("nationality", mode="before")
+    @classmethod
+    def _coerce_nationality(cls, value: Any) -> str:
+        if value is None:
+            return "INDIAN"
+        normalized = _normalize_required_text(str(value), "nationality")
+        return _assert_dpdp_safe_str(normalized, "nationality")
+
+    @field_validator("valid_from_time", "valid_until_time", mode="before")
+    @classmethod
+    def _validate_visitor_times(cls, value: Any, info: Any) -> str | None:
+        return normalize_time_24h(value, str(info.field_name))
 
     @field_validator("offline_qr_payload")
     @classmethod
@@ -2069,6 +2274,13 @@ class VisitorPassCreateRequest(_ImmutableContract):
         "visitor_full_name",
         "visitor_phone",
         "locality_summary",
+        "visitor_gender",
+        "permanent_address",
+        "id_card_number_masked",
+        "visit_kind",
+        "place_of_visit",
+        "nationality",
+        "remarks",
     )
     @classmethod
     def _validate_opt_visitor_text(cls, value: str | None, info: Any) -> str | None:
@@ -2175,6 +2387,10 @@ class VisitorPrintableSummary(_ImmutableContract):
 
     pass_number: str
     visitor_full_name: str
+    visitor_gender: str | None = None
+    visit_kind: str | None = None
+    place_of_visit: str | None = None
+    has_visitor_photo: bool = False
     assigned_zone: SecurityZone
     granular_subzones: list[str]
     host_summary: str
@@ -2194,6 +2410,14 @@ class VisitorPassResponse(_ResponseContract):
     visitor_full_name: str
     visitor_phone: str | None
     locality_summary: str | None
+    visitor_gender: str | None = None
+    permanent_address: str | None = None
+    id_card_number_masked: str | None = None
+    visit_kind: str = "PERSONAL"
+    place_of_visit: str | None = None
+    rc_dl_verified: str | None = None
+    nationality: str = "INDIAN"
+    remarks: str | None = None
     id_verification_source: str
     id_redaction_status: str
     has_visitor_photo: bool
@@ -2216,7 +2440,15 @@ class VisitorPassResponse(_ResponseContract):
     purpose_of_visit: str
     checked_in_gate_id: str
     valid_from: datetime
+    valid_from_time: str = "00:00"
     valid_until: datetime
+    valid_until_time: str = "23:59"
+
+    @field_validator("valid_from_time", "valid_until_time", mode="before")
+    @classmethod
+    def _coerce_visitor_resp_times(cls, value: Any, info: Any) -> str:
+        default_val = "00:00" if str(info.field_name) == "valid_from_time" else "23:59"
+        return normalize_time_24h(value, str(info.field_name)) or default_val
     checked_out_at: datetime | None
     checked_out_gate_id: str | None
     status: VisitorPassStatus
@@ -2761,13 +2993,21 @@ class GateLiveTelemetryItem(_ImmutableContract):
 
 
 class LivePresenceSummaryResponse(_ImmutableContract):
-    """Real-time base headcount split by 12 categories, residency, visitors, and vehicles."""
+    """Real-time base headcount split by category, residency, Living In, visitors, and vehicles."""
 
     as_of_utc: datetime
     total_identities_inside: int
     quarter_residents_inside: int
     outside_workers_inside: int
+    living_in_total: int = 0
+    living_in_inside: int = 0
+    living_in_outside: int = 0
+    living_in_overdue_outside: int = 0
+    living_in_on_leave_outside: int = 0
+    living_in_cutoff_time_ist: str = "20:00"
     by_category_inside: dict[str, int]
+    by_residency_inside: dict[str, int] = Field(default_factory=dict)
+    by_residency_total: dict[str, int] = Field(default_factory=dict)
     active_visitors_inside: int
     visitors_by_zone: dict[str, int]
     vehicles_inside: int
@@ -2786,7 +3026,12 @@ class EnteredNotExitedItem(_ImmutableContract):
     display_name: str
     category_or_zone: str
     unit_or_host: str | None = None
-    residency_type: ResidencyType | None = None
+    residency_type: str | None = None
+    phone: str | None = None
+    quarter_or_address: str | None = None
+    leave_ignored_from: datetime | None = None
+    leave_ignored_until: datetime | None = None
+    leave_reason: str | None = None
     entered_at: datetime
     gate_id: str
     duration_inside_minutes: int
@@ -2956,6 +3201,7 @@ class CommandLogSearchItem(_ImmutableContract):
     full_name_snapshot: str | None
     category_snapshot: str | None
     unit_or_org: str | None = None
+    residency_type: str | None = None
     verify_method: VerificationMethod
     decision: PunchDecision
     resulting_presence: PresenceState | None
@@ -3073,7 +3319,13 @@ class StationPolicyPayload(_ImmutableContract):
     watchdog_shift_grace_minutes: int = Field(default=15, ge=0, le=240)
     watchdog_max_outsider_hours: int = Field(default=14, ge=1, le=72)
     watchdog_max_vehicle_hours: int = Field(default=16, ge=1, le=168)
+    living_in_cutoff_time_ist: str = "20:00"
     custom_field_definitions: list[CustomFieldDefinition] = Field(default_factory=list)
+
+    @field_validator("living_in_cutoff_time_ist", mode="before")
+    @classmethod
+    def _validate_living_in_cutoff(cls, value: Any) -> str:
+        return normalize_time_24h(value, "living_in_cutoff_time_ist") or "20:00"
 
     @field_validator("visitor_escort_zones")
     @classmethod
@@ -3124,7 +3376,13 @@ class StationPolicyUpdateRequest(_ImmutableContract):
     watchdog_shift_grace_minutes: int | None = Field(default=None, ge=0, le=240)
     watchdog_max_outsider_hours: int | None = Field(default=None, ge=1, le=72)
     watchdog_max_vehicle_hours: int | None = Field(default=None, ge=1, le=168)
+    living_in_cutoff_time_ist: str | None = None
     custom_field_definitions: list[CustomFieldDefinition] | None = None
+
+    @field_validator("living_in_cutoff_time_ist", mode="before")
+    @classmethod
+    def _validate_living_in_cutoff_opt(cls, value: Any) -> str | None:
+        return normalize_time_24h(value, "living_in_cutoff_time_ist")
 
     @field_validator("change_summary")
     @classmethod
@@ -3239,7 +3497,14 @@ class RuleConditionSpec(_ImmutableContract):
     weekdays: list[int] = Field(default_factory=list)
     start_time_ist: time | None = None
     end_time_ist: time | None = None
-    residency_types: list[ResidencyType] = Field(default_factory=list)
+    residency_types: list[str] = Field(default_factory=list)
+
+    @field_validator("residency_types", mode="before")
+    @classmethod
+    def _validate_rule_residency_types(cls, value: Any) -> list[str]:
+        if not value:
+            return []
+        return [normalize_residency_type(item, field_label="residency_types") for item in value]
     pv_statuses: list[PoliceVerificationStatus] = Field(default_factory=list)
     custom_metadata_equals: dict[str, Any] = Field(default_factory=dict)
 
@@ -3697,7 +3962,7 @@ class IdentityEdgeCacheItem(_ImmutableContract):
     rank_or_title: str | None = None
     category: StationCategory
     unit_or_org: str | None = None
-    residency_type: ResidencyType
+    residency_type: str
     status: IdentityStatus
     pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
     valid_from: date
@@ -3724,7 +3989,7 @@ class VehicleEdgeCacheItem(_ImmutableContract):
     owner_status: IdentityStatus | None = None
     owner_valid_until: date | None = None
     owner_category: StationCategory | None = None
-    owner_residency_type: ResidencyType | None = None
+    owner_residency_type: str | None = None
     owner_pv_status: PoliceVerificationStatus | None = None
     owner_custom_metadata: dict[str, Any] = Field(default_factory=dict)
     vehicle_category: VehicleCategory
@@ -4273,6 +4538,9 @@ class OperatorDetailResponse(_ResponseContract):
     can_approve_passes: bool
     device_pin: int | None = None
     is_active: bool
+    is_device_super_admin: bool = False
+    linked_identity_id: UUID | None = None
+    device_admin_valid_until: date | None = None
     face_enrolled: bool = False
     fingerprint_enrolled: bool = False
     biometric_count: int = 0
@@ -4303,6 +4571,9 @@ class OperatorUpdateRequest(_ImmutableContract):
     is_active: bool | None = None
     new_password: str | None = Field(default=None, min_length=8, max_length=128)
     enroll_on_frt: bool | None = None
+    is_device_super_admin: bool | None = None
+    linked_identity_id: UUID | None = None
+    device_admin_valid_until: date | None = None
     custom_metadata: dict[str, Any] | None = None
 
     @field_validator("custom_metadata")
@@ -4341,6 +4612,9 @@ class OperatorCreateRequest(_ImmutableContract):
     password: str = Field(min_length=8, max_length=128)
     can_approve_passes: bool = True
     enroll_on_frt: bool = True
+    is_device_super_admin: bool = False
+    linked_identity_id: UUID | None = None
+    device_admin_valid_until: date | None = None
     form_template_key: str | None = None
     custom_metadata: dict[str, Any] = Field(default_factory=dict)
 
@@ -5444,3 +5718,281 @@ class FormConfigRestoreResponse(_ResponseContract):
     updated_count: int
     restored_keys: list[str]
     templates: list[FormTemplateResponse]
+
+
+class LivingInPersonItem(_ImmutableContract):
+    """Living-In (Cpl & Below) roster member with live location, overdue & holiday status."""
+
+    identity_id: UUID
+    display_pass_code: str
+    service_or_emp_no: str | None = None
+    rank_or_title: str | None = None
+    full_name: str
+    unit_or_org: str | None = None
+    quarter_or_address: str | None = None
+    phone: str | None = None
+    presence_state: PresenceState
+    last_accepted_punch_at: datetime | None = None
+    last_gate_id: str | None = None
+    minutes_outside: int | None = None
+    is_overdue_outside: bool = False
+    is_on_leave_ignored: bool = False
+    leave_ignored_from: datetime | None = None
+    leave_ignored_until: datetime | None = None
+    leave_reason: str | None = None
+
+
+class LivingInTrackerResponse(_ImmutableContract):
+    """Summary and roster of Living-In (Cpl & Below) personnel."""
+
+    as_of_utc: datetime
+    cutoff_time_ist: str
+    total_living_in: int
+    inside_count: int
+    outside_count: int
+    overdue_outside_count: int
+    on_leave_outside_count: int
+    items: list[LivingInPersonItem] = Field(default_factory=list)
+
+
+class LivingInLeaveRequest(_ImmutableContract):
+    """Mark a Living-In personnel on leave/TD/holiday so absence outside cutoff does not alert."""
+
+    leave_from: datetime
+    leave_until: datetime
+    reason: str = Field(min_length=2, max_length=240)
+
+    @field_validator("reason")
+    @classmethod
+    def _validate_reason(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "reason")
+        return _assert_dpdp_safe_str(cleaned, "reason")
+
+    @model_validator(mode="after")
+    def _validate_window(self) -> "LivingInLeaveRequest":
+        start = _ensure_ist_aware(self.leave_from)
+        end = _ensure_ist_aware(self.leave_until)
+        if end <= start:
+            raise ValueError("leave_until must be strictly after leave_from")
+        return self
+
+
+class LivingInManualPresenceRequest(_ImmutableContract):
+    """Manual Duty Officer check-in or check-out for a Living-In personnel."""
+
+    target_presence: PresenceState
+    gate_id: str = "G2_MAIN"
+    reason_note: str = Field(
+        default="Duty Officer Living-In manual roll-call adjustment",
+        min_length=3,
+        max_length=240,
+    )
+
+    @field_validator("gate_id")
+    @classmethod
+    def _validate_gate(cls, value: str) -> str:
+        return _normalize_required_text(value, "gate_id").upper()
+
+    @field_validator("reason_note")
+    @classmethod
+    def _validate_note(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "reason_note"), "reason_note")
+
+
+class LivingInCutoffUpdateRequest(_ImmutableContract):
+    """Update the daily Living-In return cutoff time in IST (24-hour HH:MM)."""
+
+    cutoff_time_ist: str
+    change_summary: str = Field(
+        default="Updated Living In daily return cutoff time",
+        min_length=3,
+        max_length=240,
+    )
+
+    @field_validator("cutoff_time_ist", mode="before")
+    @classmethod
+    def _validate_cutoff(cls, value: Any) -> str:
+        norm = normalize_time_24h(value, "cutoff_time_ist")
+        if norm is None:
+            raise ValueError("cutoff_time_ist is required in HH:MM 24-hour format")
+        return norm
+
+    @field_validator("change_summary")
+    @classmethod
+    def _validate_summary(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "change_summary"),
+            "change_summary",
+        )
+
+
+class CommandKpiDrilldownResponse(_ImmutableContract):
+    """Popup drilldown payload triggered when clicking any main KPI card on Station Live Command."""
+
+    box_key: str
+    title: str
+    total_count: int
+    items: list[EnteredNotExitedItem] = Field(default_factory=list)
+    living_in_items: list[LivingInPersonItem] = Field(default_factory=list)
+    alerts: list[WatchdogAlertResponse] = Field(default_factory=list)
+
+
+class StationUnitCreateRequest(_ImmutableContract):
+    """Create or upsert an airfield unit/squadron entry for enrollment dropdowns."""
+
+    unit_code: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=2, max_length=160)
+    parent_group: str | None = Field(default=None, max_length=64)
+
+    @field_validator("unit_code")
+    @classmethod
+    def _validate_code(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "unit_code").upper()
+        cleaned = re.sub(r"[^A-Z0-9_-]+", "_", cleaned).strip("_")
+        if len(cleaned) < 2 or len(cleaned) > 64:
+            raise ValueError("unit_code must be 2..64 alphanumeric/dash/underscore characters")
+        return _assert_dpdp_safe_str(cleaned, "unit_code")
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_display_name(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "display_name"),
+            "display_name",
+        )
+
+    @field_validator("parent_group")
+    @classmethod
+    def _validate_group(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "parent_group")
+        return _assert_dpdp_safe_str(cleaned, "parent_group") if cleaned is not None else None
+
+
+class StationUnitResponse(_ResponseContract):
+    """Persisted station unit/squadron catalog option."""
+
+    id: UUID
+    unit_code: str
+    display_name: str
+    parent_group: str | None = None
+    is_active: bool
+    created_at: datetime
+
+
+class RfidDailyResetResponse(_ImmutableContract):
+    """Outcome of unlinking expired/completed visitor pass RFID cards back to AVAILABLE."""
+
+    released_count: int
+    released_card_numbers: list[int] = Field(default_factory=list)
+    expired_passes_closed: int = 0
+    as_of_utc: datetime
+
+
+class PassCardFieldPlacement(_ImmutableContract):
+    """Single element position and typography inside Pass Card Builder Studio."""
+
+    field_key: str = Field(min_length=1, max_length=64)
+    label: str = Field(min_length=1, max_length=120)
+    side: Literal["FRONT", "BACK"] = "FRONT"
+    x_pct: float = Field(ge=0.0, le=100.0)
+    y_pct: float = Field(ge=0.0, le=100.0)
+    width_pct: float | None = Field(default=None, gt=0.0, le=100.0)
+    height_pct: float | None = Field(default=None, gt=0.0, le=100.0)
+    font_size_px: int = Field(default=12, ge=6, le=72)
+    font_weight: Literal["400", "600", "700", "800"] = "600"
+    color: str = Field(default="#0f172a", max_length=32)
+    text_align: Literal["left", "center", "right"] = "left"
+    show_label: bool = True
+    is_visible: bool = True
+
+    @field_validator("field_key", "label")
+    @classmethod
+    def _validate_text(cls, value: str, info: Any) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, str(info.field_name)),
+            str(info.field_name),
+        )
+
+
+class PassCardLayoutConfig(_ImmutableContract):
+    """Visual Pass Card front/back canvas layout, dimensions, backgrounds, and terms."""
+
+    card_width_mm: float = Field(default=85.6, ge=40.0, le=220.0)
+    card_height_mm: float = Field(default=54.0, ge=30.0, le=220.0)
+    front_bg_color: str = Field(default="#ffffff", max_length=32)
+    front_accent_color: str = Field(default="#1e3a8a", max_length=32)
+    back_bg_color: str = Field(default="#f8fafc", max_length=32)
+    back_accent_color: str = Field(default="#0f172a", max_length=32)
+    front_bg_image_b64: str | None = Field(default=None, max_length=3_000_000)
+    back_bg_image_b64: str | None = Field(default=None, max_length=3_000_000)
+    header_title: str = Field(
+        default="AIR FORCE STATION SULUR — SECURITY PASS",
+        min_length=2,
+        max_length=140,
+    )
+    header_subtitle: str = Field(default="AUTHORIZED ACCESS CREDENTIAL", max_length=140)
+    back_terms: list[str] = Field(default_factory=list, max_length=12)
+    fields: list[PassCardFieldPlacement] = Field(default_factory=list, max_length=60)
+
+
+class PassCardTemplateCreateRequest(_ImmutableContract):
+    """Create a custom visual pass card template in Pass Builder Studio."""
+
+    template_key: str = Field(min_length=2, max_length=64)
+    title: str = Field(min_length=2, max_length=120)
+    target_category: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=280)
+    layout_config: PassCardLayoutConfig
+
+    @field_validator("template_key")
+    @classmethod
+    def _validate_tpl_key(cls, value: str) -> str:
+        cleaned = _normalize_required_text(value, "template_key").upper()
+        cleaned = re.sub(r"[^A-Z0-9_-]+", "_", cleaned).strip("_")
+        if len(cleaned) < 2 or len(cleaned) > 64:
+            raise ValueError("template_key must be 2..64 A-Z, 0-9, '-', or '_'")
+        return _assert_dpdp_safe_str(cleaned, "template_key")
+
+    @field_validator("title")
+    @classmethod
+    def _validate_tpl_title(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(_normalize_required_text(value, "title"), "title")
+
+    @field_validator("target_category", "description")
+    @classmethod
+    def _validate_tpl_opt(cls, value: str | None, info: Any) -> str | None:
+        cleaned = _normalize_optional_text(value, str(info.field_name))
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name)) if cleaned is not None else None
+
+
+class PassCardTemplateUpdateRequest(_ImmutableContract):
+    """Update layout, colors, backgrounds, or fields of an existing pass card template."""
+
+    title: str | None = Field(default=None, min_length=2, max_length=120)
+    target_category: str | None = Field(default=None, max_length=64)
+    description: str | None = Field(default=None, max_length=280)
+    is_active: bool | None = None
+    layout_config: PassCardLayoutConfig | None = None
+
+    @field_validator("title", "target_category", "description")
+    @classmethod
+    def _validate_upd_opt(cls, value: str | None, info: Any) -> str | None:
+        cleaned = _normalize_optional_text(value, str(info.field_name))
+        return _assert_dpdp_safe_str(cleaned, str(info.field_name)) if cleaned is not None else None
+
+
+class PassCardTemplateResponse(_ResponseContract):
+    """Persisted visual Pass Card template returned to Pass Builder Studio and Print Preview."""
+
+    id: UUID
+    template_key: str
+    title: str
+    target_category: str | None = None
+    description: str | None = None
+    is_builtin_default: bool
+    is_active: bool
+    version_no: int
+    layout_config: PassCardLayoutConfig
+    updated_by_service_no: str
+    created_at: datetime
+    updated_at: datetime

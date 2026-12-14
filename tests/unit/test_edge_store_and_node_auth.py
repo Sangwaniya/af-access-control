@@ -803,6 +803,8 @@ def test_alembic_0009_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                 "dynamic_form_templates",
                 "dynamic_form_template_versions",
                 "form_field_attachments",
+                "pass_card_templates",
+                "station_unit_catalog",
             }
         ).issubset(tables_at_head)
 

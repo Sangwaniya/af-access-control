@@ -23,6 +23,7 @@ from core_server.api.iclock import router as iclock_router
 from core_server.api.identities import router as identities_router
 from core_server.api.lifecycle import router as lifecycle_router
 from core_server.api.operators import router as operators_router
+from core_server.api.pass_cards import router as pass_cards_router
 from core_server.api.policies import router as policies_router
 from core_server.api.search import router as search_router
 from core_server.api.system_updates import router as system_updates_router
@@ -50,6 +51,7 @@ from core_server.services.identity_document_service import IdentityDocumentServi
 from core_server.services.identity_service import IdentityService
 from core_server.services.lifecycle_service import LifecycleService
 from core_server.services.live_event_bus import LiveEventBus
+from core_server.services.pass_card_service import PassCardService
 from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.sbom_compliance_service import SbomComplianceService
 from core_server.services.search_service import SearchService
@@ -120,6 +122,7 @@ def create_app(
         qr_signer=qr_signer,
         vehicle_service=vehicle_service,
         policy_service=policy_governance_service,
+        sync_orchestrator=adms_sync_orchestrator,
     )
     visitor_service = VisitorService(
         vault=vault,
@@ -175,6 +178,7 @@ def create_app(
         settings=resolved_settings,
         audit_service=audit_service,
     )
+    pass_card_service = PassCardService(audit_service=audit_service)
     search_service = SearchService(form_service=form_template_service)
 
     @asynccontextmanager
@@ -205,6 +209,7 @@ def create_app(
         application.state.identity_document_service = identity_document_service
         application.state.usb_update_service = usb_update_service
         application.state.sbom_compliance_service = sbom_compliance_service
+        application.state.pass_card_service = pass_card_service
         application.state.search_service = search_service
         if resolved_settings.AUTO_BOOT_RECONCILE:
             async with resolved_infra.session_factory() as boot_session:
@@ -246,6 +251,7 @@ def create_app(
     application.state.identity_document_service = identity_document_service
     application.state.usb_update_service = usb_update_service
     application.state.sbom_compliance_service = sbom_compliance_service
+    application.state.pass_card_service = pass_card_service
     application.state.search_service = search_service
 
     _ui_csp = (
@@ -287,6 +293,7 @@ def create_app(
     application.include_router(command_router)
     application.include_router(policies_router)
     application.include_router(forms_router)
+    application.include_router(pass_cards_router)
     application.include_router(search_router)
     application.include_router(edge_sync_router)
     application.include_router(ha_cluster_router)

@@ -713,7 +713,7 @@ class IslandEvaluator:
             if (
                 denied_decision is PunchDecision.DENIED_TIME_WINDOW
                 and identity.presence_state is PresenceState.INSIDE
-                and identity.residency_type is not ResidencyType.INSIDE_QUARTER
+                and identity.residency_type != ResidencyType.INSIDE_QUARTER.value
                 and (
                     active_policy is None
                     or active_policy.late_exit_action_mode is LateExitActionMode.ALLOW_WITH_ALERT

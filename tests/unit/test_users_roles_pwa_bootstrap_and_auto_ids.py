@@ -200,9 +200,11 @@ async def test_bootstrap_id_pass_approval_locks_once_approver_biometric_exists(
 
     valid_from = date.today()
     valid_until = valid_from + timedelta(days=90)
+    admin_token = await _login(client, "ADMIN-01", "AdminSecret#1")
+    admin_hdr = {"Authorization": f"Bearer {admin_token}"}
     enroll = await client.post(
         "/api/v1/identities",
-        headers={**clerk_hdr, "X-Approver-Biometric-Ticket": ticket},
+        headers={**admin_hdr, "X-Approver-Biometric-Ticket": ticket},
         json={
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
             "category": StationCategory.MES_WORKER.value,

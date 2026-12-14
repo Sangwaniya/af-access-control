@@ -162,7 +162,7 @@ async def test_qr_sticky_slip_privacy_tamper_and_rotation(qr_env: httpx.AsyncCli
     enroll_t = await _mint_ticket(qr_env, sharma_hdrs, verify_method=VerificationMethod.FACE.value)
     enroll_resp = await qr_env.post(
         "/api/v1/identities",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": enroll_t},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": enroll_t},
         json={
             "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
             "category": StationCategory.IAF_SERVING.value,
@@ -227,7 +227,7 @@ async def test_qr_sticky_slip_privacy_tamper_and_rotation(qr_env: httpx.AsyncCli
     rot_ticket = await _mint_ticket(qr_env, sharma_hdrs)
     rot_resp = await qr_env.post(
         f"/api/v1/lifecycle/identities/{person['id']}/qr-slip/rotate",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": rot_ticket},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": rot_ticket},
     )
     assert rot_resp.status_code == 200
     rotated = rot_resp.json()
@@ -253,7 +253,7 @@ async def test_qr_sticky_slip_privacy_tamper_and_rotation(qr_env: httpx.AsyncCli
     stu_ticket = await _mint_ticket(qr_env, sharma_hdrs)
     stu_resp = await qr_env.post(
         "/api/v1/identities",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": stu_ticket},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": stu_ticket},
         json={
             "enrollment_module": EnrollmentModule.SCHOOL_AND_VETERAN.value,
             "category": StationCategory.SCHOOL_GUARDIAN_STUDENT.value,
@@ -313,7 +313,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
         wt = await _mint_ticket(qr_env, sharma_hdrs, verify_method=VerificationMethod.FACE.value)
         w_resp = await qr_env.post(
             "/api/v1/identities",
-            headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": wt},
+            headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": wt},
             json={
                 "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
                 "category": StationCategory.MES_WORKER.value,
@@ -356,7 +356,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     )
     renew_resp = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": batch_t},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": batch_t},
         json={
             "qr_tokens": worker_tokens,
             "identity_ids": [workers[0]["id"]],
@@ -414,7 +414,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     sup2_w1 = (
         await qr_env.post(
             "/api/v1/identities",
-            headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": sup2_w1_t},
+            headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": sup2_w1_t},
             json={
                 "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
                 "category": StationCategory.MES_WORKER.value,
@@ -437,7 +437,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     longer_until = (today_ist + timedelta(days=200)).isoformat()
     atomic_fail = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": atomic_fail_t},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": atomic_fail_t},
         json={
             "qr_tokens": [worker_tokens[0]],
             "identity_ids": [sup2_w1["id"]],
@@ -459,7 +459,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
         bt = await _mint_ticket(qr_env, verma_hdrs)
         bad_dt_resp = await qr_env.post(
             "/api/v1/lifecycle/batch-renew",
-            headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": bt},
+            headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": bt},
             json={"identity_ids": [sup["id"]], "new_valid_until": bad_date},
         )
         assert bad_dt_resp.status_code == 422
@@ -467,7 +467,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     miss_bt = await _mint_ticket(qr_env, verma_hdrs)
     miss_resp = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": miss_bt},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": miss_bt},
         json={"identity_ids": [str(uuid4())], "new_valid_until": renew_until},
     )
     assert miss_resp.status_code == 404
@@ -482,7 +482,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     man_bt = await _mint_ticket(qr_env, verma_hdrs)
     man_resp = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": man_bt},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": man_bt},
         json={"identity_ids": [workers[3]["id"]], "new_valid_until": renew_until},
     )
     assert man_resp.status_code == 409
@@ -496,7 +496,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     po_bt = await _mint_ticket(qr_env, verma_hdrs)
     po_resp = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": po_bt},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": po_bt},
         json={"identity_ids": [sup2["id"]], "new_valid_until": renew_until},
     )
     assert po_resp.status_code == 409
@@ -506,7 +506,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     pv_worker = (
         await qr_env.post(
             "/api/v1/identities",
-            headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": pv_wt},
+            headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": pv_wt},
             json={
                 "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
                 "category": StationCategory.MES_WORKER.value,
@@ -529,7 +529,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     pv_fail_bt = await _mint_ticket(qr_env, verma_hdrs)
     pv_fail = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": pv_fail_bt},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": pv_fail_bt},
         json={"identity_ids": [pv_worker["id"]], "new_valid_until": renew_until},
     )
     assert pv_fail.status_code == 422
@@ -537,7 +537,7 @@ async def test_month_end_sweep_and_one_ticket_batch_contractor_renewal(
     pv_ok_bt = await _mint_ticket(qr_env, verma_hdrs)
     pv_ok = await qr_env.post(
         "/api/v1/lifecycle/batch-renew",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": pv_ok_bt},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": pv_ok_bt},
         json={
             "identity_ids": [pv_worker["id"]],
             "new_valid_until": renew_until,

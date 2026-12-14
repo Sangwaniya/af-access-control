@@ -26,6 +26,7 @@ from core_server.models.identity import (
 from core_server.models.identity_document import IdentityDocument
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
+from core_server.models.pass_card_template import PassCardTemplate, StationUnitEntry
 from core_server.models.policy_governance import (
     CustomAccessRule,
     GateCapabilityProfile,
@@ -71,6 +72,7 @@ __all__ = [
     "IdentityProfile",
     "IdentitySponsorLink",
     "OperatorBiometricCredential",
+    "PassCardTemplate",
     "PendingAdmsDevice",
     "PortableJSON",
     "RfidCardInventory",
@@ -79,6 +81,7 @@ __all__ = [
     "SecurityWatchdogAlert",
     "SoftwareReleaseRecord",
     "StationPolicyVersion",
+    "StationUnitEntry",
     "SystemOperator",
     "VehicleGateLog",
     "VehicleRecord",

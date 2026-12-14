@@ -467,6 +467,7 @@ async def update_device(
     previous_gate_id = device.gate_id
     previous_mode = device.operational_mode
     previous_enabled = device.is_enabled
+    previous_cooldown = device.duplicate_cooldown_sec
     now_utc = datetime.now(UTC)
 
     if payload.display_name is not None:
@@ -504,6 +505,19 @@ async def update_device(
             actor=principal,
             approver_stamp=approver_stamp,
             mark_sync_barrier=gate_or_mode_changed,
+        )
+
+    cooldown_changed = (
+        payload.duplicate_cooldown_sec is not None
+        and device.duplicate_cooldown_sec != previous_cooldown
+    )
+    if cooldown_changed and not (
+        gate_or_mode_changed or reenabled or (not device.is_enabled and previous_enabled)
+    ):
+        await orchestrator.enqueue_duplicate_interval_options(
+            session,
+            device,
+            now_utc=now_utc,
         )
 
     await audit_service.record_event(

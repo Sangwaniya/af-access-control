@@ -1,7 +1,9 @@
 """Verifying Officer and system operator management + FRT biometric enrollment endpoints."""
 
+from datetime import UTC, date, datetime
 from typing import Annotated, Literal, cast
 from uuid import UUID
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from sqlalchemy import delete, select
@@ -10,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core_server.db import get_db_session
 from core_server.logging_guard import scrub_value
 from core_server.models.device import DeviceRecord
+from core_server.models.identity import IdentityProfile
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
 from core_server.security.auth_rbac import (
@@ -23,7 +26,7 @@ from core_server.services.adms_sync_orchestrator import (
     AdmsIdentityNotFoundError,
     AdmsSyncOrchestrator,
     AdmsValidationError,
-    _format_operator_userinfo_command,
+    is_operator_device_super_admin_active,
 )
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
@@ -38,6 +41,7 @@ from shared_contracts.enums import (
     BiometricCredentialKind,
     DeviceOperationalMode,
     FormTargetScope,
+    IdentityStatus,
     SystemRole,
 )
 from shared_contracts.schemas import (
@@ -54,6 +58,64 @@ from shared_contracts.schemas import (
 )
 
 router = APIRouter(prefix="/api/v1/operators", tags=["operators"])
+
+MAX_ACTIVE_DEVICE_SUPER_ADMINS = 7
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+
+
+async def _validate_linked_identity(
+    session: AsyncSession,
+    identity_id: UUID | None,
+) -> IdentityProfile | None:
+    if identity_id is None:
+        return None
+    identity = (
+        await session.execute(
+            select(IdentityProfile).where(IdentityProfile.id == identity_id).limit(1)
+        )
+    ).scalar_one_or_none()
+    if identity is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Linked identity {identity_id} not found",
+        )
+    if identity.status is not IdentityStatus.ACTIVE:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=(
+                f"Linked identity {identity.service_no} must be ACTIVE "
+                f"(currently {identity.status.value})"
+            ),
+        )
+    return identity
+
+
+async def _assert_device_super_admin_capacity(
+    session: AsyncSession,
+    *,
+    today_ist: date,
+    exclude_operator_id: UUID | None = None,
+) -> None:
+    stmt = select(SystemOperator).where(
+        SystemOperator.is_active.is_(True),
+        SystemOperator.is_device_super_admin.is_(True),
+    )
+    if exclude_operator_id is not None:
+        stmt = stmt.where(SystemOperator.id != exclude_operator_id)
+    candidates = (await session.execute(stmt)).scalars().all()
+    active_count = sum(
+        1
+        for row in candidates
+        if row.device_admin_valid_until is None or row.device_admin_valid_until >= today_ist
+    )
+    if active_count >= MAX_ACTIVE_DEVICE_SUPER_ADMINS:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=(
+                f"Maximum {MAX_ACTIVE_DEVICE_SUPER_ADMINS} active standby Device Super Admins "
+                "can be provisioned across gate FRTs at one time"
+            ),
+        )
 
 
 def _get_allocator(request: Request) -> DualIdAllocator:
@@ -102,6 +164,9 @@ def _to_operator_detail(
         can_approve_passes=operator.can_approve_passes,
         device_pin=operator.device_pin,
         is_active=operator.is_active,
+        is_device_super_admin=operator.is_device_super_admin,
+        linked_identity_id=operator.linked_identity_id,
+        device_admin_valid_until=operator.device_admin_valid_until,
         face_enrolled=face_enrolled,
         fingerprint_enrolled=fingerprint_enrolled,
         biometric_count=len(summaries),
@@ -224,8 +289,15 @@ async def persist_new_operator(
             raise HTTPException(status_code=422, detail=str(exc)) from exc
         form_template_key = tpl.template_key
 
+    today_ist = datetime.now(UTC).astimezone(_IST_TZ).date()
+    await _validate_linked_identity(session, payload.linked_identity_id)
+    if payload.is_device_super_admin and (
+        payload.device_admin_valid_until is None or payload.device_admin_valid_until >= today_ist
+    ):
+        await _assert_device_super_admin_capacity(session, today_ist=today_ist)
+
     device_pin: int | None = None
-    if payload.enroll_on_frt or payload.can_approve_passes:
+    if payload.enroll_on_frt or payload.can_approve_passes or payload.is_device_super_admin:
         device_pin = await allocator.allocate_next_operator_pin(session)
 
     operator = SystemOperator(
@@ -237,6 +309,9 @@ async def persist_new_operator(
         can_approve_passes=payload.can_approve_passes,
         device_pin=device_pin,
         is_active=True,
+        is_device_super_admin=payload.is_device_super_admin,
+        linked_identity_id=payload.linked_identity_id,
+        device_admin_valid_until=payload.device_admin_valid_until,
         form_template_key=form_template_key,
         custom_metadata=scrub_value(validated_meta),
     )
@@ -252,9 +327,7 @@ async def persist_new_operator(
         )
 
     if operator.device_pin is not None:
-        await _enqueue_operator_userinfo_to_desks(
-            session, orchestrator=orchestrator, operator=operator
-        )
+        await orchestrator.sync_operator_to_desk_devices(session, operator.id)
 
     await audit_service.record_event(
         session,
@@ -269,6 +342,13 @@ async def persist_new_operator(
             "full_name": operator.full_name,
             "role": operator.role.value,
             "can_approve_passes": operator.can_approve_passes,
+            "is_device_super_admin": operator.is_device_super_admin,
+            "linked_identity_id": str(operator.linked_identity_id)
+            if operator.linked_identity_id
+            else None,
+            "device_admin_valid_until": operator.device_admin_valid_until.isoformat()
+            if operator.device_admin_valid_until
+            else None,
             "device_pin": operator.device_pin,
         },
     )
@@ -296,40 +376,6 @@ async def create_operator(
         orchestrator=orchestrator,
         form_service=form_service,
     )
-
-
-async def _enqueue_operator_userinfo_to_desks(
-    session: AsyncSession,
-    *,
-    orchestrator: AdmsSyncOrchestrator,
-    operator: SystemOperator,
-) -> None:
-    desk_devices = (
-        (
-            await session.execute(
-                select(DeviceRecord).where(
-                    DeviceRecord.is_enabled.is_(True),
-                    DeviceRecord.operational_mode.in_(
-                        [
-                            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
-                            DeviceOperationalMode.ENROLLMENT_DESK,
-                        ]
-                    ),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
-    raw_userinfo = _format_operator_userinfo_command(operator)
-    for dev in desk_devices:
-        await orchestrator.enqueue_command(
-            session,
-            device_serial=dev.serial_number,
-            identity_id=None,
-            command_verb=AdmsCommandVerb.USERINFO_UPSERT,
-            raw_body=raw_userinfo,
-        )
 
 
 @router.patch("/{operator_id}", response_model=OperatorDetailResponse)
@@ -369,12 +415,44 @@ async def update_operator(
                 detail="Cannot demote or deactivate the last active MASTER_ADMIN operator",
             )
 
+    today_ist = datetime.now(UTC).astimezone(_IST_TZ).date()
+    was_standby_active = is_operator_device_super_admin_active(operator, today_ist=today_ist)
+    was_approver_active = bool(
+        operator.is_active and operator.can_approve_passes and operator.device_pin is not None
+    )
+
+    next_standby = (
+        payload.is_device_super_admin
+        if payload.is_device_super_admin is not None
+        else operator.is_device_super_admin
+    )
+    next_valid_until = (
+        payload.device_admin_valid_until
+        if "device_admin_valid_until" in payload.model_fields_set
+        else operator.device_admin_valid_until
+    )
+    if next_active and next_standby and (next_valid_until is None or next_valid_until >= today_ist):
+        await _assert_device_super_admin_capacity(
+            session,
+            today_ist=today_ist,
+            exclude_operator_id=operator.id,
+        )
+    if "linked_identity_id" in payload.model_fields_set:
+        await _validate_linked_identity(session, payload.linked_identity_id)
+
     before_state = {
         "rank": operator.rank,
         "full_name": operator.full_name,
         "role": operator.role.value,
         "can_approve_passes": operator.can_approve_passes,
         "is_active": operator.is_active,
+        "is_device_super_admin": operator.is_device_super_admin,
+        "linked_identity_id": str(operator.linked_identity_id)
+        if operator.linked_identity_id
+        else None,
+        "device_admin_valid_until": operator.device_admin_valid_until.isoformat()
+        if operator.device_admin_valid_until
+        else None,
         "device_pin": operator.device_pin,
     }
 
@@ -391,9 +469,19 @@ async def update_operator(
         operator.can_approve_passes = payload.can_approve_passes
     if payload.is_active is not None:
         operator.is_active = payload.is_active
+    if payload.is_device_super_admin is not None:
+        operator.is_device_super_admin = payload.is_device_super_admin
+    if "linked_identity_id" in payload.model_fields_set:
+        operator.linked_identity_id = payload.linked_identity_id
+    if "device_admin_valid_until" in payload.model_fields_set:
+        operator.device_admin_valid_until = payload.device_admin_valid_until
     if payload.new_password is not None:
         operator.password_hash = hash_password(payload.new_password)
-    if payload.enroll_on_frt is True and operator.device_pin is None:
+    if (
+        payload.enroll_on_frt is True
+        or operator.is_device_super_admin
+        or operator.can_approve_passes
+    ) and operator.device_pin is None:
         operator.device_pin = await allocator.allocate_next_operator_pin(session)
         sync_needed = True
     if payload.custom_metadata is not None:
@@ -401,9 +489,29 @@ async def update_operator(
 
     await session.flush()
 
-    if sync_needed and operator.is_active and operator.device_pin is not None:
-        await _enqueue_operator_userinfo_to_desks(
-            session, orchestrator=orchestrator, operator=operator
+    now_standby_active = is_operator_device_super_admin_active(operator, today_ist=today_ist)
+    now_approver_active = bool(
+        operator.is_active and operator.can_approve_passes and operator.device_pin is not None
+    )
+    if now_standby_active and (
+        not was_standby_active
+        or sync_needed
+        or "device_admin_valid_until" in payload.model_fields_set
+    ):
+        await orchestrator.sync_operator_to_desk_devices(session, operator.id)
+    elif was_standby_active and not now_standby_active:
+        await orchestrator.revoke_operator_from_devices(
+            session,
+            operator=operator,
+            keep_on_desks=now_approver_active,
+        )
+    elif now_approver_active and (not was_approver_active or sync_needed):
+        await orchestrator.sync_operator_to_desk_devices(session, operator.id)
+    elif was_approver_active and not now_approver_active:
+        await orchestrator.revoke_operator_from_devices(
+            session,
+            operator=operator,
+            keep_on_desks=False,
         )
 
     creds = (
@@ -436,6 +544,13 @@ async def update_operator(
             "role": operator.role.value,
             "can_approve_passes": operator.can_approve_passes,
             "is_active": operator.is_active,
+            "is_device_super_admin": operator.is_device_super_admin,
+            "linked_identity_id": str(operator.linked_identity_id)
+            if operator.linked_identity_id
+            else None,
+            "device_admin_valid_until": operator.device_admin_valid_until.isoformat()
+            if operator.device_admin_valid_until
+            else None,
             "device_pin": operator.device_pin,
             "password_rotated": payload.new_password is not None,
         },
@@ -527,6 +642,7 @@ async def remove_operator(
 
     operator.is_active = False
     operator.can_approve_passes = False
+    operator.is_device_super_admin = False
     operator.device_pin = None
     await session.flush()
 

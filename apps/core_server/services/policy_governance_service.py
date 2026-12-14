@@ -91,9 +91,6 @@ _DEFAULT_ROLE_ALLOWED: dict[SystemRole, frozenset[RoleCapabilityKey]] = {
     SystemRole.PASS_AUTHORIZER: frozenset(RoleCapabilityKey),
     SystemRole.DATA_FEEDER: frozenset(
         {
-            RoleCapabilityKey.ENROLL_MASTER_PERSONNEL,
-            RoleCapabilityKey.ENROLL_DEPENDENT_AND_DOMESTIC,
-            RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL,
             RoleCapabilityKey.ISSUE_VISITOR_PASS,
             RoleCapabilityKey.REGISTER_AND_UPDATE_VEHICLE,
         }
@@ -276,7 +273,7 @@ def _rule_matches_in_memory(
     category: StationCategory | None,
     verify_method: VerificationMethod | None,
     vehicle_category: VehicleCategory | None,
-    residency_type: ResidencyType | None,
+    residency_type: str | None,
     pv_status: PoliceVerificationStatus | None,
     custom_metadata: dict[str, Any] | None,
 ) -> bool:
@@ -313,7 +310,8 @@ def _rule_matches_in_memory(
     ):
         return False
     if cond.residency_types and (
-        residency_type is None or residency_type not in cond.residency_types
+        residency_type is None
+        or str(residency_type) not in {str(item) for item in cond.residency_types}
     ):
         return False
     if cond.pv_statuses and (pv_status is None or pv_status not in cond.pv_statuses):
@@ -336,7 +334,7 @@ def evaluate_custom_rules_list(
     category: StationCategory | None = None,
     verify_method: VerificationMethod | None = None,
     vehicle_category: VehicleCategory | None = None,
-    residency_type: ResidencyType | None = None,
+    residency_type: str | None = None,
     pv_status: PoliceVerificationStatus | None = None,
     custom_metadata: dict[str, Any] | None = None,
 ) -> RuleEvaluationOutcome:
@@ -946,7 +944,7 @@ class PolicyGovernanceService:
         category: StationCategory | None = None,
         verify_method: VerificationMethod | None = None,
         vehicle_category: VehicleCategory | None = None,
-        residency_type: ResidencyType | None = None,
+        residency_type: str | None = None,
         pv_status: PoliceVerificationStatus | None = None,
         custom_metadata: dict[str, Any] | None = None,
     ) -> RuleEvaluationOutcome:
@@ -1030,6 +1028,36 @@ class PolicyGovernanceService:
                 f"Role {actor.role.value} is currently restricted from {capability_key.value}."
             )
         return grant
+
+    async def assert_enrollment_allowed(
+        self,
+        session: AsyncSession,
+        *,
+        actor: OperatorPrincipal,
+        module: EnrollmentModule,
+        category: StationCategory,
+        valid_from: date,
+        valid_until: date,
+    ) -> RoleCapabilityGrantResponse | None:
+        """Enforce RBAC capabilities plus clerk-level 1-day ESM allowance."""
+        if (
+            actor.role is SystemRole.DATA_FEEDER
+            and category is StationCategory.EX_SERVICEMAN
+            and (valid_until - valid_from).days <= 1
+        ):
+            return None
+        try:
+            return await self.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=capability_for_enrollment_module(module),
+            )
+        except CapabilityDeniedError as exc:
+            if actor.role is SystemRole.DATA_FEEDER and category is StationCategory.EX_SERVICEMAN:
+                raise CapabilityDeniedError(
+                    "Temporary clerk (DATA_FEEDER) is restricted to 1-day Ex-Serviceman entries only."
+                ) from exc
+            raise
 
     async def update_role_capabilities(
         self,

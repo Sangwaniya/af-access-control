@@ -19,6 +19,7 @@ from core_server.models.form_template import (
     DynamicFormTemplateVersion,
     FormFieldAttachment,
 )
+from core_server.models.pass_card_template import StationUnitEntry
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
@@ -52,6 +53,8 @@ from shared_contracts.schemas import (
     FormTemplateSchemaPayload,
     FormTemplateUpdateRequest,
     FormTemplateVersionResponse,
+    StationUnitCreateRequest,
+    StationUnitResponse,
 )
 
 _ALPHABETIC_RE = re.compile(r"^[A-Za-z][A-Za-z\s.'-]*$")
@@ -124,6 +127,26 @@ _CUSTOMIZABLE_BUILTIN_KEYS = frozenset(
         "host_quarter_or_unit",
         "purpose_of_visit",
         "rank",
+        "father_name",
+        "gender",
+        "id_card_number_masked",
+        "date_of_birth",
+        "height_cm",
+        "eye_color",
+        "hair_color",
+        "visible_identification_mark",
+        "work_type",
+        "work_place",
+        "purpose_or_place",
+        "pv_reference_date",
+        "valid_from_time",
+        "valid_until_time",
+        "visitor_gender",
+        "permanent_address",
+        "visit_kind",
+        "place_of_visit",
+        "nationality",
+        "remarks",
     }
 )
 
@@ -185,8 +208,29 @@ def _builtin_field(
 _RESIDENCY_OPTIONS = [
     _opt(ResidencyType.INSIDE_QUARTER.value, "Inside Station Quarters"),
     _opt(ResidencyType.OUTSIDE_CIVIL.value, "Outside Civil Locality"),
-    _opt(ResidencyType.INSTITUTIONAL_ENCLAVE.value, "Institutional Enclave"),
+    _opt(ResidencyType.INSTITUTIONAL_ENCLAVE.value, "Institutional Enclave (Sgt & Above)"),
+    _opt(ResidencyType.LIVING_IN_CPL_BELOW.value, "Living In (Cpl & Below)"),
 ]
+
+_GENDER_OPTIONS = [
+    _opt("MALE", "Male"),
+    _opt("FEMALE", "Female"),
+    _opt("OTHER", "Other"),
+]
+
+_DEFAULT_STATION_UNITS: tuple[tuple[str, str, str], ...] = (
+    ("43 WING OPS", "43 Wing Ops", "Wing"),
+    ("STATION HQ", "Station Headquarters", "HQ"),
+    ("33 SQN", "33 Squadron", "Flying"),
+    ("109 HU", "109 Helicopter Unit", "Flying"),
+    ("5 BRD", "5 Base Repair Depot", "BRD"),
+    ("MES SULUR", "MES Sulur / AGE B&R", "MES"),
+    ("DSC PLATOON", "DSC Security Platoon", "Security"),
+    ("SMC", "Station Medicare Centre", "Medical"),
+    ("KV SULUR", "Kendriya Vidyalaya Sulur", "School"),
+    ("TECH FLIGHT", "Technical Flight", "Technical"),
+    ("LOGISTICS WING", "Logistics Wing", "Logistics"),
+)
 
 _PV_OPTIONS = [
     _opt(PoliceVerificationStatus.VERIFIED.value, "Verified"),
@@ -232,6 +276,7 @@ _CONTRACTOR_ROLE_OPTIONS = [
     _opt("SHOP_HELPER", "Shop Counter / Canteen Helper"),
     _opt("MESS_STAFF", "Mess / Kitchen Staff"),
     _opt("DELIVERY_STAFF", "Supply / Delivery Staff"),
+    _opt("OTHER", "Other (Specify Custom Role)"),
 ]
 
 
@@ -304,7 +349,7 @@ def _default_pass_master_personnel() -> tuple[
         ),
         _builtin_field(
             "trade_or_branch",
-            "Trade / Branch / Skill",
+            "Trade / Branch",
             FormFieldInputType.TEXT,
             "identity_details",
             5,
@@ -352,28 +397,74 @@ def _default_pass_master_personnel() -> tuple[
             is_core_locked=True,
         ),
         _builtin_field(
-            "rfid_card_no",
-            "Assigned RFID Token",
-            FormFieldInputType.ALPHANUMERIC,
-            "verification_docs",
-            0,
-            placeholder="Card serial",
-        ),
-        _builtin_field(
             "gov_id_verified_offline",
             "Offline Govt / Service ID Visually Checked",
             FormFieldInputType.BOOLEAN,
             "verification_docs",
-            1,
-            default_value=True,
+            0,
+            default_value=False,
         ),
         _builtin_field(
             "gov_id_type",
             "Checked Document Label",
             FormFieldInputType.TEXT,
             "verification_docs",
+            1,
+            placeholder="Official / Service ID, Aadhaar / Govt ID, Voter / DL / PAN, Other",
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "ID Card Reference (Last 4 Digits for Aadhaar)",
+            FormFieldInputType.TEXT,
+            "verification_docs",
             2,
-            placeholder="e.g., Station ID / Voter Card",
+            placeholder="Last 4 digits for Aadhaar or full non-Aadhaar ID ref",
+        ),
+        _builtin_field(
+            "rfid_card_no",
+            "Assigned RFID Token",
+            FormFieldInputType.ALPHANUMERIC,
+            "verification_docs",
+            3,
+            placeholder="Tap or scan RFID token at Step 3",
+        ),
+        _builtin_field(
+            "father_name",
+            "Father's / Guardian Name",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            11,
+        ),
+        _builtin_field(
+            "gender",
+            "Gender",
+            FormFieldInputType.DROPDOWN,
+            "identity_details",
+            12,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "date_of_birth",
+            "Date of Birth",
+            FormFieldInputType.DATE,
+            "identity_details",
+            13,
+        ),
+        _builtin_field(
+            "valid_from_time",
+            "Valid From Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            14,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Valid Until Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            15,
+            default_value="23:59",
         ),
     ]
     return (
@@ -522,26 +613,71 @@ def _default_pass_dependent_family() -> tuple[
             is_core_locked=True,
         ),
         _builtin_field(
-            "rfid_card_no",
-            "Assigned RFID Token",
-            FormFieldInputType.ALPHANUMERIC,
-            "verification_docs",
-            0,
-        ),
-        _builtin_field(
             "gov_id_verified_offline",
             "Offline Govt / Service ID Visually Checked",
             FormFieldInputType.BOOLEAN,
             "verification_docs",
-            1,
-            default_value=True,
+            0,
+            default_value=False,
         ),
         _builtin_field(
             "gov_id_type",
             "Checked Document Label",
             FormFieldInputType.TEXT,
             "verification_docs",
+            1,
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "ID Card Reference (Last 4 Digits for Aadhaar)",
+            FormFieldInputType.TEXT,
+            "verification_docs",
             2,
+        ),
+        _builtin_field(
+            "rfid_card_no",
+            "Assigned RFID Token",
+            FormFieldInputType.ALPHANUMERIC,
+            "verification_docs",
+            3,
+        ),
+        _builtin_field(
+            "father_name",
+            "Father's / Guardian Name",
+            FormFieldInputType.TEXT,
+            "identity_details",
+            10,
+        ),
+        _builtin_field(
+            "gender",
+            "Gender",
+            FormFieldInputType.DROPDOWN,
+            "identity_details",
+            11,
+            options=_GENDER_OPTIONS,
+        ),
+        _builtin_field(
+            "date_of_birth",
+            "Date of Birth",
+            FormFieldInputType.DATE,
+            "identity_details",
+            12,
+        ),
+        _builtin_field(
+            "valid_from_time",
+            "Valid From Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            13,
+            default_value="00:00",
+        ),
+        _builtin_field(
+            "valid_until_time",
+            "Valid Until Time (24H)",
+            FormFieldInputType.TIME,
+            "identity_details",
+            14,
+            default_value="23:59",
         ),
     ]
     return (
@@ -619,6 +755,10 @@ def _default_pass_domestic_and_guest() -> tuple[
             is_core_locked=True,
             options=[
                 _opt(StationCategory.DOMESTIC_SERVANT.value, "Domestic Servant / Staff"),
+                _opt(
+                    StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST.value,
+                    "Domestic Staff's Family / Guest",
+                ),
                 _opt(StationCategory.QUARTER_GUEST.value, "Quarter Guest"),
             ],
             default_value=StationCategory.DOMESTIC_SERVANT.value,
@@ -654,7 +794,7 @@ def _default_pass_domestic_and_guest() -> tuple[
         ),
         _builtin_field(
             "trade_or_branch",
-            "Work / Skill Area",
+            "Trade / Branch",
             FormFieldInputType.TEXT,
             "identity_details",
             5,
@@ -699,33 +839,40 @@ def _default_pass_domestic_and_guest() -> tuple[
             is_core_locked=True,
         ),
         _builtin_field(
-            "rfid_card_no",
-            "Assigned RFID Token",
-            FormFieldInputType.ALPHANUMERIC,
-            "police_verification",
-            0,
-        ),
-        _builtin_field(
             "gov_id_verified_offline",
             "Offline Govt / Service ID Visually Checked",
             FormFieldInputType.BOOLEAN,
             "police_verification",
-            1,
-            default_value=True,
+            0,
+            default_value=False,
         ),
         _builtin_field(
             "gov_id_type",
             "Checked Document Label",
             FormFieldInputType.TEXT,
             "police_verification",
+            1,
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "ID Card Reference (Last 4 Digits for Aadhaar)",
+            FormFieldInputType.TEXT,
+            "police_verification",
             2,
+        ),
+        _builtin_field(
+            "rfid_card_no",
+            "Assigned RFID Token",
+            FormFieldInputType.ALPHANUMERIC,
+            "police_verification",
+            3,
         ),
         _builtin_field(
             "pv_status",
             "Police Verification (PV) Status",
             FormFieldInputType.DROPDOWN,
             "police_verification",
-            3,
+            4,
             options=_PV_OPTIONS,
             default_value=PoliceVerificationStatus.VERIFIED.value,
         ),
@@ -734,15 +881,31 @@ def _default_pass_domestic_and_guest() -> tuple[
             "PV File Reference",
             FormFieldInputType.ALPHANUMERIC,
             "police_verification",
-            4,
+            5,
+        ),
+        _builtin_field(
+            "pv_reference_date",
+            "PV Reference Date",
+            FormFieldInputType.DATE,
+            "police_verification",
+            6,
         ),
         _builtin_field(
             "pv_valid_until",
             "PV Valid Until",
             FormFieldInputType.DATE,
             "police_verification",
-            5,
+            7,
         ),
+        _builtin_field("father_name", "Father's / Husband Name", FormFieldInputType.TEXT, "identity_details", 11),
+        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 12, options=_GENDER_OPTIONS),
+        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13),
+        _builtin_field("height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 14),
+        _builtin_field("eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 15),
+        _builtin_field("hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 16),
+        _builtin_field("visible_identification_mark", "Visible Identification Mark", FormFieldInputType.TEXT, "identity_details", 17),
+        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 18, default_value="00:00"),
+        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 19, default_value="23:59"),
     ]
     return (
         "Domestic Helper & Quarter Guest Pass",
@@ -817,6 +980,7 @@ def _default_pass_contractor() -> tuple[str, str, str, StationCategory, FormTemp
                 _opt(StationCategory.MES_WORKER.value, "MES Contract Worker"),
                 _opt(StationCategory.PARTNER_AGENCY.value, "Partner Agency"),
                 _opt(StationCategory.COMMERCIAL_SHOP_MESS.value, "Commercial Shop / Mess"),
+                _opt(StationCategory.SERVICE_VISITOR.value, "Official Service Visitor"),
             ],
             default_value=StationCategory.MES_WORKER.value,
         ),
@@ -844,7 +1008,7 @@ def _default_pass_contractor() -> tuple[str, str, str, StationCategory, FormTemp
         ),
         _builtin_field(
             "trade_or_branch",
-            "Trade / Skill",
+            "Trade / Branch",
             FormFieldInputType.TEXT,
             "identity_details",
             4,
@@ -889,33 +1053,40 @@ def _default_pass_contractor() -> tuple[str, str, str, StationCategory, FormTemp
             is_core_locked=True,
         ),
         _builtin_field(
-            "rfid_card_no",
-            "Assigned RFID Token",
-            FormFieldInputType.ALPHANUMERIC,
-            "police_verification",
-            0,
-        ),
-        _builtin_field(
             "gov_id_verified_offline",
             "Offline Govt / Service ID Visually Checked",
             FormFieldInputType.BOOLEAN,
             "police_verification",
-            1,
-            default_value=True,
+            0,
+            default_value=False,
         ),
         _builtin_field(
             "gov_id_type",
             "Checked Document Label",
             FormFieldInputType.TEXT,
             "police_verification",
+            1,
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "ID Card Reference (Last 4 Digits for Aadhaar)",
+            FormFieldInputType.TEXT,
+            "police_verification",
             2,
+        ),
+        _builtin_field(
+            "rfid_card_no",
+            "Assigned RFID Token",
+            FormFieldInputType.ALPHANUMERIC,
+            "police_verification",
+            3,
         ),
         _builtin_field(
             "pv_status",
             "Police Verification (PV) Status",
             FormFieldInputType.DROPDOWN,
             "police_verification",
-            3,
+            4,
             options=_PV_OPTIONS,
             default_value=PoliceVerificationStatus.PROVISIONAL_ONLINE.value,
         ),
@@ -924,15 +1095,33 @@ def _default_pass_contractor() -> tuple[str, str, str, StationCategory, FormTemp
             "PV File Reference",
             FormFieldInputType.ALPHANUMERIC,
             "police_verification",
-            4,
+            5,
+        ),
+        _builtin_field(
+            "pv_reference_date",
+            "PV Reference Date",
+            FormFieldInputType.DATE,
+            "police_verification",
+            6,
         ),
         _builtin_field(
             "pv_valid_until",
             "PV Valid Until",
             FormFieldInputType.DATE,
             "police_verification",
-            5,
+            7,
         ),
+        _builtin_field("work_type", "Nature / Type of Work", FormFieldInputType.TEXT, "identity_details", 10),
+        _builtin_field("work_place", "Work Place / Site Location", FormFieldInputType.TEXT, "identity_details", 11),
+        _builtin_field("father_name", "Father's / Husband Name", FormFieldInputType.TEXT, "identity_details", 12),
+        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 13, options=_GENDER_OPTIONS),
+        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 14),
+        _builtin_field("height_cm", "Height (cm)", FormFieldInputType.NUMBER_INT, "identity_details", 15),
+        _builtin_field("eye_color", "Color of Eye", FormFieldInputType.TEXT, "identity_details", 16),
+        _builtin_field("hair_color", "Color of Hair", FormFieldInputType.TEXT, "identity_details", 17),
+        _builtin_field("visible_identification_mark", "Visible Identification Mark", FormFieldInputType.TEXT, "identity_details", 18),
+        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 19, default_value="00:00"),
+        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 20, default_value="23:59"),
     ]
     return (
         "Contractor, Agency & Shop Pass",
@@ -1050,33 +1239,40 @@ def _default_pass_school_veteran() -> tuple[
             is_core_locked=True,
         ),
         _builtin_field(
-            "rfid_card_no",
-            "Assigned RFID Token",
-            FormFieldInputType.ALPHANUMERIC,
-            "school_veteran_meta",
-            0,
-        ),
-        _builtin_field(
             "gov_id_verified_offline",
             "Offline Govt / Service ID Visually Checked",
             FormFieldInputType.BOOLEAN,
             "school_veteran_meta",
-            1,
-            default_value=True,
+            0,
+            default_value=False,
         ),
         _builtin_field(
             "gov_id_type",
             "Checked Document Label",
             FormFieldInputType.TEXT,
             "school_veteran_meta",
+            1,
+        ),
+        _builtin_field(
+            "id_card_number_masked",
+            "ID Card Reference (Last 4 Digits for Aadhaar)",
+            FormFieldInputType.TEXT,
+            "school_veteran_meta",
             2,
+        ),
+        _builtin_field(
+            "rfid_card_no",
+            "Assigned RFID Token",
+            FormFieldInputType.ALPHANUMERIC,
+            "school_veteran_meta",
+            3,
         ),
         _builtin_field(
             "school_code",
             "School Code",
             FormFieldInputType.ALPHANUMERIC,
             "school_veteran_meta",
-            3,
+            4,
             default_value="KVS-SULUR",
         ),
         _builtin_field(
@@ -1084,21 +1280,21 @@ def _default_pass_school_veteran() -> tuple[
             "Student Roll Number",
             FormFieldInputType.ALPHANUMERIC,
             "school_veteran_meta",
-            4,
+            5,
         ),
         _builtin_field(
             "student_class_section",
             "Relation & Class Section",
             FormFieldInputType.TEXT,
             "school_veteran_meta",
-            5,
+            6,
         ),
         _builtin_field(
             "dormant_student",
             "Dormant Student Profile (Guardian Pass Only)",
             FormFieldInputType.BOOLEAN,
             "school_veteran_meta",
-            6,
+            7,
             default_value=False,
         ),
         _builtin_field(
@@ -1106,8 +1302,20 @@ def _default_pass_school_veteran() -> tuple[
             "ECHS / PPO Card Number",
             FormFieldInputType.ALPHANUMERIC,
             "school_veteran_meta",
-            7,
+            8,
         ),
+        _builtin_field(
+            "purpose_or_place",
+            "ESM Purpose / Place (Canteen, ECHS, Custom)",
+            FormFieldInputType.TEXT,
+            "school_veteran_meta",
+            9,
+        ),
+        _builtin_field("father_name", "Father's / Guardian Name", FormFieldInputType.TEXT, "identity_details", 11),
+        _builtin_field("gender", "Gender", FormFieldInputType.DROPDOWN, "identity_details", 12, options=_GENDER_OPTIONS),
+        _builtin_field("date_of_birth", "Date of Birth", FormFieldInputType.DATE, "identity_details", 13),
+        _builtin_field("valid_from_time", "Valid From Time (24H)", FormFieldInputType.TIME, "identity_details", 14, default_value="00:00"),
+        _builtin_field("valid_until_time", "Valid Until Time (24H)", FormFieldInputType.TIME, "identity_details", 15, default_value="23:59"),
     ]
     return (
         "KV School & Ex-Serviceman Pass",
@@ -1401,6 +1609,16 @@ def _default_visitor_pass() -> tuple[
             "rfid_gate",
             2,
         ),
+        _builtin_field("visitor_gender", "Visitor Gender", FormFieldInputType.DROPDOWN, "visitor_details", 3, options=_GENDER_OPTIONS),
+        _builtin_field("permanent_address", "Permanent Address", FormFieldInputType.TEXT, "visitor_details", 4),
+        _builtin_field("id_card_number_masked", "Visitor ID Reference", FormFieldInputType.TEXT, "visitor_details", 5),
+        _builtin_field("nationality", "Nationality", FormFieldInputType.TEXT, "visitor_details", 6, default_value="INDIAN"),
+        _builtin_field("visit_kind", "Visit Type", FormFieldInputType.DROPDOWN, "host_escort", 5, options=[_opt("OFFICIAL", "Official"), _opt("PERSONAL", "Personal")], default_value="PERSONAL"),
+        _builtin_field("place_of_visit", "Place / Building of Visit", FormFieldInputType.TEXT, "host_escort", 6),
+        _builtin_field("rc_dl_verified", "Vehicle RC / DL Check", FormFieldInputType.TEXT, "host_escort", 7),
+        _builtin_field("remarks", "Sentry Remarks", FormFieldInputType.TEXT, "rfid_gate", 3),
+        _builtin_field("valid_from_time", "Entry Time (24H)", FormFieldInputType.TIME, "rfid_gate", 4, default_value="00:00"),
+        _builtin_field("valid_until_time", "Exit Cutoff Time (24H)", FormFieldInputType.TIME, "rfid_gate", 5, default_value="23:59"),
     ]
     return (
         "Daily Visitor Pass Check-In",
@@ -2486,3 +2704,87 @@ class FormTemplateService:
             .all()
         )
         return [FormAttachmentSummaryResponse.model_validate(r) for r in rows]
+
+    async def ensure_default_units(
+        self,
+        session: AsyncSession,
+    ) -> None:
+        """Seed station-standard units/squadrons cleanly when the unit catalog is empty."""
+        existing = set(
+            (await session.execute(select(StationUnitEntry.unit_code))).scalars().all()
+        )
+        if existing:
+            return
+        now_utc = datetime.now(UTC)
+        for code, display_name, group_name in _DEFAULT_STATION_UNITS:
+            session.add(
+                StationUnitEntry(
+                    unit_code=code,
+                    display_name=display_name,
+                    parent_group=group_name,
+                    is_active=True,
+                    created_by_service_no="SYSTEM_BOOTSTRAP",
+                    created_at=now_utc,
+                )
+            )
+        await session.flush()
+
+    async def list_units(
+        self,
+        session: AsyncSession,
+        *,
+        active_only: bool = True,
+    ) -> list[StationUnitResponse]:
+        """List station unit/squadron dropdown options ordered alphabetically."""
+        await self.ensure_default_units(session)
+        stmt = select(StationUnitEntry).order_by(StationUnitEntry.unit_code.asc())
+        if active_only:
+            stmt = stmt.where(StationUnitEntry.is_active.is_(True))
+        rows = (await session.execute(stmt)).scalars().all()
+        return [StationUnitResponse.model_validate(r) for r in rows]
+
+    async def add_unit(
+        self,
+        session: AsyncSession,
+        *,
+        payload: StationUnitCreateRequest,
+        actor: OperatorPrincipal,
+    ) -> StationUnitResponse:
+        """Create a new station unit/squadron entry persisted for future enrollment dropdowns."""
+        await self.ensure_default_units(session)
+        existing = (
+            await session.execute(
+                select(StationUnitEntry)
+                .where(StationUnitEntry.unit_code == payload.unit_code)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if existing is not None:
+            existing.display_name = payload.display_name
+            if payload.parent_group is not None:
+                existing.parent_group = payload.parent_group
+            existing.is_active = True
+            await session.flush()
+            return StationUnitResponse.model_validate(existing)
+
+        row = StationUnitEntry(
+            unit_code=payload.unit_code,
+            display_name=payload.display_name,
+            parent_group=payload.parent_group,
+            is_active=True,
+            created_by_service_no=actor.service_no,
+            created_at=datetime.now(UTC),
+        )
+        session.add(row)
+        await session.flush()
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="STATION_UNIT_ADDED",
+            target_type="station_unit_catalog",
+            target_id=row.unit_code,
+            after_state={"unit_code": row.unit_code, "display_name": row.display_name},
+        )
+        return StationUnitResponse.model_validate(row)

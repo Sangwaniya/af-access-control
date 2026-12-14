@@ -8,7 +8,7 @@ from typing import Any
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
@@ -17,7 +17,9 @@ from core_server.models.identity import (
     IdentityProfile,
     IdentitySponsorLink,
 )
+from core_server.models.operator import SystemOperator
 from core_server.security.auth_rbac import OperatorPrincipal
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.security.qr_slip_signer import InvalidQrSlipError, QrSlipClaims, QrSlipSigner
 from core_server.services.audit_service import AuditService
 from core_server.services.identity_service import (
@@ -32,6 +34,7 @@ from core_server.services.vehicle_service import (
     cascade_owner_vehicles_in_session,
     reinstate_owner_vehicles_in_session,
 )
+from core_server.services.visitor_service import unlink_expired_visitor_rfid_cards_in_session
 from shared_contracts.enums import (
     EdgeSyncAction,
     IdentityStatus,
@@ -91,12 +94,48 @@ class LifecycleService:
         qr_signer: QrSlipSigner,
         vehicle_service: VehicleService | None = None,
         policy_service: PolicyGovernanceService | None = None,
+        sync_orchestrator: AdmsSyncOrchestrator | None = None,
     ) -> None:
         self._audit_service = audit_service
         self._identity_service = identity_service
         self._qr_signer = qr_signer
         self._vehicle_service = vehicle_service
         self._policy_service = policy_service
+        self._sync_orchestrator = sync_orchestrator
+
+    async def _revoke_linked_standby_super_admins(
+        self,
+        session: AsyncSession,
+        *,
+        linked_identity_ids: set[UUID],
+        now_utc: datetime,
+    ) -> list[str]:
+        if not linked_identity_ids:
+            return []
+        ops = (
+            (
+                await session.execute(
+                    select(SystemOperator).where(
+                        SystemOperator.is_device_super_admin.is_(True),
+                        SystemOperator.linked_identity_id.in_(linked_identity_ids),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        revoked: list[str] = []
+        for op in ops:
+            op.is_device_super_admin = False
+            if self._sync_orchestrator is not None and op.device_pin is not None:
+                await self._sync_orchestrator.revoke_operator_from_devices(
+                    session,
+                    operator=op,
+                    keep_on_desks=bool(op.is_active and op.can_approve_passes),
+                    now_utc=now_utc,
+                )
+            revoked.append(op.service_no)
+        return revoked
 
     async def _cascade_owner_vehicles(
         self,
@@ -496,6 +535,12 @@ class LifecycleService:
                     visited_sponsors.add(child.id)
                     queue.append((child, IdentityStatus.SUSPENDED, False))
 
+        revoked_standby_admins = await self._revoke_linked_standby_super_admins(
+            session,
+            linked_identity_ids={target.id, *(c.identity_id for c in cascaded_children)},
+            now_utc=now_utc,
+        )
+
         await self._audit_service.record_event(
             session,
             actor_id=principal.id,
@@ -511,6 +556,7 @@ class LifecycleService:
                 "cascaded_children": [c.display_pass_code for c in cascaded_children],
                 "cascaded_vehicles": cascaded_vehicles,
                 "spared_multi_sponsor_servants": spared_servants,
+                "revoked_standby_super_admins": revoked_standby_admins,
             },
             approver_stamp=approver_stamp,
         )
@@ -714,6 +760,47 @@ class LifecycleService:
                 now_utc=now_utc,
             )
 
+        # Auto-revoke expired standby Device Super Admins or linked identities that expired
+        expired_id_set = {p.id for p in expired_profiles}
+        standby_candidates = (
+            (
+                await session.execute(
+                    select(SystemOperator).where(
+                        SystemOperator.is_device_super_admin.is_(True),
+                        or_(
+                            SystemOperator.device_admin_valid_until < effective_date,
+                            SystemOperator.linked_identity_id.in_(expired_id_set)
+                            if expired_id_set
+                            else SystemOperator.device_admin_valid_until < effective_date,
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        revoked_standby_admins: list[str] = []
+        for op in standby_candidates:
+            op.is_device_super_admin = False
+            if self._sync_orchestrator is not None and op.device_pin is not None:
+                await self._sync_orchestrator.revoke_operator_from_devices(
+                    session,
+                    operator=op,
+                    keep_on_desks=bool(op.is_active and op.can_approve_passes),
+                    now_utc=now_utc,
+                )
+            revoked_standby_admins.append(op.service_no)
+
+        rfid_sweep = await unlink_expired_visitor_rfid_cards_in_session(
+            session,
+            as_of_time=(
+                datetime.combine(effective_date, time(0, 0), tzinfo=_IST_TZ).astimezone(UTC)
+                if as_of_date is not None and effective_date != now_ist.date()
+                else now_utc
+            ),
+            commit=False,
+        )
+
         await self._audit_service.record_event(
             session,
             actor_id=actor_id,
@@ -728,6 +815,9 @@ class LifecycleService:
                 "pv_expired_pass_codes": pv_expired_codes,
                 "cascaded_vehicles": cascaded_vehicles,
                 "expired_vehicles": expired_vehicles,
+                "revoked_standby_super_admins": revoked_standby_admins,
+                "visitor_rfid_cards_released": rfid_sweep.released_count,
+                "visitor_passes_expired": rfid_sweep.expired_passes_closed,
                 "edge_directive_count": len(edge_directives),
             },
             approver_stamp=approver_stamp,

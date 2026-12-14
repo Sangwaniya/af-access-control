@@ -8,7 +8,7 @@ else
 	NPM := npm
 endif
 
-.PHONY: ui-install ui-typecheck ui-test ui-build lint typecheck secscan test verify infra-up infra-down
+.PHONY: ui-install ui-typecheck ui-test ui-build lint typecheck secscan test test-fast verify infra-up infra-down
 
 ui-install:
 	"$(NPM)" --prefix apps/web_console install --no-audit --no-fund
@@ -34,6 +34,9 @@ secscan:
 
 test:
 	"$(PYTHON)" -m pytest
+
+test-fast:
+	"$(PYTHON)" -m pytest --no-cov -q
 
 verify: ui-typecheck ui-test ui-build lint typecheck secscan test
 

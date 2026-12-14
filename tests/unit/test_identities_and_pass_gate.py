@@ -243,7 +243,7 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     )
     contractor_resp = await identity_client.post(
         "/api/v1/identities",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": pass_gate_ticket},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": pass_gate_ticket},
         json={
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
             "category": StationCategory.MES_WORKER.value,
@@ -522,7 +522,7 @@ async def test_pass_gate_auto_in_cooldown_desk_contrast_lineage_gates_and_school
     )
     school_resp = await identity_client.post(
         "/api/v1/identities/school-enroll",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": school_t},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": school_t},
         json={
             "school_name": "KV",
             "student_roll": "2026-041",

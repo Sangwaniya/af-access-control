@@ -674,13 +674,18 @@ async def test_role_capability_toggles_and_ticket_preservation(
     )
     assert r_imm.status_code == 422
 
-    # Restrict DATA_FEEDER from contractor, visitor, and vehicle creation; keep MASTER_PERSONNEL
+    # Grant ENROLL_MASTER_PERSONNEL while keeping contractor/visitor/vehicle restricted
     t_df = await _mint_ticket(client, admin_hdrs, action=APPROVER_ACTION_POLICY_GOVERNANCE)
     r_df = await client.put(
         "/api/v1/policies/roles/DATA_FEEDER/capabilities",
         headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_df},
         json={
             "grants": [
+                {
+                    "capability_key": RoleCapabilityKey.ENROLL_MASTER_PERSONNEL.value,
+                    "is_allowed": True,
+                    "requires_approver_ticket": True,
+                },
                 {
                     "capability_key": RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL.value,
                     "is_allowed": False,

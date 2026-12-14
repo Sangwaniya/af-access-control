@@ -12,9 +12,9 @@ import { HStack } from "@astryxdesign/core/HStack";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { VStack } from "@astryxdesign/core/VStack";
+import { Time24Input } from "./Time24Input";
 import { apiRequest } from "../api/client";
 import {
   STATION_GATES,
@@ -280,20 +280,16 @@ export function ShiftManagerDialog({
                       isRequired
                       placeholder="e.g., Hangar Tech Shift"
                     />
-                    <TimeInput
+                    <Time24Input
                       label="Shift Start Time (IST)"
                       value={toIsoTimeString(startTime)}
                       onChange={(v) => v && setStartTime(v.slice(0, 5))}
-                      hourFormat="24h"
-                      presentation="native"
                       isRequired
                     />
-                    <TimeInput
+                    <Time24Input
                       label="Shift End Time (IST)"
                       value={toIsoTimeString(endTime)}
                       onChange={(v) => v && setEndTime(v.slice(0, 5))}
-                      hourFormat="24h"
-                      presentation="native"
                       isRequired
                     />
                   </Grid>

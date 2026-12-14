@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
@@ -25,17 +25,33 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, apiRequestText, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  apiRequestText,
+  buildCommandLiveWsUrl,
+  clearLivingInLeave,
+  downloadCommandReport,
+  fetchCommandKpiDrilldown,
+  fetchLivingInTracker,
+  formatIstTimestamp,
+  setLivingInLeave,
+  setLivingInManualPresence,
+  updateLivingInCutoff,
+} from "../api/client";
 import {
   STATION_GATES,
   type ApproverStampRecord,
   type BreathalyzerCheckLogItem,
   type BreathalyzerRegisterResponse,
+  type CommandKpiBoxKey,
+  type CommandKpiDrilldownResponse,
   type CommandLogSearchItem,
   type DailyInOutReportResponse,
   type EnteredNotExitedItem,
   type IdentityDetailResponse,
   type LivePresenceSummaryResponse,
+  type LivingInPersonItem,
+  type LivingInTrackerResponse,
   type OperatorMeResponse,
   type PunchDecision,
   type VehicleDetailResponse,
@@ -47,6 +63,7 @@ import type { InspectedEntity } from "../components/EntityInspectorDrawer";
 import { PerimeterTopologyMap } from "../components/PerimeterTopologyMap";
 import type { AppTabId } from "../App";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
+import { Time24Input } from "../components/Time24Input";
 import {
   DownloadIcon,
   PlusIcon,
@@ -60,8 +77,11 @@ import {
   BA_RESULT_LABELS,
   humanCategoryLabel,
   humanGateLabel,
+  humanResidencyLabel,
   PUNCH_DECISION_LABELS,
+  RESIDENCY_LABELS,
   toIsoDateString,
+  toIsoTimeString,
   VERIFY_METHOD_LABELS,
   WATCHDOG_KIND_LABELS,
 } from "../utils/humanLabels";
@@ -109,6 +129,7 @@ export function CommandDashboardTab({
 
   const [insideFilter, setInsideFilter] =
     useState<InsideFilterTab>("EXTERNAL_STAFF");
+  const [residencyRosterFilter, setResidencyRosterFilter] = useState<string>("");
   const [gateRosterFilter, setGateRosterFilter] = useState<string>("");
   const [zoneRosterFilter, setZoneRosterFilter] = useState<string>("");
   const [reportDate, setReportDate] = useState<string>("");
@@ -117,6 +138,29 @@ export function CommandDashboardTab({
   const [searchGate, setSearchGate] = useState("");
   const [searchUnit, setSearchUnit] = useState("");
   const [searchDecision, setSearchDecision] = useState<string>("");
+  const [searchResidency, setSearchResidency] = useState<string>("");
+  const [searchFromTime, setSearchFromTime] = useState<string>("");
+  const [searchToTime, setSearchToTime] = useState<string>("");
+
+  const [kpiPopup, setKpiPopup] = useState<CommandKpiDrilldownResponse | null>(
+    null
+  );
+  const [kpiLoading, setKpiLoading] = useState(false);
+
+  const [livingInOpen, setLivingInOpen] = useState(false);
+  const [livingInTracker, setLivingInTracker] =
+    useState<LivingInTrackerResponse | null>(null);
+  const [livingInLoading, setLivingInLoading] = useState(false);
+  const [livingInFilter, setLivingInFilter] = useState<string>("OUTSIDE");
+  const [livingInCutoffInput, setLivingInCutoffInput] = useState("22:00");
+  const [leaveTarget, setLeaveTarget] = useState<LivingInPersonItem | null>(null);
+  const [leaveFromDate, setLeaveFromDate] = useState(() =>
+    new Date().toISOString().slice(0, 10)
+  );
+  const [leaveUntilDate, setLeaveUntilDate] = useState(() =>
+    new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10)
+  );
+  const [leaveReason, setLeaveReason] = useState("Annual Leave / Course");
 
   const [checkoutTarget, setCheckoutTarget] =
     useState<EnteredNotExitedItem | null>(null);
@@ -129,6 +173,9 @@ export function CommandDashboardTab({
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
+  const [liveWsStatus, setLiveWsStatus] = useState<"connecting" | "connected" | "polling">(
+    "connecting"
+  );
   const [recentBaChecks, setRecentBaChecks] = useState<BreathalyzerCheckLogItem[]>(
     []
   );
@@ -191,6 +238,9 @@ export function CommandDashboardTab({
               gate_id: searchGate || undefined,
               unit_or_org: searchUnit.trim() || undefined,
               decision: (searchDecision as PunchDecision) || undefined,
+              residency_type: searchResidency || undefined,
+              from_time_ist: searchFromTime || undefined,
+              to_time_ist: searchToTime || undefined,
               limit: 25,
             },
           }),
@@ -210,8 +260,11 @@ export function CommandDashboardTab({
     overstayOnly,
     reportDate,
     searchDecision,
+    searchFromTime,
     searchGate,
     searchName,
+    searchResidency,
+    searchToTime,
     searchUnit,
     token,
   ]);
@@ -239,6 +292,120 @@ export function CommandDashboardTab({
     void loadRecentBaChecks();
   }, [loadRecentBaChecks, refreshSignal]);
 
+  const loadCommandDataRef = useRef(loadCommandData);
+  const loadRecentBaChecksRef = useRef(loadRecentBaChecks);
+
+  useEffect(() => {
+    loadCommandDataRef.current = loadCommandData;
+  }, [loadCommandData]);
+
+  useEffect(() => {
+    loadRecentBaChecksRef.current = loadRecentBaChecks;
+  }, [loadRecentBaChecks]);
+
+  useEffect(() => {
+    let cancelled = false;
+    let socket: WebSocket | null = null;
+    let reconnectTimer: number | null = null;
+    let debounceTimer: number | null = null;
+
+    const triggerLiveRefresh = () => {
+      if (cancelled || debounceTimer !== null) {
+        return;
+      }
+      debounceTimer = window.setTimeout(() => {
+        debounceTimer = null;
+        if (!cancelled) {
+          void loadCommandDataRef.current();
+          void loadRecentBaChecksRef.current();
+        }
+      }, 250);
+    };
+
+    const connectLiveWs = () => {
+      if (cancelled) {
+        return;
+      }
+      setLiveWsStatus("connecting");
+      const ws = new WebSocket(buildCommandLiveWsUrl(token));
+      socket = ws;
+
+      ws.onopen = () => {
+        if (!cancelled) {
+          setLiveWsStatus("connected");
+        }
+      };
+
+      ws.onmessage = (event) => {
+        if (cancelled) {
+          return;
+        }
+        try {
+          const parsed = JSON.parse(String(event.data)) as {
+            event_kind?: string;
+            personnel_banner?: { decision?: string } | null;
+          };
+          if (parsed.event_kind === "HEARTBEAT_STATE") {
+            return;
+          }
+          if (
+            parsed.event_kind === "PERSONNEL_PUNCH" &&
+            parsed.personnel_banner?.decision === "DUPLICATE_IGNORED"
+          ) {
+            return;
+          }
+          triggerLiveRefresh();
+        } catch {
+          triggerLiveRefresh();
+        }
+      };
+
+      ws.onerror = () => {
+        ws.close();
+      };
+
+      ws.onclose = () => {
+        if (cancelled) {
+          return;
+        }
+        setLiveWsStatus("polling");
+        reconnectTimer = window.setTimeout(connectLiveWs, 3000);
+      };
+    };
+
+    connectLiveWs();
+
+    const fallbackPollTimer = window.setInterval(() => {
+      if (!cancelled && document.visibilityState !== "hidden") {
+        void loadCommandDataRef.current();
+        void loadRecentBaChecksRef.current();
+      }
+    }, 15000);
+
+    const handleVisibilityChange = () => {
+      if (!cancelled && document.visibilityState === "visible") {
+        void loadCommandDataRef.current();
+        void loadRecentBaChecksRef.current();
+      }
+    };
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+
+    return () => {
+      cancelled = true;
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+      window.clearInterval(fallbackPollTimer);
+      if (reconnectTimer !== null) {
+        window.clearTimeout(reconnectTimer);
+      }
+      if (debounceTimer !== null) {
+        window.clearTimeout(debounceTimer);
+      }
+      if (socket && socket.readyState !== WebSocket.CLOSED) {
+        socket.close();
+      }
+    };
+  }, [token]);
+
   const filteredInsideRows = useMemo(() => {
     let rows = insideRows;
     if (insideFilter === "VISITORS") {
@@ -248,6 +415,9 @@ export function CommandDashboardTab({
     }
     if (gateRosterFilter) {
       rows = rows.filter((r) => r.gate_id === gateRosterFilter);
+    }
+    if (residencyRosterFilter) {
+      rows = rows.filter((r) => r.residency_type === residencyRosterFilter);
     }
     if (zoneRosterFilter) {
       rows = rows.filter((r) => {
@@ -274,7 +444,13 @@ export function CommandDashboardTab({
       });
     }
     return rows;
-  }, [gateRosterFilter, insideFilter, insideRows, zoneRosterFilter]);
+  }, [
+    gateRosterFilter,
+    insideFilter,
+    insideRows,
+    residencyRosterFilter,
+    zoneRosterFilter,
+  ]);
 
   const categoryBreakdown = useMemo(() => {
     if (!summary) return [];
@@ -418,6 +594,150 @@ export function CommandDashboardTab({
     }
   }
 
+  async function handleExportCommandDoc(format: "pdf" | "docx" | "xlsx") {
+    setErrorMsg(null);
+    try {
+      await downloadCommandReport(
+        format,
+        {
+          report_kind: "gate-logs",
+          date_ist: reportDate || undefined,
+          gate_id: searchGate || undefined,
+          decision: searchDecision || undefined,
+          residency_type: searchResidency || undefined,
+          from_time_ist: searchFromTime || undefined,
+          to_time_ist: searchToTime || undefined,
+          search: searchName.trim() || undefined,
+        },
+        token
+      );
+      setStatusMsg(`Exported station gate log report (.${format.toUpperCase()}).`);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, `Failed to export .${format} report`));
+    }
+  }
+
+  async function handleOpenKpiPopup(boxKey: CommandKpiBoxKey) {
+    setKpiLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetchCommandKpiDrilldown(boxKey, { limit: 150 }, token);
+      setKpiPopup(resp);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to load KPI breakdown"));
+    } finally {
+      setKpiLoading(false);
+    }
+  }
+
+  async function loadLivingInDialog(presenceFilter = livingInFilter) {
+    setLivingInLoading(true);
+    setErrorMsg(null);
+    try {
+      const resp = await fetchLivingInTracker(
+        presenceFilter === "ALL" ? undefined : { presence_state: presenceFilter },
+        token
+      );
+      setLivingInTracker(resp);
+      setLivingInCutoffInput(resp.cutoff_time_ist);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to load Living-In tracker"));
+    } finally {
+      setLivingInLoading(false);
+    }
+  }
+
+  async function handleOpenLivingInTracker() {
+    setLivingInOpen(true);
+    await loadLivingInDialog(livingInFilter);
+  }
+
+  async function handleLivingInPresenceToggle(
+    item: LivingInPersonItem,
+    targetState: "INSIDE" | "OUTSIDE"
+  ) {
+    setLivingInLoading(true);
+    setErrorMsg(null);
+    try {
+      await setLivingInManualPresence(
+        item.identity_id,
+        {
+          target_state: targetState,
+          gate_id: "PASS_SECTION",
+          reason: `Living-In manual ${targetState} from Station Command`,
+        },
+        token
+      );
+      setStatusMsg(`Marked ${item.full_name} as ${targetState}.`);
+      await Promise.all([loadLivingInDialog(livingInFilter), loadCommandData()]);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to update Living-In presence"));
+    } finally {
+      setLivingInLoading(false);
+    }
+  }
+
+  async function handleSaveLivingInLeave() {
+    if (!leaveTarget) return;
+    setLivingInLoading(true);
+    setErrorMsg(null);
+    try {
+      await setLivingInLeave(
+        leaveTarget.identity_id,
+        {
+          leave_from: leaveFromDate,
+          leave_until: leaveUntilDate,
+          reason: leaveReason.trim() || "Station Leave / Holiday",
+        },
+        token
+      );
+      setStatusMsg(
+        `Saved Leave/Holiday exemption for ${leaveTarget.full_name} (${leaveFromDate} to ${leaveUntilDate}).`
+      );
+      setLeaveTarget(null);
+      await Promise.all([loadLivingInDialog(livingInFilter), loadCommandData()]);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to save leave exemption"));
+    } finally {
+      setLivingInLoading(false);
+    }
+  }
+
+  async function handleClearLeave(item: LivingInPersonItem) {
+    setLivingInLoading(true);
+    setErrorMsg(null);
+    try {
+      await clearLivingInLeave(item.identity_id, token);
+      setStatusMsg(`Cleared leave exemption for ${item.full_name}.`);
+      await Promise.all([loadLivingInDialog(livingInFilter), loadCommandData()]);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to clear leave exemption"));
+    } finally {
+      setLivingInLoading(false);
+    }
+  }
+
+  async function handleUpdateCutoff() {
+    if (!livingInCutoffInput) return;
+    setLivingInLoading(true);
+    setErrorMsg(null);
+    try {
+      const updated = await updateLivingInCutoff(
+        {
+          cutoff_time: livingInCutoffInput,
+          reason: "Updated from Station Live Command",
+        },
+        token
+      );
+      setStatusMsg(`Updated Living-In night curfew cutoff to ${updated.cutoff_time_ist} IST.`);
+      await Promise.all([loadLivingInDialog(livingInFilter), loadCommandData()]);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to update cutoff time"));
+    } finally {
+      setLivingInLoading(false);
+    }
+  }
+
   return (
     <VStack gap={4}>
       <div className="iaf-page-banner">
@@ -462,14 +782,48 @@ export function CommandDashboardTab({
             </>
           )}
           {canExportReports && (
-            <Button
-              size="sm"
-              variant="secondary"
-              icon={<DownloadIcon width={14} height={14} />}
-              label="Download Evacuation Roll CSV"
-              onClick={() => void handleDownloadEvacuationCsv()}
-            />
+            <HStack gap={1.5} wrap="wrap">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<DownloadIcon width={14} height={14} />}
+                label="Download Evacuation Roll CSV"
+                onClick={() => void handleDownloadEvacuationCsv()}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                label="PDF"
+                onClick={() => void handleExportCommandDoc("pdf")}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                label="Word"
+                onClick={() => void handleExportCommandDoc("docx")}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                label="Excel"
+                onClick={() => void handleExportCommandDoc("xlsx")}
+              />
+            </HStack>
           )}
+          <HStack gap={1} vAlign="center">
+            <StatusDot
+              variant={liveWsStatus === "connected" ? "success" : "warning"}
+              isPulsing={liveWsStatus === "connected"}
+              label={
+                liveWsStatus === "connected"
+                  ? "Live WebSocket sync connected"
+                  : "Auto-polling every 15 seconds"
+              }
+            />
+            <Text type="supporting" color="secondary">
+              {liveWsStatus === "connected" ? "Live Sync" : "Auto-Refresh (15s)"}
+            </Text>
+          </HStack>
           <Button
             size="sm"
             variant="secondary"
@@ -492,12 +846,20 @@ export function CommandDashboardTab({
       {summary && (
         <Card padding={4}>
           <VStack gap={3}>
-            <Grid columns={{ minWidth: 210 }} gap={3}>
+            <Grid columns={{ minWidth: 200 }} gap={3}>
               <Card padding={3} variant="muted">
                 <VStack gap={1}>
-                  <Text type="supporting" weight="bold">
-                    TOTAL INSIDE BASE
-                  </Text>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" weight="bold">
+                      TOTAL INSIDE BASE
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Details"
+                      onClick={() => void handleOpenKpiPopup("TOTAL_IDENTITIES_INSIDE")}
+                    />
+                  </HStack>
                   <Heading level={2}>{summary.total_identities_inside}</Heading>
                   <Text type="supporting" color="secondary">
                     {summary.quarter_residents_inside} Quarter Residents ·{" "}
@@ -506,11 +868,64 @@ export function CommandDashboardTab({
                 </VStack>
               </Card>
 
+              <Card
+                padding={3}
+                variant={
+                  (summary.living_in_outside_after_cutoff ?? 0) > 0
+                    ? "yellow"
+                    : "muted"
+                }
+              >
+                <VStack gap={1}>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" weight="bold">
+                      LIVING IN (CPL &amp; BELOW)
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Track / Leave"
+                      onClick={() => void handleOpenLivingInTracker()}
+                    />
+                  </HStack>
+                  <Heading level={2}>
+                    {summary.living_in_outside ?? 0} Out /{" "}
+                    {summary.living_in_total ?? 0} Total
+                  </Heading>
+                  <HStack gap={1} wrap="wrap">
+                    <Badge
+                      variant="green"
+                      label={`In: ${summary.living_in_inside ?? 0}`}
+                    />
+                    <Badge
+                      variant="blue"
+                      label={`Leave: ${summary.living_in_on_leave ?? 0}`}
+                    />
+                    <Badge
+                      variant={
+                        (summary.living_in_outside_after_cutoff ?? 0) > 0
+                          ? "red"
+                          : "neutral"
+                      }
+                      label={`Post-${summary.living_in_cutoff_time ?? "22:00"}: ${summary.living_in_outside_after_cutoff ?? 0}`}
+                    />
+                  </HStack>
+                </VStack>
+              </Card>
+
               <Card padding={3} variant="muted">
                 <VStack gap={1}>
-                  <Text type="supporting" weight="bold">
-                    EXTERNAL WORKERS &amp; STAFF
-                  </Text>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" weight="bold">
+                      EXTERNAL WORKERS &amp; STAFF
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Details"
+                      onClick={() => void handleOpenKpiPopup("OUTSIDE_WORKERS_INSIDE")}
+                    />
+                  </HStack>
                   <Heading level={2}>{summary.outside_workers_inside}</Heading>
                   <Text type="supporting" color="secondary">
                     Contractors, Domestic &amp; Civil Enclave Inside
@@ -520,9 +935,17 @@ export function CommandDashboardTab({
 
               <Card padding={3} variant="muted">
                 <VStack gap={1}>
-                  <Text type="supporting" weight="bold">
-                    ACTIVE VISITORS BY ZONE
-                  </Text>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" weight="bold">
+                      ACTIVE VISITORS BY ZONE
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Details"
+                      onClick={() => void handleOpenKpiPopup("ACTIVE_VISITORS_INSIDE")}
+                    />
+                  </HStack>
                   <Heading level={2}>{summary.active_visitors_inside}</Heading>
                   <HStack gap={1} wrap="wrap">
                     <Badge
@@ -550,25 +973,41 @@ export function CommandDashboardTab({
                     <Text type="supporting" weight="bold">
                       VEHICLES &amp; WATCHDOG ALERTS
                     </Text>
-                    <StatusDot
-                      variant={
-                        summary.critical_watchdog_alerts > 0
-                          ? "error"
-                          : summary.open_watchdog_alerts > 0
-                            ? "warning"
-                            : "success"
-                      }
-                      isPulsing={summary.critical_watchdog_alerts > 0}
-                      label="Watchdog status"
-                    />
+                    <HStack gap={1} vAlign="center">
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        label="Vehicles"
+                        onClick={() => void handleOpenKpiPopup("VEHICLES_INSIDE")}
+                      />
+                      <StatusDot
+                        variant={
+                          summary.critical_watchdog_alerts > 0
+                            ? "error"
+                            : summary.open_watchdog_alerts > 0
+                              ? "warning"
+                              : "success"
+                        }
+                        isPulsing={summary.critical_watchdog_alerts > 0}
+                        label="Watchdog status"
+                      />
+                    </HStack>
                   </HStack>
                   <Heading level={2}>
                     {summary.vehicles_inside} Vehicles ·{" "}
                     {summary.open_watchdog_alerts} Alerts
                   </Heading>
-                  <Text type="supporting" color="secondary">
-                    {summary.critical_watchdog_alerts} Critical Overstays
-                  </Text>
+                  <HStack hAlign="between" vAlign="center">
+                    <Text type="supporting" color="secondary">
+                      {summary.critical_watchdog_alerts} Critical Overstays
+                    </Text>
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      label="Open Alerts"
+                      onClick={() => void handleOpenKpiPopup("OPEN_ALERTS")}
+                    />
+                  </HStack>
                 </VStack>
               </Card>
             </Grid>
@@ -839,12 +1278,27 @@ export function CommandDashboardTab({
                 />
               )}
             </HStack>
-            <SegmentedControl
-              label="Filter On-Base Subjects"
-              size="sm"
-              value={insideFilter}
-              onChange={(v) => setInsideFilter(v as InsideFilterTab)}
-            >
+            <HStack gap={2} wrap="wrap" vAlign="end">
+              <Selector
+                placement="below"
+                label="Residency Filter"
+                size="sm"
+                value={residencyRosterFilter}
+                options={[
+                  { value: "", label: "All Residencies" },
+                  ...Object.entries(RESIDENCY_LABELS).map(([k, lbl]) => ({
+                    value: k,
+                    label: lbl,
+                  })),
+                ]}
+                onChange={(v) => setResidencyRosterFilter(v ?? "")}
+              />
+              <SegmentedControl
+                label="Filter On-Base Subjects"
+                size="sm"
+                value={insideFilter}
+                onChange={(v) => setInsideFilter(v as InsideFilterTab)}
+              >
               <SegmentedControlItem
                 value="OVERSTAYS"
                 label="Overstays Only"
@@ -866,6 +1320,7 @@ export function CommandDashboardTab({
                 label="Vehicles"
               />
             </SegmentedControl>
+            </HStack>
           </HStack>
 
           <Table density="compact" hasHover>
@@ -1186,6 +1641,31 @@ export function CommandDashboardTab({
             />
             <Selector
               placement="below"
+              label="Residency Classification"
+              value={searchResidency}
+              options={[
+                { value: "", label: "All Residencies" },
+                ...Object.entries(RESIDENCY_LABELS).map(([k, lbl]) => ({
+                  value: k,
+                  label: lbl,
+                })),
+              ]}
+              onChange={(v) => setSearchResidency(v ?? "")}
+            />
+            <Time24Input
+              label="From Time IST (24H)"
+              value={searchFromTime || undefined}
+              onChange={(v) => setSearchFromTime(v ? v.slice(0, 5) : "")}
+              hasClear
+            />
+            <Time24Input
+              label="To Time IST (24H)"
+              value={searchToTime || undefined}
+              onChange={(v) => setSearchToTime(v ? v.slice(0, 5) : "")}
+              hasClear
+            />
+            <Selector
+              placement="below"
               label="Decision"
               value={searchDecision}
               options={[
@@ -1338,6 +1818,328 @@ export function CommandDashboardTab({
         onConfirm={executeManualCheckout}
         onCancel={() => setPendingTicketModal(false)}
       />
+
+      {/* Clickable KPI Box Drilldown Popup */}
+      <Dialog
+        isOpen={kpiPopup !== null}
+        onOpenChange={(open) => {
+          if (!open) setKpiPopup(null);
+        }}
+        width={780}
+        padding={0}
+      >
+        {kpiPopup && (
+          <Layout
+            padding={4}
+            header={
+              <DialogHeader
+                hasDivider
+                title={`${kpiPopup.title} (${kpiPopup.total_count})`}
+                subtitle="Live click-through breakdown with phone contact & quick inspector link"
+                onOpenChange={(open) => {
+                  if (!open) setKpiPopup(null);
+                }}
+              />
+            }
+            content={
+              <LayoutContent>
+                <VStack gap={3}>
+                  {kpiLoading && <Text size="sm">Loading live details...</Text>}
+                  <Table density="compact" hasHover>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHeaderCell>Pass / Plate</TableHeaderCell>
+                        <TableHeaderCell>Name / Category</TableHeaderCell>
+                        <TableHeaderCell>Unit / Residency</TableHeaderCell>
+                        <TableHeaderCell>Phone Contact</TableHeaderCell>
+                        <TableHeaderCell>Last Gate</TableHeaderCell>
+                        <TableHeaderCell>Action</TableHeaderCell>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {kpiPopup.items.map((item) => (
+                        <TableRow key={`${item.subject_kind}-${item.subject_id}`}>
+                          <TableCell>
+                            <Text type="code" weight="bold">
+                              {item.identifier_code}
+                            </Text>
+                          </TableCell>
+                          <TableCell>
+                            <VStack gap={0.5}>
+                              <Text weight="semibold">{item.display_name}</Text>
+                              <Text size="sm" color="secondary">
+                                {humanCategoryLabel(item.category_or_zone)}
+                              </Text>
+                            </VStack>
+                          </TableCell>
+                          <TableCell>
+                            {item.unit_or_host ?? "—"}
+                            {item.residency_type
+                              ? ` · ${humanResidencyLabel(item.residency_type)}`
+                              : ""}
+                          </TableCell>
+                          <TableCell>{item.phone ?? "—"}</TableCell>
+                          <TableCell>{humanGateLabel(item.gate_id)}</TableCell>
+                          <TableCell>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              label="Inspect"
+                              onClick={() => {
+                                setKpiPopup(null);
+                                void openRowInspector(item);
+                              }}
+                            />
+                          </TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </VStack>
+              </LayoutContent>
+            }
+            footer={
+              <LayoutFooter hasDivider>
+                <HStack hAlign="end" width="100%">
+                  <Button
+                    variant="secondary"
+                    label="Close"
+                    onClick={() => setKpiPopup(null)}
+                  />
+                </HStack>
+              </LayoutFooter>
+            }
+          />
+        )}
+      </Dialog>
+
+      {/* Living-In (Cpl & Below) Tracker, Manual Presence & Leave Popup */}
+      <Dialog
+        isOpen={livingInOpen}
+        onOpenChange={(open) => {
+          if (!open) {
+            setLivingInOpen(false);
+            setLeaveTarget(null);
+          }
+        }}
+        width={880}
+        padding={0}
+      >
+        <Layout
+          padding={4}
+          header={
+            <DialogHeader
+              hasDivider
+              title="Living In (Cpl & Below) — Out-of-Station & Holiday Tracker"
+              subtitle="Check who is currently outside, phone contacts, mark holiday/leave window, or manually check personnel IN."
+              onOpenChange={(open) => {
+                if (!open) {
+                  setLivingInOpen(false);
+                  setLeaveTarget(null);
+                }
+              }}
+            />
+          }
+          content={
+            <LayoutContent>
+              <VStack gap={3}>
+                <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
+                  <SegmentedControl
+                    label="Filter Living-In Personnel"
+                    size="sm"
+                    value={livingInFilter}
+                    onChange={(v) => {
+                      setLivingInFilter(v);
+                      void loadLivingInDialog(v);
+                    }}
+                  >
+                    <SegmentedControlItem value="OUTSIDE" label="Outside Now" />
+                    <SegmentedControlItem value="INSIDE" label="Inside Station" />
+                    <SegmentedControlItem value="ALL" label="All Living-In" />
+                  </SegmentedControl>
+
+                  {(me.role === "MASTER_ADMIN" ||
+                    me.role === "PASS_AUTHORIZER") && (
+                    <HStack gap={1.5} vAlign="end">
+                      <Time24Input
+                        label="Night Curfew Cutoff (24H IST)"
+                        size="sm"
+                        value={toIsoTimeString(livingInCutoffInput, "22:00")}
+                        onChange={(v) => v && setLivingInCutoffInput(v.slice(0, 5))}
+                      />
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        label="Update Cutoff"
+                        isDisabled={livingInLoading}
+                        onClick={() => void handleUpdateCutoff()}
+                      />
+                    </HStack>
+                  )}
+                </HStack>
+
+                {leaveTarget && (
+                  <Card padding={3} variant="blue">
+                    <VStack gap={2}>
+                      <Heading level={4}>
+                        Mark Leave / Holiday Window — {leaveTarget.full_name} (
+                        {leaveTarget.display_pass_code})
+                      </Heading>
+                      <Grid columns={{ minWidth: 170, max: 3 }} gap={2}>
+                        <DateInput
+                          label="Leave From"
+                          format="system_date"
+                          presentation="native"
+                          value={toIsoDateString(leaveFromDate)}
+                          onChange={(v) => v && setLeaveFromDate(v)}
+                        />
+                        <DateInput
+                          label="Leave Until"
+                          format="system_date"
+                          presentation="native"
+                          value={toIsoDateString(leaveUntilDate)}
+                          onChange={(v) => v && setLeaveUntilDate(v)}
+                        />
+                        <TextInput
+                          label="Leave / TD / Course Reason"
+                          value={leaveReason}
+                          onChange={setLeaveReason}
+                        />
+                      </Grid>
+                      <HStack hAlign="end" gap={2}>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label="Cancel"
+                          onClick={() => setLeaveTarget(null)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          label="Save Holiday Exemption"
+                          isDisabled={livingInLoading}
+                          onClick={() => void handleSaveLivingInLeave()}
+                        />
+                      </HStack>
+                    </VStack>
+                  </Card>
+                )}
+
+                <Table density="compact" hasHover>
+                  <TableHeader>
+                    <TableRow>
+                      <TableHeaderCell>Pass / Service No</TableHeaderCell>
+                      <TableHeaderCell>Rank &amp; Name</TableHeaderCell>
+                      <TableHeaderCell>Phone &amp; Barrack</TableHeaderCell>
+                      <TableHeaderCell>Status</TableHeaderCell>
+                      <TableHeaderCell>Actions</TableHeaderCell>
+                    </TableRow>
+                  </TableHeader>
+                  <TableBody>
+                    {(livingInTracker?.items ?? []).map((item) => (
+                      <TableRow key={item.identity_id}>
+                        <TableCell>
+                          <VStack gap={0.5}>
+                            <Text type="code" weight="bold">
+                              {item.display_pass_code}
+                            </Text>
+                            {item.service_or_emp_no && (
+                              <Text size="sm" color="secondary">
+                                {item.service_or_emp_no}
+                              </Text>
+                            )}
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          {item.rank_or_title ? `${item.rank_or_title} ` : ""}
+                          {item.full_name}
+                        </TableCell>
+                        <TableCell>
+                          <VStack gap={0.5}>
+                            <Text weight="semibold">{item.phone ?? "No phone"}</Text>
+                            <Text size="sm" color="secondary">
+                              {item.quarter_or_address ?? item.unit_or_org ?? "—"}
+                            </Text>
+                          </VStack>
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1} wrap="wrap">
+                            <Badge
+                              variant={
+                                item.presence_state === "INSIDE" ? "green" : "yellow"
+                              }
+                              label={item.presence_state}
+                            />
+                            {item.is_on_leave && (
+                              <Badge
+                                variant="blue"
+                                label={`On Leave until ${item.leave_ignored_until ?? ""}`}
+                              />
+                            )}
+                            {item.is_after_cutoff_alert && (
+                              <Badge variant="red" label="After Cutoff Alert" />
+                            )}
+                          </HStack>
+                        </TableCell>
+                        <TableCell>
+                          <HStack gap={1} wrap="wrap">
+                            {item.presence_state === "OUTSIDE" ? (
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                label="Check In"
+                                isDisabled={livingInLoading}
+                                onClick={() =>
+                                  void handleLivingInPresenceToggle(item, "INSIDE")
+                                }
+                              />
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                label="Mark Out"
+                                isDisabled={livingInLoading}
+                                onClick={() =>
+                                  void handleLivingInPresenceToggle(item, "OUTSIDE")
+                                }
+                              />
+                            )}
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              label="Set Holiday"
+                              onClick={() => setLeaveTarget(item)}
+                            />
+                            {item.is_on_leave && (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                label="Clear Leave"
+                                onClick={() => void handleClearLeave(item)}
+                              />
+                            )}
+                          </HStack>
+                        </TableCell>
+                      </TableRow>
+                    ))}
+                  </TableBody>
+                </Table>
+              </VStack>
+            </LayoutContent>
+          }
+          footer={
+            <LayoutFooter hasDivider>
+              <HStack hAlign="end" width="100%">
+                <Button
+                  variant="secondary"
+                  label="Close"
+                  onClick={() => setLivingInOpen(false)}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        />
+      </Dialog>
     </VStack>
   );
 }

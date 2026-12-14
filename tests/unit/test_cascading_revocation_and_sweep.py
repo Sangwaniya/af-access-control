@@ -226,7 +226,7 @@ async def test_multi_house_servant_survival_and_final_sponsor_drop(
 
     spouse_f1 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.DEPENDENT_FAMILY.value,
@@ -242,7 +242,7 @@ async def test_multi_house_servant_survival_and_final_sponsor_drop(
     )
     guest_g1 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.DOMESTIC_AND_GUEST.value,
@@ -263,7 +263,7 @@ async def test_multi_house_servant_survival_and_final_sponsor_drop(
     )
     servant_s1 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.DOMESTIC_AND_GUEST.value,
@@ -292,7 +292,7 @@ async def test_multi_house_servant_survival_and_final_sponsor_drop(
     )
     servant_s2 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.DOMESTIC_AND_GUEST.value,
@@ -476,7 +476,7 @@ async def test_safe_reinstatement_no_blacklist_leak_and_guardrails(
     )
     w1 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
@@ -492,7 +492,7 @@ async def test_safe_reinstatement_no_blacklist_leak_and_guardrails(
     )
     w2 = await _enroll(
         client,
-        feeder_hdrs,
+        sharma_hdrs,
         sharma_hdrs,
         {
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,

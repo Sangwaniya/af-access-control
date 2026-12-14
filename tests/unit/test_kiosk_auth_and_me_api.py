@@ -292,10 +292,10 @@ async def test_auth_me_reflects_live_role_capability_grants(
     assert RoleCapabilityKey.ISSUE_VISITOR_PASS.value in feeder_before["effective_capabilities"]
     assert (
         RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL.value
-        in feeder_before["effective_capabilities"]
+        not in feeder_before["effective_capabilities"]
     )
 
-    # Admin revokes ISSUE_VISITOR_PASS & ENROLL_CONTRACTOR_AND_SCHOOL from DATA_FEEDER
+    # Admin revokes ISSUE_VISITOR_PASS and grants ENROLL_CONTRACTOR_AND_SCHOOL + ENROLL_MASTER_PERSONNEL to DATA_FEEDER
     t_pol = await _mint_ticket(client, admin_tok)
     r_upd = await client.put(
         "/api/v1/policies/roles/DATA_FEEDER/capabilities",
@@ -312,8 +312,13 @@ async def test_auth_me_reflects_live_role_capability_grants(
                 },
                 {
                     "capability_key": RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL.value,
-                    "is_allowed": False,
-                    "requires_approver_ticket": False,
+                    "is_allowed": True,
+                    "requires_approver_ticket": True,
+                },
+                {
+                    "capability_key": RoleCapabilityKey.ENROLL_MASTER_PERSONNEL.value,
+                    "is_allowed": True,
+                    "requires_approver_ticket": True,
                 },
             ]
         },
@@ -326,7 +331,7 @@ async def test_auth_me_reflects_live_role_capability_grants(
     assert RoleCapabilityKey.ISSUE_VISITOR_PASS.value not in feeder_after["effective_capabilities"]
     assert (
         RoleCapabilityKey.ENROLL_CONTRACTOR_AND_SCHOOL.value
-        not in feeder_after["effective_capabilities"]
+        in feeder_after["effective_capabilities"]
     )
     assert RoleCapabilityKey.ENROLL_MASTER_PERSONNEL.value in feeder_after["effective_capabilities"]
 

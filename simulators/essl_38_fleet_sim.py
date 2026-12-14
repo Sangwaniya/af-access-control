@@ -522,6 +522,18 @@ class SimulatedEarthFaceTerminal:
             await self._post_device_ack(cmd_id=cmd_id, return_code=0, cmd_name="CANCEL_ENROLL")
             return {"cmd_id": cmd_id, "return_code": 0, "cmd": "CANCEL_ENROLL"}
 
+        if (
+            verb == "SET"
+            and len(header_tokens) >= 2
+            and header_tokens[1].upper() in {"OPTION", "OPTIONS"}
+        ):
+            await self._post_device_ack(cmd_id=cmd_id, return_code=0, cmd_name="SET_OPTION")
+            return {"cmd_id": cmd_id, "return_code": 0, "cmd": "SET_OPTION"}
+
+        if verb == "CLEAR" and len(header_tokens) == 2 and header_tokens[1].upper() == "LOG":
+            await self._post_device_ack(cmd_id=cmd_id, return_code=0, cmd_name="CLEAR_LOG")
+            return {"cmd_id": cmd_id, "return_code": 0, "cmd": "CLEAR_LOG"}
+
         await self._post_device_ack(cmd_id=cmd_id, return_code=-1, cmd_name=verb)
         return {"cmd_id": cmd_id, "return_code": -1, "cmd": verb}
 

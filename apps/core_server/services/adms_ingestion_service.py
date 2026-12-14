@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 import structlog
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
@@ -33,6 +33,7 @@ from core_server.security.crypto_vault import CryptoVault
 from core_server.services.adms_sync_orchestrator import (
     AdmsDeviceNotFoundError,
     AdmsSyncOrchestrator,
+    compute_device_duplicate_interval_minutes,
 )
 from core_server.services.audit_service import AuditService
 from core_server.services.biometric_vault_service import BiometricVaultService
@@ -51,6 +52,7 @@ from shared_contracts.enums import (
     AlertStatus,
     BiometricCredentialKind,
     ComplianceAlertTier,
+    DeviceCommandStatus,
     DeviceDockState,
     DeviceOperationalMode,
     GatePostureLevel,
@@ -712,6 +714,17 @@ class AdmsIngestionService:
                     device,
                     now_utc=now_utc,
                 )
+        active_policy = (
+            await self._policy_service.get_active_policy(session)
+            if self._policy_service is not None
+            else None
+        )
+        effective_dup_sec = (
+            active_policy.default_duplicate_cooldown_sec
+            if active_policy is not None and device.duplicate_cooldown_sec == 60
+            else device.duplicate_cooldown_sec
+        )
+        dup_interval_min = compute_device_duplicate_interval_minutes(effective_dup_sec)
         await session.commit()
         lines = (
             f"GET OPTION FROM: {device.serial_number}",
@@ -729,7 +742,7 @@ class AdmsIngestionService:
             "Realtime=1",
             "Encrypt=0",
             "ServerVer=3.1.2",
-            "DuplicatePunchInterval=1",
+            f"DuplicatePunchInterval={dup_interval_min}",
         )
         return "\n".join(lines) + "\n"
 
@@ -1256,23 +1269,27 @@ class AdmsIngestionService:
                     .where(
                         SystemOperator.device_pin == pin,
                         SystemOperator.is_active.is_(True),
-                        SystemOperator.can_approve_passes.is_(True),
+                        or_(
+                            SystemOperator.can_approve_passes.is_(True),
+                            SystemOperator.is_device_super_admin.is_(True),
+                        ),
                     )
                     .limit(1)
                 )
             ).scalar_one_or_none()
             if operator is not None:
-                await self._handle_operator_desk_scan(
-                    session,
-                    device=device,
-                    operator=operator,
-                    pin=pin,
-                    verify_method=verify_method,
-                    punch_time_utc=punch_time_utc,
-                    now_utc=now_utc,
-                    raw_line=raw_line,
-                    pending_events=pending_events,
-                )
+                if operator.can_approve_passes:
+                    await self._handle_operator_desk_scan(
+                        session,
+                        device=device,
+                        operator=operator,
+                        pin=pin,
+                        verify_method=verify_method,
+                        punch_time_utc=punch_time_utc,
+                        now_utc=now_utc,
+                        raw_line=raw_line,
+                        pending_events=pending_events,
+                    )
                 return True
 
         # Rule B — Indoor Pass Section Counting (Pass Section sits INSIDE G2 Main Gate:
@@ -1287,6 +1304,8 @@ class AdmsIngestionService:
                 )
             ).scalar_one_or_none()
             if pass_identity is None:
+                if await self._is_active_standby_operator_pin(session, pin, punch_ist.date()):
+                    return True
                 await self._queue_terminal_delete_pin(
                     session,
                     device_serial=device.serial_number,
@@ -1316,23 +1335,24 @@ class AdmsIngestionService:
                 pass_decision = PunchDecision.DUPLICATE_IGNORED
                 resulting_state = PresenceState.INSIDE
 
-            await self._tx_logger.record_gate_transaction(
-                session,
-                event_time=punch_time_utc,
-                device_serial=device.serial_number,
-                device_display_name=device.display_name,
-                gate_id=device.gate_id,
-                device_pin=pin,
-                verify_method=verify_method,
-                decision=pass_decision,
-                resulting_presence=resulting_state,
-                identity_id=pass_identity.id,
-                service_no_snapshot=pass_identity.display_pass_code,
-                full_name_snapshot=pass_identity.full_name,
-                category_snapshot=pass_identity.category.value,
-                approver_lineage=pass_lineage,
-                raw_payload=raw_line,
-            )
+            if pass_decision is not PunchDecision.DUPLICATE_IGNORED:
+                await self._tx_logger.record_gate_transaction(
+                    session,
+                    event_time=punch_time_utc,
+                    device_serial=device.serial_number,
+                    device_display_name=device.display_name,
+                    gate_id=device.gate_id,
+                    device_pin=pin,
+                    verify_method=verify_method,
+                    decision=pass_decision,
+                    resulting_presence=resulting_state,
+                    identity_id=pass_identity.id,
+                    service_no_snapshot=pass_identity.display_pass_code,
+                    full_name_snapshot=pass_identity.full_name,
+                    category_snapshot=pass_identity.category.value,
+                    approver_lineage=pass_lineage,
+                    raw_payload=raw_line,
+                )
             pending_events.append(
                 _build_personnel_wall_event(
                     device=device,
@@ -1420,6 +1440,8 @@ class AdmsIngestionService:
 
         # Rule D — Live Gate & Roaming Handheld Validation
         if identity is None:
+            if await self._is_active_standby_operator_pin(session, pin, punch_ist.date()):
+                return True
             await self._queue_terminal_delete_pin(
                 session,
                 device_serial=device.serial_number,
@@ -1513,7 +1535,7 @@ class AdmsIngestionService:
             if (
                 denied_decision is PunchDecision.DENIED_TIME_WINDOW
                 and identity.presence_state is PresenceState.INSIDE
-                and identity.residency_type is not ResidencyType.INSIDE_QUARTER
+                and str(identity.residency_type) != ResidencyType.INSIDE_QUARTER.value
                 and (
                     active_policy is None
                     or active_policy.late_exit_action_mode is LateExitActionMode.ALLOW_WITH_ALERT
@@ -1558,7 +1580,7 @@ class AdmsIngestionService:
             if (
                 denied_decision is PunchDecision.DENIED_TIME_WINDOW
                 and identity.presence_state is PresenceState.INSIDE
-                and identity.residency_type is not ResidencyType.INSIDE_QUARTER
+                and str(identity.residency_type) != ResidencyType.INSIDE_QUARTER.value
             ):
                 late_alert_event = await self._record_late_exit_attempt_alert(
                     session,
@@ -1597,23 +1619,24 @@ class AdmsIngestionService:
                 last_punch_utc=last_punch_utc,
                 cooldown_sec=effective_cooldown,
             )
-            await self._tx_logger.record_gate_transaction(
-                session,
-                event_time=punch_time_utc,
-                device_serial=device.serial_number,
-                device_display_name=device.display_name,
-                gate_id=device.gate_id,
-                device_pin=pin,
-                verify_method=verify_method,
-                decision=hist_decision,
-                resulting_presence=hist_presence,
-                identity_id=identity.id,
-                service_no_snapshot=identity.display_pass_code,
-                full_name_snapshot=identity.full_name,
-                category_snapshot=identity.category.value,
-                approver_lineage=lineage,
-                raw_payload=raw_line,
-            )
+            if hist_decision is not PunchDecision.DUPLICATE_IGNORED:
+                await self._tx_logger.record_gate_transaction(
+                    session,
+                    event_time=punch_time_utc,
+                    device_serial=device.serial_number,
+                    device_display_name=device.display_name,
+                    gate_id=device.gate_id,
+                    device_pin=pin,
+                    verify_method=verify_method,
+                    decision=hist_decision,
+                    resulting_presence=hist_presence,
+                    identity_id=identity.id,
+                    service_no_snapshot=identity.display_pass_code,
+                    full_name_snapshot=identity.full_name,
+                    category_snapshot=identity.category.value,
+                    approver_lineage=lineage,
+                    raw_payload=raw_line,
+                )
             if tv_broadcast_ok:
                 pending_events.append(
                     _build_personnel_wall_event(
@@ -1665,23 +1688,24 @@ class AdmsIngestionService:
                         pending_events.append(late_alert_event)
             await session.flush()
 
-        await self._tx_logger.record_gate_transaction(
-            session,
-            event_time=punch_time_utc,
-            device_serial=device.serial_number,
-            device_display_name=device.display_name,
-            gate_id=device.gate_id,
-            device_pin=pin,
-            verify_method=verify_method,
-            decision=decision,
-            resulting_presence=next_presence,
-            identity_id=identity.id,
-            service_no_snapshot=identity.display_pass_code,
-            full_name_snapshot=identity.full_name,
-            category_snapshot=identity.category.value,
-            approver_lineage=lineage,
-            raw_payload=raw_line,
-        )
+        if decision is not PunchDecision.DUPLICATE_IGNORED:
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=decision,
+                resulting_presence=next_presence,
+                identity_id=identity.id,
+                service_no_snapshot=identity.display_pass_code,
+                full_name_snapshot=identity.full_name,
+                category_snapshot=identity.category.value,
+                approver_lineage=lineage,
+                raw_payload=raw_line,
+            )
         if tv_broadcast_ok:
             pending_events.append(
                 _build_personnel_wall_event(
@@ -1702,6 +1726,27 @@ class AdmsIngestionService:
                 )
             )
         return True
+
+    async def _is_active_standby_operator_pin(
+        self,
+        session: AsyncSession,
+        pin: int,
+        as_of_date: Any,
+    ) -> bool:
+        op = (
+            await session.execute(
+                select(SystemOperator)
+                .where(
+                    SystemOperator.device_pin == pin,
+                    SystemOperator.is_active.is_(True),
+                    SystemOperator.is_device_super_admin.is_(True),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if op is None:
+            return False
+        return not (op.device_admin_valid_until is not None and op.device_admin_valid_until < as_of_date)
 
     async def _store_captured_credential(
         self,
@@ -1820,6 +1865,51 @@ class AdmsIngestionService:
                 principal=principal,
                 approver_stamp=approver_stamp,
             )
+            if (
+                (
+                    device.gate_id == "PASS_SECTION"
+                    or device.operational_mode
+                    in {
+                        DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                        DeviceOperationalMode.ENROLLMENT_DESK,
+                    }
+                )
+                and identity.status is IdentityStatus.ACTIVE
+                and identity.presence_state is PresenceState.OUTSIDE
+            ):
+                identity.presence_state = PresenceState.INSIDE
+                identity.last_accepted_punch_at = now_utc
+                identity.last_gate_id = device.gate_id
+                identity.last_device_serial = device.serial_number
+                identity.updated_at = now_utc
+                lineage = await self._build_identity_lineage_snapshot(identity)
+                bio_verify_method = (
+                    VerificationMethod.FACE
+                    if credential_kind
+                    in {
+                        BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+                        BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                        BiometricCredentialKind.USER_REFERENCE_PIC,
+                    }
+                    else VerificationMethod.FINGERPRINT
+                )
+                await self._tx_logger.record_gate_transaction(
+                    session,
+                    event_time=now_utc,
+                    device_serial=device.serial_number,
+                    device_display_name=device.display_name,
+                    gate_id=device.gate_id,
+                    device_pin=pin,
+                    verify_method=bio_verify_method,
+                    decision=PunchDecision.ACCEPTED_IN,
+                    resulting_presence=PresenceState.INSIDE,
+                    identity_id=identity.id,
+                    service_no_snapshot=identity.display_pass_code,
+                    full_name_snapshot=identity.full_name,
+                    category_snapshot=identity.category.value,
+                    approver_lineage=lineage,
+                    raw_payload=f"BIOMETRIC_CAPTURE:{credential_kind.value}",
+                )
         except (IdentityConflictError, IdentityValidationError, ValueError) as exc:
             _logger.warning(
                 "adms_biometric_capture_skipped",
@@ -2043,6 +2133,29 @@ class AdmsIngestionService:
                     pending_events=pending_events,
                 ):
                     processed += 1
+            if processed > 0:
+                existing_clear = (
+                    await session.execute(
+                        select(DeviceCommandQueue.cmd_id)
+                        .where(
+                            DeviceCommandQueue.device_serial == device.serial_number,
+                            DeviceCommandQueue.command_verb == AdmsCommandVerb.RAW_ADMIN,
+                            DeviceCommandQueue.status.in_(
+                                [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                            ),
+                        )
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                if existing_clear is None:
+                    await self._sync_orchestrator.enqueue_command(
+                        session,
+                        device_serial=device.serial_number,
+                        identity_id=None,
+                        command_verb=AdmsCommandVerb.RAW_ADMIN,
+                        raw_body="CLEAR LOG",
+                        now_utc=now_utc,
+                    )
             await session.commit()
             if self._live_event_bus is not None:
                 for event in pending_events:

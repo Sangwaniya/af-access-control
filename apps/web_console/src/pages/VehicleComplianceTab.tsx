@@ -26,8 +26,8 @@ import {
 } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
+import { Time24Input } from "../components/Time24Input";
 import {
   apiRequest,
   edgeHardwareRequest,
@@ -149,7 +149,7 @@ export function VehicleComplianceTab({
   const [makeModel, setMakeModel] = useState("");
   const [color, setColor] = useState("");
   const [rfidTagUid, setRfidTagUid] = useState("");
-  const [rcNumber, setRcNumber] = useState("");
+  const rcNumber = "";
   const [rcExpiry, setRcExpiry] = useState(() => addDaysIso(365));
   const [dlNumber, setDlNumber] = useState("");
   const [dlHolderName, setDlHolderName] = useState("");
@@ -295,7 +295,6 @@ export function VehicleComplianceTab({
       { key: "make_model", val: makeModel, fallbackReq: true },
       { key: "color", val: color, fallbackReq: true },
       { key: "rfid_tag_uid", val: rfidTagUid },
-      { key: "rc_number", val: rcNumber },
       { key: "dl_number", val: dlNumber },
       { key: "dl_holder_name", val: dlHolderName },
       { key: "insurance_policy_no", val: insPolicyNo },
@@ -927,17 +926,13 @@ export function VehicleComplianceTab({
                     format="system_date"
                     presentation="native"
                   />
-                  <TimeInput
+                  <Time24Input
                     label="Permit From Time (24H)"
-                    hourFormat="24h"
-                    presentation="native"
                     value={toIsoTimeString(renewPermitFromTime, "00:00")}
                     onChange={(v) => setRenewPermitFromTime(v ?? "00:00")}
                   />
-                  <TimeInput
+                  <Time24Input
                     label="Permit Until Time (24H)"
-                    hourFormat="24h"
-                    presentation="native"
                     value={toIsoTimeString(renewPermitUntilTime, "23:59")}
                     onChange={(v) => setRenewPermitUntilTime(v ?? "23:59")}
                   />
@@ -1124,13 +1119,6 @@ export function VehicleComplianceTab({
             <Divider />
 
             <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-              <SchemaAdaptableField
-                schema={activeSchema}
-                fieldKey="rc_number"
-                fallbackLabel="RC Number"
-                value={rcNumber}
-                onChange={setRcNumber}
-              />
               {isBuiltinFieldVisible(activeSchema, "rc_expiry", true) && (
                 <DateInput
                   label={getBuiltinFieldLabel(activeSchema, "rc_expiry", "RC Valid Until")}
@@ -1220,10 +1208,8 @@ export function VehicleComplianceTab({
                 presentation="native"
                 isRequired
               />
-              <TimeInput
+              <Time24Input
                 label="Permit From Time (24H)"
-                hourFormat="24h"
-                presentation="native"
                 value={toIsoTimeString(permitFromTime, "00:00")}
                 onChange={(v) => setPermitFromTime(v ?? "00:00")}
                 isRequired
@@ -1252,10 +1238,8 @@ export function VehicleComplianceTab({
                 presentation="native"
                 isRequired
               />
-              <TimeInput
+              <Time24Input
                 label="Permit Until Time (24H)"
-                hourFormat="24h"
-                presentation="native"
                 value={toIsoTimeString(permitUntilTime, "23:59")}
                 onChange={(v) => setPermitUntilTime(v ?? "23:59")}
                 isRequired

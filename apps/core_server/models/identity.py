@@ -99,12 +99,24 @@ class IdentityProfile(Base):
     full_name: Mapped[str] = mapped_column(String(160), index=True, nullable=False)
     unit_or_org: Mapped[str | None] = mapped_column(String(128), index=True, nullable=True)
     trade_or_branch: Mapped[str | None] = mapped_column(String(128), nullable=True)
-    residency_type: Mapped[ResidencyType] = mapped_column(
-        Enum(ResidencyType, native_enum=False, length=32),
+    residency_type: Mapped[str] = mapped_column(
+        String(64),
         nullable=False,
+        index=True,
     )
     quarter_or_address: Mapped[str | None] = mapped_column(String(255), nullable=True)
     phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    father_name: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    gender: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    id_card_number_masked: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    date_of_birth: Mapped[date | None] = mapped_column(Date, nullable=True)
+    height_cm: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    eye_color: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    hair_color: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    visible_identification_mark: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    work_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    work_place: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    purpose_or_place: Mapped[str | None] = mapped_column(String(160), nullable=True)
     rfid_card_no: Mapped[str | None] = mapped_column(String(64), index=True, nullable=True)
     is_govt_employee: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     pv_status: Mapped[PoliceVerificationStatus] = mapped_column(
@@ -113,7 +125,17 @@ class IdentityProfile(Base):
         nullable=False,
     )
     pv_reference_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    pv_reference_date: Mapped[date | None] = mapped_column(Date, nullable=True)
     pv_valid_until: Mapped[date | None] = mapped_column(Date, nullable=True)
+    leave_ignored_from: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    leave_ignored_until: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    leave_reason: Mapped[str | None] = mapped_column(String(255), nullable=True)
     gov_id_verified_offline: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     gov_id_type: Mapped[str | None] = mapped_column(String(64), nullable=True)
     valid_from: Mapped[date] = mapped_column(Date, nullable=False)

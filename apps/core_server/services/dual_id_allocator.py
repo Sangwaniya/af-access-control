@@ -167,9 +167,11 @@ class DualIdAllocator:
             StationCategory.MES_WORKER: "MES",
             StationCategory.PARTNER_AGENCY: "AGN",
             StationCategory.COMMERCIAL_SHOP_MESS: "SHP",
+            StationCategory.SERVICE_VISITOR: "SRV",
             StationCategory.EX_SERVICEMAN: "ESM",
             StationCategory.SCHOOL_GUARDIAN_STUDENT: "SCH",
             StationCategory.DOMESTIC_SERVANT: "DOM",
+            StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST: "DSG",
             StationCategory.QUARTER_GUEST: "GST",
             StationCategory.FAMILY_DEPENDENT: "DEP",
         }

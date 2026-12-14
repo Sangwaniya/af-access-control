@@ -119,6 +119,28 @@ async def _assert_capability_or_403(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
 
 
+async def _assert_enrollment_allowed_or_403(
+    session: AsyncSession,
+    policy_service: PolicyGovernanceService | None,
+    *,
+    principal: OperatorPrincipal,
+    payload: IdentityEnrollRequest,
+) -> None:
+    if policy_service is None:
+        return
+    try:
+        await policy_service.assert_enrollment_allowed(
+            session,
+            actor=principal,
+            module=payload.enrollment_module,
+            category=payload.category,
+            valid_from=payload.valid_from,
+            valid_until=payload.valid_until,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=str(exc)) from exc
+
+
 async def _consume_pass_approver_ticket(
     approver_manager: ApproverTicketManager,
     ticket_header: str | None,
@@ -179,11 +201,11 @@ async def enroll_identity(
     approver_ticket: Annotated[str | None, Header(alias="X-Approver-Biometric-Ticket")] = None,
 ) -> IdentityDetailResponse:
     """Enroll an identity and any attached vehicles atomically under biometric approval."""
-    await _assert_capability_or_403(
+    await _assert_enrollment_allowed_or_403(
         session,
         policy_service,
         principal=principal,
-        capability_key=capability_for_enrollment_module(payload.enrollment_module),
+        payload=payload,
     )
     if payload.attached_vehicles:
         await _assert_capability_or_403(
@@ -356,6 +378,7 @@ async def search_identities(
     service_or_emp_no: str | None = None,
     full_name: str | None = None,
     unit_or_org: str | None = None,
+    residency_type: str | None = None,
     category: StationCategory | None = None,
     status_filter: Annotated[IdentityStatus | None, Query(alias="status")] = None,
     presence_state: PresenceState | None = None,
@@ -372,6 +395,7 @@ async def search_identities(
         service_or_emp_no=service_or_emp_no,
         full_name=full_name,
         unit_or_org=unit_or_org,
+        residency_type=residency_type,
         category=category,
         status=status_filter,
         presence_state=presence_state,

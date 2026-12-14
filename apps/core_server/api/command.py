@@ -32,6 +32,7 @@ from core_server.services.live_event_bus import LiveEventBus
 from shared_contracts.enums import (
     AlertSeverity,
     AlertStatus,
+    PresenceState,
     PunchDecision,
     StationCategory,
     SystemRole,
@@ -40,11 +41,17 @@ from shared_contracts.enums import (
 from shared_contracts.schemas import (
     APPROVER_ACTION_PASS,
     ApproverStampRecord,
+    CommandKpiDrilldownResponse,
     CommandLogSearchItem,
     DailyInOutReportResponse,
     EnteredNotExitedItem,
     GateWallStateSnapshotResponse,
     LivePresenceSummaryResponse,
+    LivingInCutoffUpdateRequest,
+    LivingInLeaveRequest,
+    LivingInManualPresenceRequest,
+    LivingInPersonItem,
+    LivingInTrackerResponse,
     ManualCheckoutRequest,
     ManualCheckoutResponse,
     WatchdogAlertActionRequest,
@@ -116,6 +123,7 @@ async def list_entered_not_exited(
     exclude_quarter_residents: bool = True,
     overstay_only: bool = False,
     category: StationCategory | None = None,
+    residency_type: str | None = None,
     unit_or_org: str | None = None,
     gate_id: str | None = None,
 ) -> list[EnteredNotExitedItem]:
@@ -126,9 +134,153 @@ async def list_entered_not_exited(
         exclude_quarter_residents=exclude_quarter_residents,
         overstay_only=overstay_only,
         category=category,
+        residency_type=residency_type,
         unit_or_org=unit_or_org,
         gate_id=gate_id,
     )
+
+
+@router.get("/kpi-drilldown", response_model=CommandKpiDrilldownResponse)
+async def get_command_kpi_drilldown(
+    box_key: str,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+    unit_or_org: str | None = None,
+    residency_type: str | None = None,
+) -> CommandKpiDrilldownResponse:
+    """Return drilldown contact roster or alerts when clicking any Command KPI box."""
+    del principal
+    return await command_service.get_kpi_drilldown(
+        session,
+        box_key=box_key,
+        unit_or_org=unit_or_org,
+        residency_type=residency_type,
+    )
+
+
+@router.get("/living-in", response_model=LivingInTrackerResponse)
+async def get_living_in_tracker(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+    presence_state: PresenceState | None = None,
+    overdue_only: bool = False,
+    unit_or_org: str | None = None,
+) -> LivingInTrackerResponse:
+    """Return Living-In (Cpl & Below) roster with inside/outside, overdue, & leave status."""
+    del principal
+    return await command_service.get_living_in_tracker(
+        session,
+        presence_filter=presence_state,
+        overdue_only=overdue_only,
+        unit_or_org=unit_or_org,
+    )
+
+
+@router.post("/living-in/{identity_id}/leave", response_model=LivingInPersonItem)
+async def set_living_in_leave(
+    identity_id: UUID,
+    payload: LivingInLeaveRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.GATE_SENTRY,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+) -> LivingInPersonItem:
+    """Mark a Living-In personnel on leave/holiday window so cutoff absences are ignored."""
+    try:
+        return await command_service.set_living_in_leave(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            actor=principal,
+        )
+    except (CommandNotFoundError, CommandValidationError) as exc:
+        raise _translate_command_error(exc) from exc
+
+
+@router.delete("/living-in/{identity_id}/leave", response_model=LivingInPersonItem)
+async def clear_living_in_leave(
+    identity_id: UUID,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.GATE_SENTRY,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+) -> LivingInPersonItem:
+    """Clear a previously set Living-In leave/holiday window."""
+    try:
+        return await command_service.set_living_in_leave(
+            session,
+            identity_id=identity_id,
+            payload=None,
+            actor=principal,
+        )
+    except CommandNotFoundError as exc:
+        raise _translate_command_error(exc) from exc
+
+
+@router.post("/living-in/{identity_id}/manual-presence", response_model=ManualCheckoutResponse)
+async def manual_living_in_presence(
+    identity_id: UUID,
+    payload: LivingInManualPresenceRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.GATE_SENTRY,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+) -> ManualCheckoutResponse:
+    """Manually mark a Living-In personnel INSIDE or OUTSIDE via Duty Officer roll call."""
+    try:
+        return await command_service.manual_living_in_presence(
+            session,
+            identity_id=identity_id,
+            payload=payload,
+            actor=principal,
+        )
+    except (CommandNotFoundError, CommandValidationError) as exc:
+        raise _translate_command_error(exc) from exc
+
+
+@router.put("/living-in/cutoff")
+async def update_living_in_cutoff(
+    payload: LivingInCutoffUpdateRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(require_roles(SystemRole.MASTER_ADMIN, SystemRole.PASS_AUTHORIZER)),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+) -> dict[str, str]:
+    """Update the daily IST return cutoff time for Living-In (Cpl & Below) personnel."""
+    updated_cutoff = await command_service.update_living_in_cutoff(
+        session,
+        payload=payload,
+        actor=principal,
+    )
+    return {"cutoff_time_ist": updated_cutoff}
 
 
 @router.post("/watchdog/sweep", response_model=list[WatchdogAlertResponse])
@@ -332,24 +484,76 @@ async def search_command_gate_logs(
     name: str | None = None,
     gate_id: str | None = None,
     unit_or_org: str | None = None,
+    residency_type: str | None = None,
     decision: PunchDecision | None = None,
     from_time: datetime | None = None,
     to_time: datetime | None = None,
     limit: Annotated[int, Query(ge=1, le=500)] = 100,
     offset: Annotated[int, Query(ge=0)] = 0,
 ) -> list[CommandLogSearchItem]:
-    """Multi-parameter gate log search returning approver lineage and unit."""
+    """Multi-parameter gate log search returning approver lineage, residency, and unit."""
     del principal
     return await command_service.search_gate_logs(
         session,
         name=name,
         gate_id=gate_id,
         unit_or_org=unit_or_org,
+        residency_type=residency_type,
         decision=decision,
         from_time=from_time,
         to_time=to_time,
         limit=limit,
         offset=offset,
+    )
+
+
+@router.get("/reports/export")
+async def export_command_report(
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.COMMAND_VIEWER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+    kind: str = "evacuation",
+    export_format: str = "pdf",
+    exclude_quarter_residents: bool = False,
+    residency_type: str | None = None,
+    unit_or_org: str | None = None,
+    gate_id: str | None = None,
+    name: str | None = None,
+    decision: PunchDecision | None = None,
+    from_time: datetime | None = None,
+    to_time: datetime | None = None,
+) -> Response:
+    """Export command evacuation, Living-In, or transaction logs as PDF, DOCX, XLSX, or CSV."""
+    try:
+        content, media_type, filename = await command_service.export_command_report(
+            session,
+            kind=kind,
+            export_format=export_format,
+            exclude_quarter_residents=exclude_quarter_residents,
+            residency_type=residency_type,
+            unit_or_org=unit_or_org,
+            gate_id=gate_id,
+            name=name,
+            decision=decision,
+            from_time=from_time,
+            to_time=to_time,
+            actor=principal,
+        )
+    except PermissionError as exc:
+        raise _translate_command_error(exc) from exc
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 

@@ -1,22 +1,37 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import QRCode from "qrcode";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
+import { Grid } from "@astryxdesign/core/Grid";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
 import { MetadataList, MetadataListItem } from "@astryxdesign/core/MetadataList";
+import { SegmentedControl, SegmentedControlItem } from "@astryxdesign/core/SegmentedControl";
+import { Selector } from "@astryxdesign/core/Selector";
 import { Text } from "@astryxdesign/core/Text";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest } from "../api/client";
-import type { IdentityDetailResponse, QrStickySlipResponse } from "../api/types";
+import {
+  apiRequest,
+  fetchAuthorizedImageDataUrl,
+  listPassCardTemplates,
+} from "../api/client";
+import type {
+  IdentityDetailResponse,
+  PassCardTemplateResponse,
+  QrStickySlipResponse,
+} from "../api/types";
 import {
   humanCategoryLabel,
   humanGateLabel,
-  RESIDENCY_LABELS,
+  humanResidencyLabel,
 } from "../utils/humanLabels";
+import {
+  identityToPassRenderData,
+  renderPassCardCanvas,
+} from "../utils/passCardRenderer";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
 import { PrinterIcon, QrCodeIcon } from "./Icons";
 
@@ -39,13 +54,47 @@ export function StationPassCardModal({
     initialQrSlip
   );
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | null>(null);
+  const [viewMode, setViewMode] = useState<"STANDARD" | "STUDIO">("STANDARD");
+  const [templates, setTemplates] = useState<PassCardTemplateResponse[]>([]);
+  const [selectedTplKey, setSelectedTplKey] = useState<string>("");
+  const frontCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const backCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const [loadingSlip, setLoadingSlip] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
     setQrSlip(initialQrSlip);
+    setPhotoDataUrl(null);
     setErrorMsg(null);
   }, [initialQrSlip, identity?.id, isOpen]);
+
+  useEffect(() => {
+    if (!isOpen || !identity) return;
+    let active = true;
+    void fetchAuthorizedImageDataUrl(
+      `/api/v1/biometrics/identities/${identity.id}/photo`,
+      token
+    ).then((url) => {
+      if (active && url) setPhotoDataUrl(url);
+    });
+    void listPassCardTemplates(false, token)
+      .then((rows) => {
+        if (!active || !Array.isArray(rows)) return;
+        setTemplates(rows);
+        const match =
+          rows.find((t) => t.target_category === identity.category) ??
+          rows.find((t) => t.template_key === "STATION_PERSONNEL_DEFAULT") ??
+          rows[0];
+        if (match) setSelectedTplKey(match.template_key);
+      })
+      .catch(() => {
+        // Ignore if templates endpoint not mounted
+      });
+    return () => {
+      active = false;
+    };
+  }, [isOpen, identity, token]);
 
   useEffect(() => {
     if (!isOpen || !identity) {
@@ -140,6 +189,31 @@ export function StationPassCardModal({
   const sponsorText = identity.approval_lineage.sponsor_full_name
     ? `${identity.approval_lineage.sponsor_full_name} (${identity.approval_lineage.sponsor_service_no ?? "Linked"})`
     : null;
+  const activeTemplate =
+    templates.find((t) => t.template_key === selectedTplKey) ?? templates[0] ?? null;
+
+  useEffect(() => {
+    if (!isOpen || !identity || viewMode !== "STUDIO" || !activeTemplate) return;
+    const renderData = identityToPassRenderData(identity);
+    if (frontCanvasRef.current) {
+      void renderPassCardCanvas(frontCanvasRef.current, {
+        layout: activeTemplate.layout_config,
+        side: "FRONT",
+        data: renderData,
+        photoDataUrl,
+        qrDataUrl,
+      });
+    }
+    if (backCanvasRef.current) {
+      void renderPassCardCanvas(backCanvasRef.current, {
+        layout: activeTemplate.layout_config,
+        side: "BACK",
+        data: renderData,
+        photoDataUrl,
+        qrDataUrl,
+      });
+    }
+  }, [isOpen, identity, viewMode, activeTemplate, photoDataUrl, qrDataUrl]);
 
   return (
     <Dialog
@@ -148,14 +222,14 @@ export function StationPassCardModal({
         if (!open) onClose();
       }}
       aria-label="Station Access Pass Template & QR Sticker"
-      width={680}
+      width={720}
     >
       <Layout
         header={
           <DialogHeader
             hasDivider
             title={`Station Access Pass · ${identity.display_pass_code}`}
-            subtitle="Printable temporary Station Pass template with offline-scannable QR Sticky-Slip (customizable per HQ template later)."
+            subtitle="Printable Station Pass (Front/Back Studio Templates & Offline QR Sticky-Slip)."
             onOpenChange={(open) => {
               if (!open) onClose();
             }}
@@ -168,6 +242,36 @@ export function StationPassCardModal({
               onDismissError={() => setErrorMsg(null)}
             />
 
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <SegmentedControl
+                label="Pass Card Layout View"
+                size="sm"
+                value={viewMode}
+                onChange={(v) => setViewMode(v as "STANDARD" | "STUDIO")}
+              >
+                <SegmentedControlItem
+                  value="STANDARD"
+                  label="Station Standard Slip"
+                />
+                <SegmentedControlItem
+                  value="STUDIO"
+                  label="Front/Back Studio Card"
+                />
+              </SegmentedControl>
+              {viewMode === "STUDIO" && templates.length > 0 && (
+                <Selector
+                  label="Pass Card Template"
+                  size="sm"
+                  value={selectedTplKey || undefined}
+                  onChange={(v) => v && setSelectedTplKey(v)}
+                  options={templates.map((t) => ({
+                    value: t.template_key,
+                    label: t.title,
+                  }))}
+                />
+              )}
+            </HStack>
+
             {identity.device_pin === null && (
               <Banner
                 status="info"
@@ -177,110 +281,195 @@ export function StationPassCardModal({
               />
             )}
 
-            <div className="afs-printable-pass-root">
-              <div
-                className="afs-printable-pass-card"
-                data-testid="station-pass-card-preview"
-              >
-                <div className="afs-printable-pass-header">
-                  <div>
-                    <div className="afs-printable-pass-title">
-                      AIR FORCE STATION SULUR (43 WING)
-                    </div>
-                    <div className="afs-printable-pass-subtitle">
-                      STATION SECURITY ACCESS PASS &amp; QR STICKY-SLIP
-                    </div>
-                  </div>
-                  <Badge
-                    variant={identity.status === "ACTIVE" ? "green" : "yellow"}
-                    label={`${identity.status} · ${identity.display_pass_code}`}
-                  />
-                </div>
-
-                <div className="afs-printable-pass-body">
-                  <div className="afs-printable-qr-box">
-                    {qrDataUrl ? (
-                      <img
-                        src={qrDataUrl}
-                        alt={`QR Sticker for ${identity.display_pass_code}`}
-                        className="afs-printable-qr-img"
+            {viewMode === "STUDIO" && activeTemplate ? (
+              <div className="afs-printable-pass-root">
+                <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
+                  <Card padding={2}>
+                    <VStack gap={1.5}>
+                      <Text size="sm" weight="semibold">
+                        Front Card ({activeTemplate.layout_config.card_width_mm} ×{" "}
+                        {activeTemplate.layout_config.card_height_mm} mm)
+                      </Text>
+                      <canvas
+                        ref={frontCanvasRef}
+                        style={{ width: "100%", height: "auto", borderRadius: 6 }}
                       />
-                    ) : (
-                      <div className="afs-printable-qr-placeholder">
-                        <QrCodeIcon width={48} height={48} />
-                        <Text size="sm">
-                          {loadingSlip ? "Generating QR..." : "Preparing QR..."}
-                        </Text>
+                    </VStack>
+                  </Card>
+                  <Card padding={2}>
+                    <VStack gap={1.5}>
+                      <Text size="sm" weight="semibold">
+                        Back Card (Gates, Terms &amp; QR)
+                      </Text>
+                      <canvas
+                        ref={backCanvasRef}
+                        style={{ width: "100%", height: "auto", borderRadius: 6 }}
+                      />
+                    </VStack>
+                  </Card>
+                </Grid>
+              </div>
+            ) : (
+              <div className="afs-printable-pass-root">
+                <div
+                  className="afs-printable-pass-card"
+                  data-testid="station-pass-card-preview"
+                >
+                  <div className="afs-printable-pass-header">
+                    <div>
+                      <div className="afs-printable-pass-title">
+                        AIR FORCE STATION SULUR (43 WING)
                       </div>
-                    )}
-                    <div className="afs-printable-pin-caption">
-                      {identity.device_pin !== null
-                        ? `FRT PIN: ${identity.device_pin} · Slip v${qrSlip?.qr_slip_version ?? 1}`
-                        : "NO GATE PIN"}
+                      <div className="afs-printable-pass-subtitle">
+                        STATION SECURITY ACCESS PASS &amp; QR STICKY-SLIP
+                      </div>
+                    </div>
+                    <Badge
+                      variant={identity.status === "ACTIVE" ? "green" : "yellow"}
+                      label={`${identity.status} · ${identity.display_pass_code}`}
+                    />
+                  </div>
+
+                  <div className="afs-printable-pass-body">
+                    <div className="afs-printable-qr-box">
+                      {photoDataUrl && (
+                        <img
+                          src={photoDataUrl}
+                          alt={`Pass Holder Photo for ${identity.display_pass_code}`}
+                          style={{
+                            width: 96,
+                            height: 112,
+                            objectFit: "cover",
+                            borderRadius: 6,
+                            marginBottom: 8,
+                            border: "1px solid var(--color-border-subtle)",
+                          }}
+                        />
+                      )}
+                      {qrDataUrl ? (
+                        <img
+                          src={qrDataUrl}
+                          alt={`QR Sticker for ${identity.display_pass_code}`}
+                          className="afs-printable-qr-img"
+                        />
+                      ) : (
+                        <div className="afs-printable-qr-placeholder">
+                          <QrCodeIcon width={48} height={48} />
+                          <Text size="sm">
+                            {loadingSlip ? "Generating QR..." : "Preparing QR..."}
+                          </Text>
+                        </div>
+                      )}
+                      <div className="afs-printable-pin-caption">
+                        {identity.device_pin !== null
+                          ? `FRT PIN: ${identity.device_pin} · Slip v${qrSlip?.qr_slip_version ?? 1}`
+                          : "NO GATE PIN"}
+                      </div>
+                    </div>
+
+                    <div className="afs-printable-fields">
+                      <div className="afs-printable-holder-name">
+                        {identity.rank_or_title ? `${identity.rank_or_title} ` : ""}
+                        {identity.full_name}
+                      </div>
+                      <MetadataList columns={2}>
+                        <MetadataListItem label="Category">
+                          {humanCategoryLabel(identity.category)}
+                        </MetadataListItem>
+                        <MetadataListItem label="Pass Number">
+                          {identity.display_pass_code}
+                        </MetadataListItem>
+                        {identity.unit_or_org && (
+                          <MetadataListItem label="Unit / Firm">
+                            {identity.unit_or_org}
+                          </MetadataListItem>
+                        )}
+                        {identity.service_or_emp_no && (
+                          <MetadataListItem label="Service / Ref No">
+                            {identity.service_or_emp_no}
+                          </MetadataListItem>
+                        )}
+                        <MetadataListItem label="Residency">
+                          {humanResidencyLabel(identity.residency_type)}
+                          {identity.quarter_or_address
+                            ? ` · ${identity.quarter_or_address}`
+                            : ""}
+                        </MetadataListItem>
+                        <MetadataListItem label="Validity Window (24H)">
+                          {identity.valid_from}{" "}
+                          {(identity.valid_from_time ?? "00:00").slice(0, 5)} →{" "}
+                          {identity.valid_until}{" "}
+                          {(identity.valid_until_time ?? "23:59").slice(0, 5)} IST
+                        </MetadataListItem>
+                        {sponsorText && (
+                          <MetadataListItem
+                            label={
+                              identity.category === "DOMESTIC_SERVANT"
+                                ? "Employed By"
+                                : "Sponsor / Firm Link"
+                            }
+                          >
+                            {sponsorText}
+                          </MetadataListItem>
+                        )}
+                        {identity.work_type && (
+                          <MetadataListItem label="Occupation / Trade">
+                            {identity.work_type}
+                            {identity.work_place ? ` · ${identity.work_place}` : ""}
+                          </MetadataListItem>
+                        )}
+                        {identity.date_of_birth && (
+                          <MetadataListItem label="Date of Birth">
+                            {identity.date_of_birth}
+                          </MetadataListItem>
+                        )}
+                        {(identity.height_cm || identity.eye_color || identity.hair_color) && (
+                          <MetadataListItem label="Physical Profile">
+                            {[
+                              identity.height_cm ? `${identity.height_cm} cm` : null,
+                              identity.eye_color ? `Eyes: ${identity.eye_color}` : null,
+                              identity.hair_color ? `Hair: ${identity.hair_color}` : null,
+                            ]
+                              .filter(Boolean)
+                              .join(" · ")}
+                          </MetadataListItem>
+                        )}
+                        {identity.visible_identification_mark && (
+                          <MetadataListItem label="Identification Mark">
+                            {identity.visible_identification_mark}
+                          </MetadataListItem>
+                        )}
+                        {identity.pv_reference_no && (
+                          <MetadataListItem label="PV Reference">
+                            {identity.pv_reference_no}
+                            {identity.pv_reference_date
+                              ? ` (${identity.pv_reference_date})`
+                              : ""}
+                          </MetadataListItem>
+                        )}
+                        <MetadataListItem label="Permitted Gates">
+                          {permittedGateList.length > 0
+                            ? permittedGateList.join(", ")
+                            : "No physical gate access"}
+                        </MetadataListItem>
+                      </MetadataList>
                     </div>
                   </div>
 
-                  <div className="afs-printable-fields">
-                    <div className="afs-printable-holder-name">
-                      {identity.rank_or_title ? `${identity.rank_or_title} ` : ""}
-                      {identity.full_name}
-                    </div>
-                    <MetadataList columns={2}>
-                      <MetadataListItem label="Category">
-                        {humanCategoryLabel(identity.category)}
-                      </MetadataListItem>
-                      <MetadataListItem label="Pass Code">
-                        {identity.display_pass_code}
-                      </MetadataListItem>
-                      {identity.unit_or_org && (
-                        <MetadataListItem label="Unit / Firm">
-                          {identity.unit_or_org}
-                        </MetadataListItem>
+                  <div className="afs-printable-pass-footer">
+                    <span>
+                      Authorized By: {approverLabel} (
+                      {identity.approval_lineage.created_approval.approved_at.slice(
+                        0,
+                        10
                       )}
-                      {identity.service_or_emp_no && (
-                        <MetadataListItem label="Service / Ref No">
-                          {identity.service_or_emp_no}
-                        </MetadataListItem>
-                      )}
-                      <MetadataListItem label="Residency">
-                        {RESIDENCY_LABELS[identity.residency_type]}
-                        {identity.quarter_or_address
-                          ? ` · ${identity.quarter_or_address}`
-                          : ""}
-                      </MetadataListItem>
-                      <MetadataListItem label="Validity Window (24H)">
-                        {identity.valid_from}{" "}
-                        {(identity.valid_from_time ?? "00:00").slice(0, 5)} →{" "}
-                        {identity.valid_until}{" "}
-                        {(identity.valid_until_time ?? "23:59").slice(0, 5)} IST
-                      </MetadataListItem>
-                      {sponsorText && (
-                        <MetadataListItem label="Sponsor / Firm Link">
-                          {sponsorText}
-                        </MetadataListItem>
-                      )}
-                      <MetadataListItem label="Permitted Gates">
-                        {permittedGateList.length > 0
-                          ? permittedGateList.join(", ")
-                          : "No physical gate access"}
-                      </MetadataListItem>
-                    </MetadataList>
+                      )
+                    </span>
+                    <span>DPDP-23 Compliant · Surrender at Pass Section on Expiry</span>
                   </div>
-                </div>
-
-                <div className="afs-printable-pass-footer">
-                  <span>
-                    Authorized By: {approverLabel} (
-                    {identity.approval_lineage.created_approval.approved_at.slice(
-                      0,
-                      10
-                    )}
-                    )
-                  </span>
-                  <span>DPDP-23 Compliant · Surrender at Pass Section on Expiry</span>
                 </div>
               </div>
-            </div>
+            )}
 
             {qrSlip && (
               <Card padding={2} variant="gray">

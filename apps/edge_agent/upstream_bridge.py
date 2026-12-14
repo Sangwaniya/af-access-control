@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 import httpx
 import structlog
@@ -11,13 +12,15 @@ import structlog
 from core_server.logging_guard import scrub_value
 from edge_agent.config import EdgeSettings
 from edge_agent.edge_store import EdgeStore
-from edge_agent.sync_worker import EdgeSyncWorker
 from shared_contracts.enums import EdgeOperatingMode
 from shared_contracts.schemas import (
     EdgeOutboxEventItem,
     EdgeReconcileBatchRequest,
     EdgeReconcileBatchResponse,
 )
+
+if TYPE_CHECKING:
+    from edge_agent.sync_worker import EdgeSyncWorker
 
 _logger = structlog.get_logger(__name__)
 

@@ -101,10 +101,13 @@ from shared_contracts.schemas import (
     OperatorDetailResponse,
     SchoolVeteranEnrollRequest,
     SponsorAssignmentInput,
+    StationUnitCreateRequest,
+    StationUnitResponse,
     VehicleDetailResponse,
     VehicleEnrollRequest,
     VisitorPassCreateRequest,
     VisitorPassResponse,
+    normalize_residency_type,
     normalize_time_24h,
     resolve_default_vehicle_permit_until,
 )
@@ -152,6 +155,42 @@ def _translate_form_error(exc: Exception) -> HTTPException:
     if isinstance(exc, (FormTemplateValidationError, ExcelFormatError)):
         return HTTPException(status_code=422, detail=str(exc))
     raise exc
+
+
+@router.get("/units", response_model=list[StationUnitResponse])
+async def list_station_units(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+    active_only: bool = True,
+) -> list[StationUnitResponse]:
+    """List Station Unit / Squadron dropdown catalog entries."""
+    del principal
+    units = await form_service.list_units(session, active_only=active_only)
+    await session.commit()
+    return units
+
+
+@router.post("/units", response_model=StationUnitResponse, status_code=status.HTTP_201_CREATED)
+async def add_station_unit(
+    payload: StationUnitCreateRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+) -> StationUnitResponse:
+    """Create or reactivate a Station Unit / Squadron dropdown entry."""
+    unit = await form_service.add_unit(session, payload=payload, actor=principal)
+    await session.commit()
+    return unit
 
 
 @router.get("/templates", response_model=list[FormTemplateResponse])
@@ -704,12 +743,12 @@ async def _import_single_pass_row(
         else valid_from + timedelta(days=365)
     )
     default_res = (
-        ResidencyType.INSIDE_QUARTER
+        ResidencyType.INSIDE_QUARTER.value
         if module in {EnrollmentModule.MASTER_PERSONNEL, EnrollmentModule.DEPENDENT_FAMILY}
-        else ResidencyType.OUTSIDE_CIVIL
+        else ResidencyType.OUTSIDE_CIVIL.value
     )
     residency_type = (
-        ResidencyType(row_cells["residency_type"].strip().upper())
+        normalize_residency_type(row_cells["residency_type"])
         if "residency_type" in row_cells
         else default_res
     )
@@ -720,6 +759,18 @@ async def _import_single_pass_row(
     valid_until_time = (
         normalize_time_24h(row_cells.get("valid_until_time"), "valid_until_time") or "23:59"
     )
+    dob_val = (
+        _parse_date_cell(row_cells["date_of_birth"], field_label="date_of_birth")
+        if "date_of_birth" in row_cells
+        else None
+    )
+    height_val: int | None = None
+    if "height_cm" in row_cells:
+        try:
+            height_val = int(float(row_cells["height_cm"]))
+        except ValueError as exc:
+            raise ValueError("height_cm must be numeric in centimetres") from exc
+
     common: dict[str, Any] = {
         "enrollment_module": module,
         "category": category,
@@ -732,9 +783,20 @@ async def _import_single_pass_row(
         "phone": row_cells.get("phone"),
         "rfid_card_no": row_cells.get("rfid_card_no"),
         "gov_id_verified_offline": _parse_bool_cell(
-            row_cells.get("gov_id_verified_offline"), default=True
+            row_cells.get("gov_id_verified_offline"), default=False
         ),
         "gov_id_type": row_cells.get("gov_id_type"),
+        "father_name": row_cells.get("father_name"),
+        "gender": row_cells.get("gender"),
+        "id_card_number_masked": row_cells.get("id_card_number_masked"),
+        "date_of_birth": dob_val,
+        "height_cm": height_val,
+        "eye_color": row_cells.get("eye_color"),
+        "hair_color": row_cells.get("hair_color"),
+        "visible_identification_mark": row_cells.get("visible_identification_mark"),
+        "work_type": row_cells.get("work_type"),
+        "work_place": row_cells.get("work_place"),
+        "purpose_or_place": row_cells.get("purpose_or_place"),
         "valid_from": valid_from,
         "valid_from_time": valid_from_time,
         "valid_until": valid_until,
@@ -791,11 +853,17 @@ async def _import_single_pass_row(
             if "pv_valid_until" in row_cells
             else None
         )
+        pv_reference_date = (
+            _parse_date_cell(row_cells["pv_reference_date"], field_label="pv_reference_date")
+            if "pv_reference_date" in row_cells
+            else None
+        )
         enroll_req = DomesticGuestEnrollRequest(
             **common,
             service_or_emp_no=row_cells.get("service_or_emp_no"),
             pv_status=pv_status,
             pv_reference_no=row_cells.get("pv_reference_no"),
+            pv_reference_date=pv_reference_date,
             pv_valid_until=pv_valid_until,
             sponsors=[
                 SponsorAssignmentInput(
@@ -825,6 +893,11 @@ async def _import_single_pass_row(
             if "pv_valid_until" in row_cells
             else None
         )
+        pv_reference_date = (
+            _parse_date_cell(row_cells["pv_reference_date"], field_label="pv_reference_date")
+            if "pv_reference_date" in row_cells
+            else None
+        )
         enroll_req = ContractorInstitutionalEnrollRequest(
             **common,
             org_prefix=row_cells.get("org_prefix"),
@@ -833,6 +906,7 @@ async def _import_single_pass_row(
             relationship_label=row_cells.get("relationship_label", "CONTRACT_WORKER"),
             pv_status=pv_status,
             pv_reference_no=row_cells.get("pv_reference_no"),
+            pv_reference_date=pv_reference_date,
             pv_valid_until=pv_valid_until,
         )
     else:
@@ -1008,6 +1082,14 @@ async def _import_single_visitor_row(
         visitor_full_name=row_cells.get("visitor_full_name"),
         visitor_phone=row_cells.get("visitor_phone"),
         locality_summary=row_cells.get("locality_summary"),
+        visitor_gender=row_cells.get("visitor_gender"),
+        permanent_address=row_cells.get("permanent_address"),
+        id_card_number_masked=row_cells.get("id_card_number_masked"),
+        visit_kind=row_cells.get("visit_kind") or "PERSONAL",
+        place_of_visit=row_cells.get("place_of_visit"),
+        rc_dl_verified=row_cells.get("rc_dl_verified"),
+        nationality=row_cells.get("nationality") or "INDIAN",
+        remarks=row_cells.get("remarks"),
         assigned_zone=zone,
         granular_subzones=subzones,
         host_identity_id=host_uuid,
@@ -1016,6 +1098,8 @@ async def _import_single_visitor_row(
         rfid_card_number=rfid_num,
         purpose_of_visit=row_cells.get("purpose_of_visit"),
         checked_in_gate_id=row_cells.get("checked_in_gate_id", "G2_MAIN"),
+        valid_from_time=row_cells.get("valid_from_time"),
+        valid_until_time=row_cells.get("valid_until_time"),
         form_template_key=template.template_key,
         custom_metadata=custom_meta,
     )

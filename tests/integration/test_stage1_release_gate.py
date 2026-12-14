@@ -234,7 +234,7 @@ async def test_stage1_release_gate_end_to_end(
         },
     )
     spouse_f1 = await enroll_id(
-        feeder_hdrs,
+        auth_hdrs,
         {
             "enrollment_module": EnrollmentModule.DEPENDENT_FAMILY.value,
             "sponsor_identity_id": off_sharma["id"],
@@ -248,7 +248,7 @@ async def test_stage1_release_gate_end_to_end(
         },
     )
     servant_s1 = await enroll_id(
-        feeder_hdrs,
+        auth_hdrs,
         {
             "enrollment_module": EnrollmentModule.DOMESTIC_AND_GUEST.value,
             "category": StationCategory.DOMESTIC_SERVANT.value,
@@ -291,7 +291,7 @@ async def test_stage1_release_gate_end_to_end(
         },
     )
     worker_w1 = await enroll_id(
-        feeder_hdrs,
+        auth_hdrs,
         {
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
             "category": StationCategory.MES_WORKER.value,

@@ -629,7 +629,7 @@ async def test_stage2_v060_release_gate_38_frt_rush_and_55in_tv_stream(
         )
     ).json()
     assert daily["unique_personnel_seen"] == 25
-    assert daily["total_duplicate_ignored"] >= 1
+    assert daily["total_duplicate_ignored"] == 0
 
     evac_csv = await client.get("/api/v1/command/reports/evacuation-roll.csv", headers=viewer_hdrs)
     assert evac_csv.status_code == 200

@@ -1,0 +1,816 @@
+"""End-to-end unit & migration tests for station walkthrough updates and Pass Card Studio."""
+
+from __future__ import annotations
+
+import base64
+import importlib.util
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, date, datetime, timedelta
+from pathlib import Path
+from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfo
+
+import httpx
+import pytest
+from sqlalchemy import create_engine, inspect, select
+
+import core_server.models  # noqa: F401
+from core_server.config import Settings
+from core_server.db import Base, InfraManager
+from core_server.main import create_app
+from core_server.models.adms_queue import DeviceCommandQueue
+from core_server.models.device import DeviceRecord
+from core_server.models.identity import DevicePinAllocator, IdentityProfile
+from core_server.models.operator import SystemOperator
+from core_server.models.transaction import GateTransaction
+from core_server.models.visitor_rfid import RfidCardInventory, VisitorPass
+from shared_contracts.enums import (
+    AdmsCommandVerb,
+    DeviceCommandStatus,
+    DeviceOperationalMode,
+    EnrollmentModule,
+    IdentityStatus,
+    LaneType,
+    PoliceVerificationStatus,
+    PresenceState,
+    PunchDecision,
+    ResidencyType,
+    RfidCardStatus,
+    SecurityZone,
+    StationCategory,
+    SystemRole,
+    VehicleCategory,
+    VerificationMethod,
+    VisitorPassStatus,
+)
+from shared_contracts.schemas import APPROVER_ACTION_PASS, mask_id_card_number
+
+_IST_TZ = ZoneInfo("Asia/Kolkata")
+
+
+@pytest.fixture
+async def walkthrough_env(
+    tmp_path: Path,
+    fast_password_hasher: Callable[[str], str],
+) -> AsyncIterator[tuple[httpx.AsyncClient, InfraManager]]:
+    """Boot Core Server with seeded roles, gate + desk FRTs, and RFID pool."""
+    db_path = tmp_path / "walkthrough_features.db"
+    settings = Settings(
+        APP_ENV="test",
+        DATABASE_URL=f"sqlite+aiosqlite:///{db_path.as_posix()}",
+    )
+    infra = InfraManager(settings)
+    async with infra.engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+
+    async with infra.session_factory() as session:
+        session.add_all(
+            [
+                SystemOperator(
+                    service_no="CMD-ADMIN",
+                    rank="Gp Capt",
+                    full_name="STATION COMMANDER",
+                    role=SystemRole.MASTER_ADMIN,
+                    password_hash=fast_password_hasher("CmdAdmin!123"),
+                    can_approve_passes=True,
+                    device_pin=100001,
+                    is_active=True,
+                ),
+                SystemOperator(
+                    service_no="28491-F",
+                    rank="Wg Cdr",
+                    full_name="WG CDR SHARMA",
+                    role=SystemRole.PASS_AUTHORIZER,
+                    password_hash=fast_password_hasher("Sharma!123"),
+                    can_approve_passes=True,
+                    device_pin=100002,
+                    is_active=True,
+                ),
+                SystemOperator(
+                    service_no="FEEDER-01",
+                    rank="Sgt",
+                    full_name="PASS CLERK",
+                    role=SystemRole.DATA_FEEDER,
+                    password_hash=fast_password_hasher("Feeder!123"),
+                    can_approve_passes=False,
+                    is_active=True,
+                ),
+                SystemOperator(
+                    service_no="SENTRY-01",
+                    rank="Cpl",
+                    full_name="GATE SENTRY",
+                    role=SystemRole.GATE_SENTRY,
+                    password_hash=fast_password_hasher("Sentry!123"),
+                    can_approve_passes=False,
+                    is_active=True,
+                ),
+            ]
+        )
+        session.add(DevicePinAllocator(singleton_id=1, last_allocated_pin=100010))
+        session.add_all(
+            [
+                DeviceRecord(
+                    serial_number="ESSL-SULUR-001",
+                    mac_address="02:43:53:00:01:01",
+                    display_name="Pass Gate Counter 1",
+                    gate_id="PASS_SECTION",
+                    lane_type=LaneType.PASS_COUNTER,
+                    operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                    last_known_ip="10.43.10.1",
+                    is_enabled=True,
+                ),
+                DeviceRecord(
+                    serial_number="ESSL-SULUR-003",
+                    mac_address="02:43:53:00:01:03",
+                    display_name="Main Gate - Car Lane 1",
+                    gate_id="G2_MAIN",
+                    lane_type=LaneType.FOUR_WHEELER,
+                    operational_mode=DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                    last_known_ip="10.43.10.3",
+                    is_enabled=True,
+                ),
+                DeviceRecord(
+                    serial_number="ESSL-SULUR-026",
+                    mac_address="02:43:53:00:01:26",
+                    display_name="Tarang Shakti Gate",
+                    gate_id="G7_TARANG",
+                    lane_type=LaneType.FOUR_WHEELER,
+                    operational_mode=DeviceOperationalMode.DORMANT_STANDBY,
+                    last_known_ip="10.43.10.26",
+                    is_enabled=True,
+                ),
+            ]
+        )
+        await session.commit()
+
+    app = create_app(settings=settings, infra=infra)
+    transport = httpx.ASGITransport(app=app)
+    try:
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as client:
+            yield (client, infra)
+    finally:
+        await infra.close()
+
+
+async def _login(client: httpx.AsyncClient, service_no: str, password: str) -> dict[str, str]:
+    resp = await client.post(
+        "/api/v1/auth/login",
+        json={"service_no": service_no, "password": password},
+    )
+    assert resp.status_code == 200, resp.text
+    return {"Authorization": f"Bearer {resp.json()['access_token']}"}
+
+
+async def _mint_ticket(
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    *,
+    action: str = APPROVER_ACTION_PASS,
+) -> str:
+    resp = await client.post(
+        "/api/v1/auth/approver-tickets",
+        headers=headers,
+        json={
+            "device_serial": "ESSL-SULUR-001",
+            "verify_method": VerificationMethod.FACE.value,
+            "action": action,
+        },
+    )
+    assert resp.status_code == 200, resp.text
+    return str(resp.json()["ticket"])
+
+
+async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
+    walkthrough_env: tuple[httpx.AsyncClient, InfraManager],
+) -> None:
+    """Verify Living-In tracker/leave/cutoff, KPI drilldowns, exports, ID masking & RFID reset."""
+    client, infra = walkthrough_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
+    sentry_hdrs = await _login(client, "SENTRY-01", "Sentry!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    # 1. National ID masking contract: 12-digit Aadhaar masked, non-Aadhaar full
+    assert mask_id_card_number("2345 6789 1357", gov_id_type="AADHAAR") == "XXXX-XXXX-1357"
+    assert mask_id_card_number("DL-TN38-2026-99", gov_id_type="DRIVING_LICENSE") == "DL-TN38-2026-99"
+
+    # Seed 200 RFID cards
+    r_seed = await client.post("/api/v1/visitors/rfid-cards/seed", headers=admin_hdrs)
+    assert r_seed.status_code == 200
+
+    # Enroll Living-In (Cpl & Below), Institutional Enclave, and Contractor w/ combined vehicle
+    t_liv = await _mint_ticket(client, admin_hdrs)
+    liv_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_liv},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "CPL-90123",
+            "rank_or_title": "Cpl",
+            "full_name": "CPL ARJUN DASS",
+            "unit_or_org": "43 WING OPS",
+            "trade_or_branch": "Rad Fit",
+            "phone": "9842200111",
+            "residency_type": ResidencyType.LIVING_IN_CPL_BELOW.value,
+            "quarter_or_address": "Airmen Billet Block B-12",
+            "gov_id_verified_offline": True,
+            "gov_id_type": "SERVICE_ID",
+            "id_card_number_masked": "AF-ID-90123",
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert liv_resp.status_code == 201, liv_resp.text
+    living_in_person = liv_resp.json()
+    assert living_in_person["residency_type"] == ResidencyType.LIVING_IN_CPL_BELOW.value
+    assert living_in_person["id_card_number_masked"] == "AF-ID-90123"
+
+    t_inst = await _mint_ticket(client, admin_hdrs)
+    inst_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_inst},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "SGT-88210",
+            "rank_or_title": "Sgt",
+            "full_name": "SGT M KRISHNAN",
+            "unit_or_org": "604 SIG UNIT",
+            "residency_type": ResidencyType.INSTITUTIONAL_ENCLAVE.value,
+            "quarter_or_address": "SNCO Mess Wing 2",
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert inst_resp.status_code == 201, inst_resp.text
+
+    t_con = await _mint_ticket(client, admin_hdrs)
+    con_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_con},
+        json={
+            "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
+            "category": StationCategory.MES_WORKER.value,
+            "org_prefix": "MES-SUP",
+            "service_or_emp_no": "401",
+            "full_name": "RAMESH CONTRACTOR",
+            "residency_type": ResidencyType.OUTSIDE_CIVIL.value,
+            "work_type": "Civil Works",
+            "work_place": "Main Runway Dispersal",
+            "pv_status": PoliceVerificationStatus.VERIFIED.value,
+            "pv_reference_no": "PV-2026-401",
+            "pv_reference_date": (today_ist - timedelta(days=10)).isoformat(),
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=180)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+            "attached_vehicles": [
+                {
+                    "plate_number": "TN38XY4321",
+                    "vehicle_category": VehicleCategory.FOUR_WHEELER.value,
+                    "make_model": "Mahindra Bolero",
+                    "color": "White",
+                    "rc_expiry": (today_ist + timedelta(days=200)).isoformat(),
+                    "dl_number": "DL-TN38-401",
+                    "dl_expiry": (today_ist + timedelta(days=200)).isoformat(),
+                    "insurance_expiry": (today_ist + timedelta(days=200)).isoformat(),
+                    "puc_expiry": (today_ist + timedelta(days=200)).isoformat(),
+                    "permit_valid_from": today_ist.isoformat(),
+                    "permit_valid_until": (today_ist + timedelta(days=180)).isoformat(),
+                }
+            ],
+        },
+    )
+    assert con_resp.status_code == 201, con_resp.text
+    contractor = con_resp.json()
+
+    # ANPR entry for TN38XY4321 so VEHICLES_INSIDE drilldown > 0
+    anpr_resp = await client.post(
+        "/api/v1/vehicles/edge/anpr-event",
+        headers=sentry_hdrs,
+        json={
+            "raw_plate_text": "TN38XY4321",
+            "gate_id": "G2_MAIN",
+            "camera_id": "CAM_MAIN_FRONT",
+            "scanned_at": datetime.now(_IST_TZ).replace(microsecond=0).isoformat(),
+        },
+    )
+    assert anpr_resp.status_code == 200, anpr_resp.text
+
+    # Issue SERVICE_VISITOR pass by DATA_FEEDER with RFID #012 + Aadhaar masking + 24H window
+    t_vis = await _mint_ticket(client, admin_hdrs)
+    vis_resp = await client.post(
+        "/api/v1/visitors/passes",
+        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_vis},
+        json={
+            "visitor_full_name": "KARTIK SERVICE ENG",
+            "visitor_phone": "9811223344",
+            "visitor_gender": "MALE",
+            "permanent_address": "RS Puram, Coimbatore",
+            "id_card_number_masked": "234567891357",
+            "visit_kind": "OFFICIAL",
+            "place_of_visit": "ATC Radar Bay",
+            "rc_dl_verified": "DL-TN38-2026-11",
+            "nationality": "INDIAN",
+            "remarks": "Service calibration",
+            "id_verification_source": "MANUAL_GOVT_ID",
+            "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
+            "host_identity_id": contractor["id"],
+            "host_quarter_or_unit": "43 WING OPS",
+            "rfid_card_number": 12,
+            "purpose_of_visit": "UPS maintenance",
+            "checked_in_gate_id": "G2_MAIN",
+            "valid_from_time": "08:30",
+            "valid_until_time": "19:00",
+        },
+    )
+    assert vis_resp.status_code == 201, vis_resp.text
+    vis_pass = vis_resp.json()
+    assert vis_pass["id_card_number_masked"] == "XXXX-XXXX-1357"
+    assert vis_pass["visit_kind"] == "OFFICIAL"
+    assert vis_pass["valid_from_time"] == "08:30"
+
+    # Punch Living-In Cpl OUT at Main Gate -> summary reflects living_in_outside=1
+    out_punch_ist = datetime.now(_IST_TZ).replace(microsecond=0) + timedelta(minutes=2)
+    att_out = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "101"},
+        content=f"{living_in_person['device_pin']}\t{out_punch_ist:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert att_out.status_code == 200
+
+    pres_resp = await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)
+    assert pres_resp.status_code == 200
+    pres = pres_resp.json()
+    assert pres["living_in_total"] == 1
+    assert pres["living_in_outside"] == 1
+    assert pres["living_in_inside"] == 0
+
+    # Living-In Tracker + Cutoff + Leave + Manual Presence
+    tr_resp = await client.get("/api/v1/command/living-in", headers=admin_hdrs)
+    assert tr_resp.status_code == 200
+    assert tr_resp.json()["outside_count"] == 1
+
+    bad_cut = await client.put(
+        "/api/v1/command/living-in/cutoff",
+        headers=admin_hdrs,
+        json={"cutoff_time_ist": "09:30 PM"},
+    )
+    assert bad_cut.status_code == 422
+
+    cut_ok = await client.put(
+        "/api/v1/command/living-in/cutoff",
+        headers=admin_hdrs,
+        json={"cutoff_time_ist": "21:30"},
+    )
+    assert cut_ok.status_code == 200
+    assert cut_ok.json()["cutoff_time_ist"] == "21:30"
+
+    now_utc = datetime.now(UTC)
+    leave_resp = await client.post(
+        f"/api/v1/command/living-in/{living_in_person['id']}/leave",
+        headers=sentry_hdrs,
+        json={
+            "leave_from": (now_utc - timedelta(hours=1)).isoformat(),
+            "leave_until": (now_utc + timedelta(days=3)).isoformat(),
+            "reason": "Casual Leave to Chennai",
+        },
+    )
+    assert leave_resp.status_code == 200, leave_resp.text
+    assert leave_resp.json()["is_on_leave_ignored"] is True
+    assert leave_resp.json()["is_overdue_outside"] is False
+
+    clr_leave = await client.delete(
+        f"/api/v1/command/living-in/{living_in_person['id']}/leave",
+        headers=sentry_hdrs,
+    )
+    assert clr_leave.status_code == 200
+    assert clr_leave.json()["is_on_leave_ignored"] is False
+
+    # Clickable KPI Drilldowns across every box
+    for box_key in (
+        "TOTAL_IDENTITIES_INSIDE",
+        "OUTSIDE_WORKERS_INSIDE",
+        "ACTIVE_VISITORS_INSIDE",
+        "VEHICLES_INSIDE",
+        "LIVING_IN_ALL",
+        "LIVING_IN_OUTSIDE",
+        "OPEN_ALERTS",
+    ):
+        dd_resp = await client.get(
+            "/api/v1/command/kpi-drilldown",
+            headers=admin_hdrs,
+            params={"box_key": box_key},
+        )
+        assert dd_resp.status_code == 200, f"{box_key}: {dd_resp.text}"
+
+    # Manual Living-In check-in
+    man_in = await client.post(
+        f"/api/v1/command/living-in/{living_in_person['id']}/manual-presence",
+        headers=sentry_hdrs,
+        json={"target_presence": PresenceState.INSIDE.value, "gate_id": "G2_MAIN"},
+    )
+    assert man_in.status_code == 200
+    assert man_in.json()["resulting_state"] == PresenceState.INSIDE.value
+
+    # Residency filters on identities + universal search
+    res_list = await client.get(
+        "/api/v1/identities",
+        headers=admin_hdrs,
+        params={"residency_type": ResidencyType.LIVING_IN_CPL_BELOW.value},
+    )
+    assert res_list.status_code == 200
+    assert [r["id"] for r in res_list.json()] == [living_in_person["id"]]
+
+    univ = await client.get(
+        "/api/v1/search",
+        headers=admin_hdrs,
+        params={
+            "residency_type": ResidencyType.INSTITUTIONAL_ENCLAVE.value,
+            "presence_state": PresenceState.INSIDE.value,
+        },
+    )
+    assert univ.status_code == 200
+    assert any(h["primary_code"] == "SGT-88210" for h in univ.json()["hits"])
+
+    # Offline PDF / DOCX / XLSX exports across Command and Universal Search
+    for export_fmt, magic in (("pdf", b"%PDF-1.4"), ("docx", b"PK\x03\x04"), ("xlsx", b"PK\x03\x04")):
+        cmd_exp = await client.get(
+            "/api/v1/command/reports/export",
+            headers=admin_hdrs,
+            params={"kind": "living_in", "export_format": export_fmt},
+        )
+        assert cmd_exp.status_code == 200
+        assert cmd_exp.content.startswith(magic)
+
+        src_exp = await client.get(
+            "/api/v1/search/export",
+            headers=admin_hdrs,
+            params={"export_format": export_fmt},
+        )
+        assert src_exp.status_code == 200
+        assert src_exp.content.startswith(magic)
+
+    # Daily Visitor RFID Reset releases expired pass card #012 back to AVAILABLE
+    async with infra.session_factory() as session:
+        vp_row = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == UUID(vis_pass["id"])))
+        ).scalar_one()
+        vp_row.valid_until = datetime.now(UTC) - timedelta(minutes=5)
+        await session.commit()
+
+    reset_resp = await client.post("/api/v1/visitors/rfid-cards/daily-reset", headers=feeder_hdrs)
+    assert reset_resp.status_code == 200, reset_resp.text
+    assert 12 in reset_resp.json()["released_card_numbers"]
+
+    async with infra.session_factory() as session:
+        card12 = (
+            await session.execute(
+                select(RfidCardInventory).where(RfidCardInventory.card_number == 12)
+            )
+        ).scalar_one()
+        vp_after = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == UUID(vis_pass["id"])))
+        ).scalar_one()
+        assert card12.status is RfidCardStatus.AVAILABLE
+        assert card12.current_visitor_pass_id is None
+        assert vp_after.status is VisitorPassStatus.EXPIRED
+
+
+async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_adms(
+    walkthrough_env: tuple[httpx.AsyncClient, InfraManager],
+) -> None:
+    """Verify DATA_FEEDER defaults, Station Units, Pass Studio RBAC, Standby Super Admin & CLEAR LOG."""
+    client, infra = walkthrough_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    # 1. DATA_FEEDER default RBAC: blocked on Master/Contractor/30d Veteran, allowed on 1-day EX_SERVICEMAN
+    t_df1 = await _mint_ticket(client, admin_hdrs)
+    r_30d_esm = await client.post(
+        "/api/v1/identities",
+        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_df1},
+        json={
+            "enrollment_module": EnrollmentModule.SCHOOL_AND_VETERAN.value,
+            "category": StationCategory.EX_SERVICEMAN.value,
+            "full_name": "HAV MULTI DAY ESM",
+            "echs_or_ppo_no": "ECHS-30D-001",
+            "valid_from": today_ist.isoformat(),
+            "valid_until": (today_ist + timedelta(days=30)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert r_30d_esm.status_code == 403
+
+    r_1d_esm = await client.post(
+        "/api/v1/identities",
+        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_df1},
+        json={
+            "enrollment_module": EnrollmentModule.SCHOOL_AND_VETERAN.value,
+            "category": StationCategory.EX_SERVICEMAN.value,
+            "full_name": "HAV ONE DAY ESM",
+            "echs_or_ppo_no": "ECHS-1D-002",
+            "purpose_or_place": "ECHS Polyclinic",
+            "valid_from": today_ist.isoformat(),
+            "valid_until": today_ist.isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert r_1d_esm.status_code == 201, r_1d_esm.text
+    esm = r_1d_esm.json()
+
+    # DATA_FEEDER CAN update demographic fields via PATCH, but CANNOT extend validity
+    t_patch = await _mint_ticket(client, admin_hdrs)
+    r_patch_demo = await client.patch(
+        f"/api/v1/identities/{esm['id']}",
+        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_patch},
+        json={
+            "father_name": "SHYAM SINGH",
+            "gender": "MALE",
+            "height_cm": 174,
+            "eye_color": "Brown",
+            "hair_color": "Grey",
+            "visible_identification_mark": "Scar on forehead",
+            "gov_id_type": "AADHAAR",
+            "id_card_number_masked": "998877665544",
+        },
+    )
+    assert r_patch_demo.status_code == 200, r_patch_demo.text
+    assert r_patch_demo.json()["id_card_number_masked"] == "XXXX-XXXX-5544"
+    assert r_patch_demo.json()["height_cm"] == 174
+
+    t_ext = await _mint_ticket(client, admin_hdrs)
+    r_patch_val = await client.patch(
+        f"/api/v1/identities/{esm['id']}",
+        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": t_ext},
+        json={"valid_until": (today_ist + timedelta(days=60)).isoformat()},
+    )
+    assert r_patch_val.status_code == 403
+
+    # 2. Station Unit catalog list & add
+    units_before = await client.get("/api/v1/forms/units", headers=feeder_hdrs)
+    assert units_before.status_code == 200
+    assert len(units_before.json()) >= 1
+    add_unit = await client.post(
+        "/api/v1/forms/units",
+        headers=feeder_hdrs,
+        json={"unit_code": "61_SQN", "display_name": "61 Squadron", "parent_group": "FLYING"},
+    )
+    assert add_unit.status_code == 201, add_unit.text
+    assert add_unit.json()["unit_code"] == "61_SQN"
+
+    # 3. Pass Card Builder Studio: 7 built-in defaults, MASTER_ADMIN only mutations
+    tpl_list = await client.get("/api/v1/pass-cards/templates", headers=feeder_hdrs)
+    assert tpl_list.status_code == 200
+    assert len(tpl_list.json()) >= 7
+    custom_payload = {
+        "template_key": "SQN_CUSTOM_BLUE",
+        "title": "61 Sqn Special Slip",
+        "target_category": StationCategory.IAF_SERVING.value,
+        "layout_config": tpl_list.json()[0]["layout_config"],
+    }
+    assert (
+        await client.post("/api/v1/pass-cards/templates", headers=feeder_hdrs, json=custom_payload)
+    ).status_code == 403
+
+    r_create_card = await client.post(
+        "/api/v1/pass-cards/templates", headers=admin_hdrs, json=custom_payload
+    )
+    assert r_create_card.status_code == 201, r_create_card.text
+    r_upd_card = await client.put(
+        "/api/v1/pass-cards/templates/SQN_CUSTOM_BLUE",
+        headers=admin_hdrs,
+        json={"title": "61 Sqn Updated Pass"},
+    )
+    assert r_upd_card.status_code == 200
+    assert r_upd_card.json()["version_no"] == 2
+    assert (
+        await client.delete(
+            "/api/v1/pass-cards/templates/STATION_PERSONNEL_DEFAULT", headers=admin_hdrs
+        )
+    ).status_code == 409
+    assert (
+        await client.delete("/api/v1/pass-cards/templates/SQN_CUSTOM_BLUE", headers=admin_hdrs)
+    ).status_code == 200
+
+    # 4. Standby Device Super Admin (Pri=14, max 7 active, gate+desk sync, auto-revoke, CLEAR LOG)
+    t_off = await _mint_ticket(client, admin_hdrs)
+    off_resp = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_off},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "IAF-44010",
+            "rank_or_title": "Sqn Ldr",
+            "full_name": "SQN LDR RAO",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert off_resp.status_code == 201, off_resp.text
+    rao_identity = off_resp.json()
+
+    # Pass Section BIOPHOTO capture counts OUTSIDE active user as ACCEPTED_IN & serves decrypted photo
+    fake_png_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nFAKE_FACE_PHOTO_PAYLOAD").decode("ascii")
+    async with infra.session_factory() as session:
+        rao_db = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == UUID(rao_identity["id"]))
+            )
+        ).scalar_one()
+        rao_db.presence_state = PresenceState.OUTSIDE
+        await session.commit()
+
+    bio_push = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-001", "table": "BIOPHOTO", "Stamp": "20"},
+        content=f"BIOPHOTO PIN={rao_identity['device_pin']}\tNo=0\tIndex=0\tValid=1\tDuress=0\tType=9\tSize=30\tContent={fake_png_b64}\n",
+    )
+    assert bio_push.status_code == 200
+    photo_resp = await client.get(
+        f"/api/v1/biometrics/identities/{rao_identity['id']}/photo",
+        headers=feeder_hdrs,
+    )
+    assert photo_resp.status_code == 200
+    assert photo_resp.content.startswith(b"\x89PNG")
+
+    rao_after_bio = (
+        await client.get(f"/api/v1/identities/{rao_identity['id']}", headers=admin_hdrs)
+    ).json()
+    assert rao_after_bio["presence_state"] == PresenceState.INSIDE.value
+
+    # Create 7 Standby Device Super Admins -> 8th rejected with 409
+    standby_ops: list[dict[str, Any]] = []
+    for idx in range(1, 8):
+        op_resp = await client.post(
+            "/api/v1/operators",
+            headers=admin_hdrs,
+            json={
+                "service_no": f"STBY-{idx:02d}",
+                "rank": "Sgt",
+                "full_name": f"STANDBY ADMIN {idx}",
+                "role": SystemRole.PASS_AUTHORIZER.value,
+                "password": "StandbyPass!123",
+                "can_approve_passes": False,
+                "enroll_on_frt": True,
+                "is_device_super_admin": True,
+                "linked_identity_id": rao_identity["id"] if idx == 1 else None,
+                "device_admin_valid_until": (today_ist + timedelta(days=15)).isoformat(),
+            },
+        )
+        assert op_resp.status_code == 201, op_resp.text
+        standby_ops.append(op_resp.json())
+
+    r_8th = await client.post(
+        "/api/v1/operators",
+        headers=admin_hdrs,
+        json={
+            "service_no": "STBY-08",
+            "rank": "Sgt",
+            "full_name": "STANDBY ADMIN EIGHT",
+            "role": SystemRole.PASS_AUTHORIZER.value,
+            "password": "StandbyPass!123",
+            "can_approve_passes": False,
+            "enroll_on_frt": True,
+            "is_device_super_admin": True,
+            "device_admin_valid_until": (today_ist + timedelta(days=15)).isoformat(),
+        },
+    )
+    assert r_8th.status_code == 409
+
+    # Verify Pri=14 USERINFO queued for ESSL-SULUR-003 (gate), NOT dormant ESSL-SULUR-026
+    async with infra.session_factory() as session:
+        gate_cmds = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(DeviceCommandQueue.device_serial == "ESSL-SULUR-003")
+            )
+        ).all()
+        dormant_cmds = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(DeviceCommandQueue.device_serial == "ESSL-SULUR-026")
+            )
+        ).all()
+        assert len(gate_cmds) >= 7
+        assert dormant_cmds == []
+
+    # Standby Super Admin punch at Main Gate does NOT queue DELETE USERINFO, and enqueues CLEAR LOG
+    stby_pin = standby_ops[0]["device_pin"]
+    stby_punch = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-003", "table": "ATTLOG", "Stamp": "21"},
+        content=f"{stby_pin}\t{datetime.now(_IST_TZ):%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert stby_punch.status_code == 200
+    async with infra.session_factory() as session:
+        raw_admins = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-003",
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.RAW_ADMIN,
+                )
+            )
+        ).all()
+        assert len(raw_admins) >= 1
+
+    # Posting out linked identity auto-revokes linked Standby Device Super Admin & queues delete
+    t_post = await _mint_ticket(client, admin_hdrs)
+    post_out = await client.post(
+        f"/api/v1/lifecycle/identities/{rao_identity['id']}/status",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t_post},
+        json={"new_status": IdentityStatus.POSTED_OUT.value, "reason_note": "Transferred"},
+    )
+    assert post_out.status_code == 200, post_out.text
+    async with infra.session_factory() as session:
+        stby1_row = (
+            await session.execute(
+                select(SystemOperator).where(SystemOperator.id == UUID(standby_ops[0]["id"]))
+            )
+        ).scalar_one()
+        del_cmds = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-003",
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.USERINFO_DELETE,
+                    DeviceCommandQueue.status == DeviceCommandStatus.PENDING,
+                )
+            )
+        ).all()
+        assert stby1_row.is_device_super_admin is False
+        assert len(del_cmds) >= 1
+
+
+def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
+    """Verify full Alembic 0001..0016 upgrade, Base.metadata schema parity & clean 0016 downgrade."""
+    from alembic.migration import MigrationContext
+    from alembic.operations import Operations
+
+    versions_dir = Path(__file__).resolve().parents[2] / "alembic" / "versions"
+    filenames = (
+        "0001_vault_devices_logs_audit.py",
+        "0002_identities_hierarchy_and_permissions.py",
+        "0003_lifecycle_reasons_and_qr_version.py",
+        "0004_biometrics_visitors_rfid_ba.py",
+        "0005_vehicles_documents_and_anpr_logs.py",
+        "0006_adms_command_queue.py",
+        "0007_security_watchdog_alerts.py",
+        "0008_dynamic_policies_capabilities_and_rules.py",
+        "0009_workstation_nodes_and_edge_sync.py",
+        "0010_ha_backups_and_standby_telemetry.py",
+        "0011_remap_g1_pass_section_verifier_and_docs.py",
+        "0012_software_releases_and_rollouts.py",
+        "0013_device_mac_onboarding_and_workstation_roles.py",
+        "0014_dynamic_form_templates_and_attachments.py",
+        "0015_validity_24h_times.py",
+        "0016_walkthrough_features_and_pass_studio.py",
+    )
+    modules: list[Any] = []
+    for idx, fname in enumerate(filenames, start=1):
+        spec = importlib.util.spec_from_file_location(f"m{idx:04d}_wt", versions_dir / fname)
+        assert spec is not None and spec.loader is not None
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        modules.append(mod)
+
+    engine = create_engine(f"sqlite:///{(tmp_path / 'alembic_0016.db').as_posix()}")
+    try:
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                for mod in modules:
+                    mod.upgrade()
+
+        insp = inspect(engine)
+        tables = set(insp.get_table_names())
+        assert set(Base.metadata.tables.keys()).issubset(tables)
+        assert {"pass_card_templates", "station_unit_catalog"}.issubset(tables)
+        assert {"father_name", "pv_reference_date", "leave_reason"}.issubset(
+            {c["name"] for c in insp.get_columns("identities")}
+        )
+        assert {"is_device_super_admin", "linked_identity_id", "device_admin_valid_until"}.issubset(
+            {c["name"] for c in insp.get_columns("system_operators")}
+        )
+
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                modules[-1].downgrade()
+        tables_down = set(inspect(engine).get_table_names())
+        assert "pass_card_templates" not in tables_down
+        assert "station_unit_catalog" not in tables_down
+
+        with engine.begin() as conn:
+            ctx = MigrationContext.configure(conn)
+            with Operations.context(ctx):
+                modules[-1].upgrade()
+        assert {"pass_card_templates", "station_unit_catalog"}.issubset(
+            set(inspect(engine).get_table_names())
+        )
+    finally:
+        engine.dispose()

@@ -31,9 +31,14 @@ import {
 } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatValidityWindow24h } from "../api/client";
+import {
+  apiRequest,
+  createStationUnit,
+  formatValidityWindow24h,
+  listStationUnits,
+} from "../api/client";
+import { Time24Input } from "../components/Time24Input";
 import {
   STATION_GATES,
   type ApproverStampRecord,
@@ -53,6 +58,7 @@ import {
   type SponsorType,
   type StationCategory,
   type StationPolicyPayload,
+  type StationUnitResponse,
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
@@ -169,11 +175,16 @@ const MODULE_CATEGORIES: Record<EnrollmentModule, StationCategory[]> = {
     "DSC_PERSONNEL",
   ],
   DEPENDENT_FAMILY: ["FAMILY_DEPENDENT"],
-  DOMESTIC_AND_GUEST: ["DOMESTIC_SERVANT", "QUARTER_GUEST"],
+  DOMESTIC_AND_GUEST: [
+    "DOMESTIC_SERVANT",
+    "DOMESTIC_SERVANT_FAMILY_GUEST",
+    "QUARTER_GUEST",
+  ],
   CONTRACTOR_INSTITUTIONAL: [
     "MES_WORKER",
     "PARTNER_AGENCY",
     "COMMERCIAL_SHOP_MESS",
+    "SERVICE_VISITOR",
   ],
   SCHOOL_AND_VETERAN: ["SCHOOL_GUARDIAN_STUDENT", "EX_SERVICEMAN"],
 };
@@ -281,8 +292,23 @@ export function EnrollmentAndQrRenewTab({
   const [quarterOrAddress, setQuarterOrAddress] = useState("");
   const [phone, setPhone] = useState("");
   const [rfidCardNo, setRfidCardNo] = useState("");
-  const [govIdVerifiedOffline, setGovIdVerifiedOffline] = useState(true);
-  const [govIdType, setGovIdType] = useState("Station ID / Offline Verification");
+  const [govIdVerifiedOffline, setGovIdVerifiedOffline] = useState(false);
+  const [govIdType, setGovIdType] = useState("Official ID Card");
+  const [idCardNumber, setIdCardNumber] = useState("");
+  const [fatherName, setFatherName] = useState("");
+  const [gender, setGender] = useState("");
+  const [dateOfBirth, setDateOfBirth] = useState("");
+  const [heightCm, setHeightCm] = useState("");
+  const [eyeColor, setEyeColor] = useState("");
+  const [hairColor, setHairColor] = useState("");
+  const [visibleIdentificationMark, setVisibleIdentificationMark] = useState("");
+  const [workType, setWorkType] = useState("");
+  const [workPlace, setWorkPlace] = useState("");
+  const [purposeOrPlace, setPurposeOrPlace] = useState("");
+  const [stationUnits, setStationUnits] = useState<StationUnitResponse[]>([]);
+  const [addingUnitOpen, setAddingUnitOpen] = useState(false);
+  const [newUnitCode, setNewUnitCode] = useState("");
+  const [newUnitName, setNewUnitName] = useState("");
   const [validFrom, setValidFrom] = useState<string>(() => todayIso());
   const [validFromTime, setValidFromTime] = useState<string>("00:00");
   const [validUntil, setValidUntil] = useState<string>(() => addDaysIso(1827));
@@ -303,6 +329,7 @@ export function EnrollmentAndQrRenewTab({
 
   const [pvStatus, setPvStatus] = useState<PoliceVerificationStatus>("VERIFIED");
   const [pvReferenceNo, setPvReferenceNo] = useState("");
+  const [pvReferenceDate, setPvReferenceDate] = useState("");
   const [pvValidUntil, setPvValidUntil] = useState<string>(() => addDaysIso(365));
   const [orgPrefix, setOrgPrefix] = useState("");
   const [contractorMode, setContractorMode] = useState<
@@ -438,14 +465,18 @@ export function EnrollmentAndQrRenewTab({
 
   const loadReferenceData = useCallback(async () => {
     try {
-      const [wins, devs] = await Promise.all([
+      const [wins, devs, units] = await Promise.all([
         apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", { token }).catch(
           () => []
         ),
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
+        listStationUnits(token).catch(() => []),
       ]);
       setWindows(wins);
       setDevices(devs);
+      if (Array.isArray(units)) {
+        setStationUnits(units);
+      }
       const firstDesk =
         devs.find(
           (d) =>
@@ -578,14 +609,73 @@ export function EnrollmentAndQrRenewTab({
 
   function handleSelectCategory(nextCat: StationCategory) {
     setCategory(nextCat);
-    const days =
-      activePolicy?.max_validity_days_by_category?.[nextCat] ??
-      ENROLLMENT_MODULE_META[module].defaultValidityDays;
-    setValidUntil(addDaysIso(days));
-    if (nextCat === "QUARTER_GUEST") {
-      setRelationshipLabel("QUARTER_GUEST");
+    const defaultDays =
+      nextCat === "EX_SERVICEMAN" || nextCat === "SERVICE_VISITOR"
+        ? 1
+        : activePolicy?.max_validity_days_by_category?.[nextCat] ??
+          ENROLLMENT_MODULE_META[module].defaultValidityDays;
+    setValidUntil(addDaysIso(defaultDays));
+    if (nextCat === "QUARTER_GUEST" || nextCat === "DOMESTIC_SERVANT_FAMILY_GUEST") {
+      setRelationshipLabel(nextCat === "QUARTER_GUEST" ? "QUARTER_GUEST" : "DOMESTIC_FAMILY_GUEST");
     } else if (nextCat === "DOMESTIC_SERVANT") {
       setRelationshipLabel("DOMESTIC_HELPER");
+    } else if (nextCat === "SERVICE_VISITOR") {
+      setRelationshipLabel("SERVICE_VISITOR");
+    }
+  }
+
+  function handleResetAfterPassCreated() {
+    setLastCreatedIdentity(null);
+    setFullName("");
+    setServiceNo("");
+    setRankOrTitle("");
+    setUnitOrOrg("");
+    setTradeOrBranch("");
+    setQuarterOrAddress("");
+    setPhone("");
+    setRfidCardNo("");
+    setGovIdVerifiedOffline(false);
+    setIdCardNumber("");
+    setFatherName("");
+    setGender("");
+    setDateOfBirth("");
+    setHeightCm("");
+    setEyeColor("");
+    setHairColor("");
+    setVisibleIdentificationMark("");
+    setWorkType("");
+    setWorkPlace("");
+    setPurposeOrPlace("");
+    setPvReferenceNo("");
+    setPvReferenceDate("");
+    setSponsorId("");
+    setSelectedSponsor(null);
+    setContractorParentId("");
+    setSelectedContractorParent(null);
+    setStagedDocs([]);
+    setAttachedVehicles([]);
+    setAttachVehiclesEnabled(false);
+    setWizardStep(0);
+  }
+
+  async function handleAddStationUnit() {
+    if (!newUnitCode.trim() || !newUnitName.trim()) {
+      setErrorMsg("Enter both Unit Code and Display Name to add a station unit.");
+      return;
+    }
+    try {
+      const created = await createStationUnit(
+        { unit_code: newUnitCode.trim(), display_name: newUnitName.trim() },
+        token
+      );
+      setStationUnits((prev) => [...prev, created]);
+      setUnitOrOrg(created.display_name);
+      setAddingUnitOpen(false);
+      setNewUnitCode("");
+      setNewUnitName("");
+      setStatusMsg(`Added Station Unit "${created.display_name}".`);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to add station unit"));
     }
   }
 
@@ -762,6 +852,17 @@ export function EnrollmentAndQrRenewTab({
       residency_type: residencyType,
       quarter_or_address: quarterOrAddress.trim() || null,
       phone: phone.trim() || null,
+      father_name: fatherName.trim() || null,
+      gender: gender.trim() || null,
+      id_card_number_masked: idCardNumber.trim() || null,
+      date_of_birth: dateOfBirth.trim() || null,
+      height_cm: heightCm.trim() ? Number(heightCm) : null,
+      eye_color: eyeColor.trim() || null,
+      hair_color: hairColor.trim() || null,
+      visible_identification_mark: visibleIdentificationMark.trim() || null,
+      work_type: workType.trim() || null,
+      work_place: workPlace.trim() || null,
+      purpose_or_place: purposeOrPlace.trim() || null,
       rfid_card_no: rfidCardNo.trim() || null,
       gov_id_verified_offline: govIdVerifiedOffline,
       gov_id_type: govIdType.trim() || null,
@@ -819,6 +920,7 @@ export function EnrollmentAndQrRenewTab({
         service_or_emp_no: serviceNo.trim() || null,
         pv_status: pvStatus,
         pv_reference_no: pvReferenceNo.trim() || null,
+        pv_reference_date: pvReferenceDate.trim() || null,
         pv_valid_until: pvStatus === "NOT_REQUIRED" ? null : pvValidUntil || null,
         sponsors: [
           {
@@ -854,6 +956,7 @@ export function EnrollmentAndQrRenewTab({
             : "CONTRACT_WORKER"),
         pv_status: pvStatus,
         pv_reference_no: pvReferenceNo.trim() || null,
+        pv_reference_date: pvReferenceDate.trim() || null,
         pv_valid_until: pvStatus === "NOT_REQUIRED" ? null : pvValidUntil || null,
       };
     }
@@ -1077,6 +1180,14 @@ export function EnrollmentAndQrRenewTab({
 
       {workspaceMode === "WIZARD" && (
         <VStack gap={3}>
+          {me.role === "DATA_FEEDER" && (
+            <Banner
+              status="info"
+              collapsible={false}
+              title="Data Feeder Mode (1-Day Ex-Serviceman & Demographic Prep)"
+              description="As DATA_FEEDER, you can enroll 1-day Ex-Serviceman passes (MI Room / Canteen / ECHS), edit demographic fields, and issue visitor passes. Permanent, Dependent, Domestic, Contractor & KV School enrollments require PASS_AUTHORIZER or MASTER_ADMIN."
+            />
+          )}
           <Card padding={4}>
             <Stepper
               activeStep={wizardStep}
@@ -1555,6 +1666,18 @@ export function EnrollmentAndQrRenewTab({
                         value={fullName}
                         onChange={setFullName}
                       />
+                      <Selector
+                        placement="below"
+                        label="Gender"
+                        hasClear
+                        value={gender || null}
+                        onChange={(v) => setGender(v ?? "")}
+                        options={[
+                          { value: "Male", label: "Male" },
+                          { value: "Female", label: "Female" },
+                          { value: "Other", label: "Other" },
+                        ]}
+                      />
                       <SchemaAdaptableField
                         schema={activeSchema}
                         fieldKey="quarter_or_address"
@@ -1580,10 +1703,8 @@ export function EnrollmentAndQrRenewTab({
                         presentation="native"
                         isRequired
                       />
-                      <TimeInput
+                      <Time24Input
                         label="From Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
                         value={toIsoTimeString(validFromTime, "00:00")}
                         onChange={(v) => setValidFromTime(v ?? "00:00")}
                         isRequired
@@ -1600,50 +1721,95 @@ export function EnrollmentAndQrRenewTab({
                         presentation="native"
                         isRequired
                       />
-                      <TimeInput
+                      <Time24Input
                         label="Until Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
                         value={toIsoTimeString(validUntilTime, "23:59")}
                         onChange={(v) => setValidUntilTime(v ?? "23:59")}
                         isRequired
                       />
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="rfid_card_no"
-                        fallbackLabel="Assigned RFID Token (if any)"
-                        fallbackPlaceholder="Card serial"
-                        value={rfidCardNo}
-                        onChange={setRfidCardNo}
-                      />
                     </Grid>
                   ) : (
-                    <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                      {module !== "DEPENDENT_FAMILY" && (
-                        <Selector
-                          placement="below"
-                          label={getBuiltinFieldLabel(
-                            activeSchema,
-                            "category",
-                            "Station Category"
-                          )}
-                          value={category}
-                          onChange={(v) => handleSelectCategory(v as StationCategory)}
-                          options={MODULE_CATEGORIES[module].map((cat) => ({
-                            label: humanCategoryLabel(cat),
-                            value: cat,
-                          }))}
+                    <>
+                      <Card padding={3} variant="muted">
+                        <VStack gap={2}>
+                          <Grid columns={{ minWidth: 220, max: 3 }} gap={2}>
+                            {isBuiltinFieldVisible(
+                              activeSchema,
+                              "gov_id_verified_offline",
+                              true
+                            ) && (
+                              <Switch
+                                label={getBuiltinFieldLabel(
+                                  activeSchema,
+                                  "gov_id_verified_offline",
+                                  "Offline Govt / Service ID Visually Checked"
+                                )}
+                                value={govIdVerifiedOffline}
+                                onChange={setGovIdVerifiedOffline}
+                              />
+                            )}
+                            <Selector
+                              placement="below"
+                              label="Checked Document Label"
+                              value={govIdType || "Official ID Card"}
+                              onChange={(v) => setGovIdType(v || "Official ID Card")}
+                              options={[
+                                { value: "Official ID Card", label: "Official ID Card" },
+                                {
+                                  value: "Aadhaar Card",
+                                  label: "Aadhaar Card (Masked Last 4 Stored)",
+                                },
+                                {
+                                  value: "PAN / Driving Licence",
+                                  label: "PAN / Driving Licence",
+                                },
+                                {
+                                  value: "Service / ECHS Card",
+                                  label: "Service / ECHS Card",
+                                },
+                                {
+                                  value: "Passport / Voter ID",
+                                  label: "Passport / Voter ID",
+                                },
+                                { value: "Other Document", label: "Other Document" },
+                              ]}
+                            />
+                            <TextInput
+                              label="Govt ID / Aadhaar No (Aadhaar auto-masked)"
+                              value={idCardNumber}
+                              onChange={setIdCardNumber}
+                              isOptional
+                              placeholder="12-digit Aadhaar stores last 4 digits only"
+                            />
+                          </Grid>
+                        </VStack>
+                      </Card>
+                      <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
+                        {module !== "DEPENDENT_FAMILY" && (
+                          <Selector
+                            placement="below"
+                            label={getBuiltinFieldLabel(
+                              activeSchema,
+                              "category",
+                              "Station Category"
+                            )}
+                            value={category}
+                            onChange={(v) => handleSelectCategory(v as StationCategory)}
+                            options={MODULE_CATEGORIES[module].map((cat) => ({
+                              label: humanCategoryLabel(cat),
+                              value: cat,
+                            }))}
+                          />
+                        )}
+                        <SchemaAdaptableField
+                          schema={activeSchema}
+                          fieldKey="full_name"
+                          fallbackLabel="Full Legal Name"
+                          fallbackPlaceholder="As verified on offline ID / service record"
+                          fallbackRequired
+                          value={fullName}
+                          onChange={setFullName}
                         />
-                      )}
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="full_name"
-                        fallbackLabel="Full Legal Name"
-                        fallbackPlaceholder="As verified on offline ID / service record"
-                        fallbackRequired
-                        value={fullName}
-                        onChange={setFullName}
-                      />
                       {module === "CONTRACTOR_INSTITUTIONAL" ? (
                         <Card padding={2} variant="blue">
                           <VStack gap={0.5}>
@@ -1689,137 +1855,273 @@ export function EnrollmentAndQrRenewTab({
                           />
                         )
                       )}
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="rank_or_title"
-                        fallbackLabel="Rank or Role Title"
-                        fallbackPlaceholder="e.g., Sqn Ldr, PGT, Section Officer"
-                        value={rankOrTitle}
-                        onChange={setRankOrTitle}
-                      />
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="unit_or_org"
-                        fallbackLabel="Unit / Squadron / Organization"
-                        fallbackPlaceholder="e.g., 43 WING OPS, MES SULUR"
-                        value={unitOrOrg}
-                        onChange={setUnitOrOrg}
-                      />
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="trade_or_branch"
-                        fallbackLabel="Trade / Branch / Skill"
-                        fallbackPlaceholder="e.g., F(P), Electrician, Admin"
-                        value={tradeOrBranch}
-                        onChange={setTradeOrBranch}
-                      />
-                      {isBuiltinFieldVisible(activeSchema, "residency_type", true) && (
+                        {module !== "CONTRACTOR_INSTITUTIONAL" && (
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="rank_or_title"
+                            fallbackLabel="Rank or Role Title"
+                            fallbackPlaceholder="e.g., Sqn Ldr, PGT, Section Officer"
+                            value={rankOrTitle}
+                            onChange={setRankOrTitle}
+                          />
+                        )}
+                        <VStack gap={1}>
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="unit_or_org"
+                            fallbackLabel={
+                              module === "CONTRACTOR_INSTITUTIONAL"
+                                ? "Firm / Contractor Organization"
+                                : "Unit / Squadron / Organization"
+                            }
+                            fallbackPlaceholder="e.g., 43 WING OPS, MES SULUR"
+                            value={unitOrOrg}
+                            onChange={setUnitOrOrg}
+                          />
+                          {stationUnits.length > 0 && (
+                            <HStack gap={1} vAlign="end">
+                              <Selector
+                                placement="below"
+                                label="Quick Pick Station Unit"
+                                isLabelHidden
+                                size="sm"
+                                hasClear
+                                placeholder="Choose saved unit..."
+                                value={
+                                  stationUnits.some((u) => u.display_name === unitOrOrg)
+                                    ? unitOrOrg
+                                    : null
+                                }
+                                onChange={(v) => v && setUnitOrOrg(v)}
+                                options={stationUnits.map((u) => ({
+                                  value: u.display_name,
+                                  label: `${u.unit_code} — ${u.display_name}`,
+                                }))}
+                              />
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                label={addingUnitOpen ? "Cancel" : "+ Add Unit"}
+                                onClick={() => setAddingUnitOpen((prev) => !prev)}
+                              />
+                            </HStack>
+                          )}
+                          {addingUnitOpen && (
+                            <HStack gap={1} vAlign="end">
+                              <TextInput
+                                label="New Unit Code"
+                                isLabelHidden
+                                size="sm"
+                                placeholder="Code (e.g., 408-AF)"
+                                value={newUnitCode}
+                                onChange={setNewUnitCode}
+                              />
+                              <TextInput
+                                label="New Unit Name"
+                                isLabelHidden
+                                size="sm"
+                                placeholder="Full Unit Name"
+                                value={newUnitName}
+                                onChange={setNewUnitName}
+                              />
+                              <Button
+                                size="sm"
+                                variant="primary"
+                                label="Save"
+                                onClick={() => void handleAddStationUnit()}
+                              />
+                            </HStack>
+                          )}
+                        </VStack>
+                        {module !== "CONTRACTOR_INSTITUTIONAL" && (
+                          <SchemaAdaptableField
+                            schema={activeSchema}
+                            fieldKey="trade_or_branch"
+                            fallbackLabel="Trade / Branch"
+                            fallbackPlaceholder="e.g., F(P), Electrician, Admin"
+                            value={tradeOrBranch}
+                            onChange={setTradeOrBranch}
+                          />
+                        )}
+                        {module !== "CONTRACTOR_INSTITUTIONAL" &&
+                          isBuiltinFieldVisible(activeSchema, "residency_type", true) && (
+                            <Selector
+                              placement="below"
+                              label={getBuiltinFieldLabel(
+                                activeSchema,
+                                "residency_type",
+                                "Residency Classification"
+                              )}
+                              value={residencyType}
+                              onChange={(v) => setResidencyType(v as ResidencyType)}
+                              options={(
+                                Object.keys(RESIDENCY_LABELS) as ResidencyType[]
+                              ).map((rt) => ({
+                                label: RESIDENCY_LABELS[rt],
+                                value: rt,
+                              }))}
+                            />
+                          )}
+                        <SchemaAdaptableField
+                          schema={activeSchema}
+                          fieldKey="quarter_or_address"
+                          fallbackLabel={
+                            module === "DEPENDENT_FAMILY" ||
+                            module === "CONTRACTOR_INSTITUTIONAL"
+                              ? "Permanent Address / Local Residence"
+                              : "Quarter No or Local Locality"
+                          }
+                          fallbackPlaceholder="e.g., Qtr 14-B or Sulur Town"
+                          value={quarterOrAddress}
+                          onChange={setQuarterOrAddress}
+                        />
+                        <SchemaAdaptableField
+                          schema={activeSchema}
+                          fieldKey="phone"
+                          fallbackLabel="Contact Phone"
+                          fallbackPlaceholder="10-digit station/mobile number"
+                          value={phone}
+                          onChange={setPhone}
+                        />
                         <Selector
                           placement="below"
+                          label="Gender"
+                          hasClear
+                          value={gender || null}
+                          onChange={(v) => setGender(v ?? "")}
+                          options={[
+                            { value: "Male", label: "Male" },
+                            { value: "Female", label: "Female" },
+                            { value: "Other", label: "Other" },
+                          ]}
+                        />
+                        {(module === "DOMESTIC_AND_GUEST" ||
+                          module === "CONTRACTOR_INSTITUTIONAL") && (
+                          <TextInput
+                            label="Father / Husband Name"
+                            value={fatherName}
+                            onChange={setFatherName}
+                            isOptional
+                            placeholder="Father or spouse name"
+                          />
+                        )}
+                        {module === "DOMESTIC_AND_GUEST" &&
+                          category === "DOMESTIC_SERVANT" && (
+                            <>
+                              <DateInput
+                                label="Date of Birth"
+                                format="system_date"
+                                presentation="native"
+                                value={
+                                  dateOfBirth
+                                    ? toIsoDateString(dateOfBirth)
+                                    : undefined
+                                }
+                                onChange={(v) => setDateOfBirth(v ?? "")}
+                                hasClear
+                                isOptional
+                              />
+                              <TextInput
+                                label="Height (cm)"
+                                value={heightCm}
+                                onChange={setHeightCm}
+                                isOptional
+                                placeholder="e.g., 168"
+                              />
+                              <TextInput
+                                label="Color of Eye"
+                                value={eyeColor}
+                                onChange={setEyeColor}
+                                isOptional
+                                placeholder="e.g., Dark Brown"
+                              />
+                              <TextInput
+                                label="Color of Hair"
+                                value={hairColor}
+                                onChange={setHairColor}
+                                isOptional
+                                placeholder="e.g., Black"
+                              />
+                              <TextInput
+                                label="Visible Identification Mark"
+                                value={visibleIdentificationMark}
+                                onChange={setVisibleIdentificationMark}
+                                isOptional
+                                placeholder="e.g., Mole on left cheek"
+                              />
+                            </>
+                          )}
+                        {module === "CONTRACTOR_INSTITUTIONAL" && (
+                          <>
+                            <TextInput
+                              label="Type of Work / Occupation"
+                              value={workType}
+                              onChange={setWorkType}
+                              isOptional
+                              placeholder="e.g., Mason, Electrician, Catering"
+                            />
+                            <TextInput
+                              label="Place of Work"
+                              value={workPlace}
+                              onChange={setWorkPlace}
+                              isOptional
+                              placeholder="e.g., Hangar-2 / Domestic SMQ"
+                            />
+                          </>
+                        )}
+                        {(category === "EX_SERVICEMAN" ||
+                          category === "SERVICE_VISITOR") && (
+                          <TextInput
+                            label="Purpose / Facility (MI Room, Canteen, ECHS, Office)"
+                            value={purposeOrPlace}
+                            onChange={setPurposeOrPlace}
+                            isOptional
+                            placeholder="e.g., MI Room / ECHS / CSD Canteen"
+                          />
+                        )}
+                        <DateInput
                           label={getBuiltinFieldLabel(
                             activeSchema,
-                            "residency_type",
-                            "Residency Classification"
+                            "valid_from",
+                            "Valid From"
                           )}
-                          value={residencyType}
-                          onChange={(v) => setResidencyType(v as ResidencyType)}
-                          options={(Object.keys(RESIDENCY_LABELS) as ResidencyType[]).map(
-                            (rt) => ({
-                              label: RESIDENCY_LABELS[rt],
-                              value: rt,
-                            })
-                          )}
+                          value={toIsoDateString(validFrom)}
+                          onChange={(v) => v && setValidFrom(v)}
+                          format="system_date"
+                          presentation="native"
+                          isRequired
                         />
-                      )}
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="quarter_or_address"
-                        fallbackLabel={
-                          module === "DEPENDENT_FAMILY"
-                            ? "Permanent Address / Station Quarter"
-                            : "Quarter No or Local Locality"
-                        }
-                        fallbackPlaceholder="e.g., Qtr 14-B or Sulur Town"
-                        value={quarterOrAddress}
-                        onChange={setQuarterOrAddress}
-                      />
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="phone"
-                        fallbackLabel="Contact Phone"
-                        fallbackPlaceholder="10-digit station/mobile number"
-                        value={phone}
-                        onChange={setPhone}
-                      />
-                      <DateInput
-                        label={getBuiltinFieldLabel(activeSchema, "valid_from", "Valid From")}
-                        value={toIsoDateString(validFrom)}
-                        onChange={(v) => v && setValidFrom(v)}
-                        format="system_date"
-                        presentation="native"
-                        isRequired
-                      />
-                      <TimeInput
-                        label="From Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
-                        value={toIsoTimeString(validFromTime, "00:00")}
-                        onChange={(v) => setValidFromTime(v ?? "00:00")}
-                        isRequired
-                      />
-                      <DateInput
-                        label={getBuiltinFieldLabel(
-                          activeSchema,
-                          "valid_until",
-                          "Valid Until (Auto-calculated from Policy)"
-                        )}
-                        value={toIsoDateString(validUntil)}
-                        onChange={(v) => v && setValidUntil(v)}
-                        format="system_date"
-                        presentation="native"
-                        isRequired
-                      />
-                      <TimeInput
-                        label="Until Time (24H)"
-                        hourFormat="24h"
-                        presentation="native"
-                        value={toIsoTimeString(validUntilTime, "23:59")}
-                        onChange={(v) => setValidUntilTime(v ?? "23:59")}
-                        isRequired
-                      />
-                      <SchemaAdaptableField
-                        schema={activeSchema}
-                        fieldKey="rfid_card_no"
-                        fallbackLabel="Assigned RFID Token (if any)"
-                        fallbackPlaceholder="Card serial"
-                        value={rfidCardNo}
-                        onChange={setRfidCardNo}
-                      />
-                    </Grid>
+                        <Time24Input
+                          label="From Time (24H)"
+                          value={toIsoTimeString(validFromTime, "00:00")}
+                          onChange={(v) => setValidFromTime(v ?? "00:00")}
+                          isRequired
+                        />
+                        <DateInput
+                          label={getBuiltinFieldLabel(
+                            activeSchema,
+                            "valid_until",
+                            "Valid Until (Auto-calculated from Policy)"
+                          )}
+                          value={toIsoDateString(validUntil)}
+                          onChange={(v) => v && setValidUntil(v)}
+                          format="system_date"
+                          presentation="native"
+                          isRequired
+                        />
+                        <Time24Input
+                          label="Until Time (24H)"
+                          value={toIsoTimeString(validUntilTime, "23:59")}
+                          onChange={(v) => setValidUntilTime(v ?? "23:59")}
+                          isRequired
+                        />
+                      </Grid>
+                    </>
                   )}
 
                   <Divider />
 
                   <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                    {isBuiltinFieldVisible(activeSchema, "gov_id_verified_offline", true) && (
-                      <Switch
-                        label={getBuiltinFieldLabel(
-                          activeSchema,
-                          "gov_id_verified_offline",
-                          "Offline Govt / Service ID Visually Checked"
-                        )}
-                        value={govIdVerifiedOffline}
-                        onChange={setGovIdVerifiedOffline}
-                      />
-                    )}
-                    <SchemaAdaptableField
-                      schema={activeSchema}
-                      fieldKey="gov_id_type"
-                      fallbackLabel="Checked Document Label"
-                      fallbackPlaceholder="e.g., Voter Card / Station ID"
-                      value={govIdType}
-                      onChange={setGovIdType}
-                    />
                     {(module === "DOMESTIC_AND_GUEST" ||
                       module === "CONTRACTOR_INSTITUTIONAL") && (
                       <>
@@ -1832,9 +2134,13 @@ export function EnrollmentAndQrRenewTab({
                               "Police Verification (PV) Status"
                             )}
                             value={pvStatus}
-                            onChange={(v) => setPvStatus(v as PoliceVerificationStatus)}
+                            onChange={(v) =>
+                              setPvStatus(v as PoliceVerificationStatus)
+                            }
                             options={(
-                              Object.keys(PV_STATUS_LABELS) as PoliceVerificationStatus[]
+                              Object.keys(
+                                PV_STATUS_LABELS
+                              ) as PoliceVerificationStatus[]
                             ).map((k) => ({
                               label: PV_STATUS_LABELS[k],
                               value: k,
@@ -1848,6 +2154,19 @@ export function EnrollmentAndQrRenewTab({
                           fallbackPlaceholder="e.g., CBE-PV-2026-102"
                           value={pvReferenceNo}
                           onChange={setPvReferenceNo}
+                        />
+                        <DateInput
+                          label="PV Reference Date"
+                          value={
+                            pvReferenceDate
+                              ? toIsoDateString(pvReferenceDate)
+                              : undefined
+                          }
+                          onChange={(v) => setPvReferenceDate(v ?? "")}
+                          format="system_date"
+                          presentation="native"
+                          hasClear
+                          isDisabled={pvStatus === "NOT_REQUIRED"}
                         />
                         {isBuiltinFieldVisible(activeSchema, "pv_valid_until", true) && (
                           <DateInput
@@ -2342,13 +2661,21 @@ export function EnrollmentAndQrRenewTab({
                       </HStack>
                     </VStack>
                   ) : (
-                    <Grid columns={{ minWidth: 280, max: 2 }} gap={3}>
+                    <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
                       <Selector
                         placement="below"
                         label="Pass Gate FRT Terminal (for immediate capture)"
                         value={selectedDeskSerial}
                         onChange={setSelectedDeskSerial}
                         options={deskOptions}
+                      />
+                      <SchemaAdaptableField
+                        schema={activeSchema}
+                        fieldKey="rfid_card_no"
+                        fallbackLabel="Assigned RFID Token (Tap / Scan Serial)"
+                        fallbackPlaceholder="Tap RFID card on reader or enter serial..."
+                        value={rfidCardNo}
+                        onChange={setRfidCardNo}
                       />
                       <VStack gap={1} hAlign="start" vAlign="end">
                         <Text type="supporting" color="secondary">
@@ -2452,6 +2779,12 @@ export function EnrollmentAndQrRenewTab({
                             }
                           />
                         )}
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label="Close & Start New Pass"
+                          onClick={handleResetAfterPassCreated}
+                        />
                       </HStack>
                     </HStack>
 
@@ -2567,10 +2900,8 @@ export function EnrollmentAndQrRenewTab({
                     presentation="native"
                     isRequired
                   />
-                  <TimeInput
+                  <Time24Input
                     label="New Expiry Time (24H)"
-                    hourFormat="24h"
-                    presentation="native"
                     value={toIsoTimeString(batchNewValidUntilTime, "23:59")}
                     onChange={(v) => setBatchNewValidUntilTime(v ?? "23:59")}
                     isRequired

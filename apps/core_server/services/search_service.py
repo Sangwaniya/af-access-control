@@ -22,6 +22,7 @@ from shared_contracts.enums import (
     BreathalyzerResult,
     FormTargetScope,
     IdentityStatus,
+    PresenceState,
     SystemRole,
     UniversalSearchCategory,
     VehicleStatus,
@@ -235,6 +236,9 @@ class SearchService:
         template_key: str | None = None,
         field_key: str | None = None,
         field_value: str | None = None,
+        unit_or_org: str | None = None,
+        residency_type: str | None = None,
+        presence_state: PresenceState | None = None,
         limit: int = 80,
     ) -> UniversalSearchResponse:
         """Search across passes, vehicles, visitors, forms/fields, BA, devices & admin logs."""
@@ -244,6 +248,11 @@ class SearchService:
         )
         cleaned_field = field_key.strip() if field_key and field_key.strip() else None
         cleaned_fval = field_value.strip() if field_value and field_value.strip() else None
+        cleaned_unit = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
+        cleaned_residency = (
+            residency_type.strip().upper() if residency_type and residency_type.strip() else None
+        )
+        has_roster_filters = bool(cleaned_unit or cleaned_residency or presence_state is not None)
         tokens = [tok for tok in cleaned_query.lower().split() if tok]
 
         templates = await self._form_service.list_templates(session, active_only=False)
@@ -269,15 +278,16 @@ class SearchService:
         hits_all: list[UniversalSearchHit] = []
 
         # 1. Dynamic Form Templates & Individual Form Fields
-        tpl_hits, field_hits = self._search_forms_and_fields(
-            templates=templates,
-            tokens=tokens,
-            template_key=cleaned_tpl,
-            field_key=cleaned_field,
-            field_value=cleaned_fval,
-        )
-        hits_all.extend(tpl_hits)
-        hits_all.extend(field_hits)
+        if not has_roster_filters:
+            tpl_hits, field_hits = self._search_forms_and_fields(
+                templates=templates,
+                tokens=tokens,
+                template_key=cleaned_tpl,
+                field_key=cleaned_field,
+                field_value=cleaned_fval,
+            )
+            hits_all.extend(tpl_hits)
+            hits_all.extend(field_hits)
 
         # 2. Personnel & Passes
         id_stmt = (
@@ -301,21 +311,34 @@ class SearchService:
                 templates_by_key=templates_by_key,
             ):
                 continue
+            if cleaned_unit and cleaned_unit not in _norm(row.unit_or_org):
+                continue
+            if cleaned_residency and str(row.residency_type).upper() != cleaned_residency:
+                continue
+            if presence_state is not None and row.presence_state is not presence_state:
+                continue
             labels = labels_for_tpl(
                 row.form_template_key, FormTargetScope(f"PASS_{row.enrollment_module.value}")
             )
             matched, score, highlights, custom_preview = _evaluate_field_matches(
                 builtin_fields=[
-                    ("display_pass_code", "Pass Code", row.display_pass_code),
+                    ("display_pass_code", "Pass Number", row.display_pass_code),
                     ("full_name", "Full Legal Name", row.full_name),
                     ("rank_or_title", "Rank / Title", row.rank_or_title),
                     ("service_or_emp_no", "Service / Emp No", row.service_or_emp_no),
                     ("category", "Station Category", row.category.value),
+                    ("residency_type", "Residency", str(row.residency_type)),
                     ("status", "Pass Status", row.status.value),
                     ("unit_or_org", "Unit / Organization", row.unit_or_org),
                     ("trade_or_branch", "Trade / Branch", row.trade_or_branch),
                     ("quarter_or_address", "Quarter / Address", row.quarter_or_address),
                     ("phone", "Phone", row.phone),
+                    ("father_name", "Father's Name", row.father_name),
+                    ("id_card_number_masked", "ID Ref", row.id_card_number_masked),
+                    ("visible_identification_mark", "Identification Mark", row.visible_identification_mark),
+                    ("work_type", "Work Type", row.work_type),
+                    ("work_place", "Work Place", row.work_place),
+                    ("purpose_or_place", "ESM Purpose/Place", row.purpose_or_place),
                     ("rfid_card_no", "RFID Card No", row.rfid_card_no),
                     ("gov_id_type", "ID Proof Label", row.gov_id_type),
                     ("last_gate_id", "Last Gate", row.last_gate_id),
@@ -331,6 +354,12 @@ class SearchService:
                 continue
             tpl_meta = templates_by_key.get(row.form_template_key or "")
             name_prefix = f"{row.rank_or_title} " if row.rank_or_title else ""
+            enriched_preview = {
+                "Residency": str(row.residency_type),
+                "Presence": row.presence_state.value,
+                **({"Unit": row.unit_or_org} if row.unit_or_org else {}),
+                **custom_preview,
+            }
             hits_all.append(
                 UniversalSearchHit(
                     hit_id=f"identity:{row.id}",
@@ -339,7 +368,7 @@ class SearchService:
                     primary_code=row.display_pass_code,
                     title=f"{name_prefix}{row.full_name}",
                     subtitle=(
-                        f"{row.category.value} · {row.presence_state.value}"
+                        f"{row.category.value} · {str(row.residency_type)} · {row.presence_state.value}"
                         + (f" · {row.unit_or_org}" if row.unit_or_org else "")
                     ),
                     status_label=row.status.value,
@@ -350,7 +379,7 @@ class SearchService:
                     timestamp_utc=_ensure_aware_utc(row.updated_at),
                     relevance_score=score,
                     highlights=highlights,
-                    metadata_preview=custom_preview,
+                    metadata_preview=enriched_preview,
                 )
             )
 
@@ -390,6 +419,14 @@ class SearchService:
             ):
                 continue
             owner = identities_by_id.get(v.owner_identity_id)
+            if cleaned_unit and (not owner or cleaned_unit not in _norm(owner.unit_or_org)):
+                continue
+            if cleaned_residency and (
+                not owner or str(owner.residency_type).upper() != cleaned_residency
+            ):
+                continue
+            if presence_state is not None and v.presence_state is not presence_state:
+                continue
             labels = labels_for_tpl(v.form_template_key, FormTargetScope.VEHICLE_ENROLLMENT)
             matched, score, highlights, custom_preview = _evaluate_field_matches(
                 builtin_fields=[
@@ -470,6 +507,21 @@ class SearchService:
                 templates_by_key=templates_by_key,
             ):
                 continue
+            if cleaned_residency:
+                continue
+            if cleaned_unit and cleaned_unit not in (
+                _norm(vp.host_quarter_or_unit) + " " + _norm(vp.place_of_visit)
+            ):
+                continue
+            if presence_state is not None:
+                is_inside_visitor = vp.status in {
+                    VisitorPassStatus.CHECKED_IN_ACTIVE,
+                    VisitorPassStatus.OVERSTAY_ALERT,
+                }
+                if presence_state is PresenceState.INSIDE and not is_inside_visitor:
+                    continue
+                if presence_state is PresenceState.OUTSIDE and is_inside_visitor:
+                    continue
             labels = labels_for_tpl(vp.form_template_key, FormTargetScope.VISITOR_PASS)
             matched, score, highlights, custom_preview = _evaluate_field_matches(
                 builtin_fields=[
@@ -523,8 +575,8 @@ class SearchService:
                 )
             )
 
-        # 5. Breathalyzer checks (omitted when narrowing to a form template)
-        if not cleaned_tpl:
+        # 5. Breathalyzer checks (omitted when narrowing to a form template or roster filter)
+        if not cleaned_tpl and not has_roster_filters:
             ba_rows = list(
                 (
                     await session.execute(
@@ -662,7 +714,7 @@ class SearchService:
                 )
 
         # 7. Operators & Audit Ledger (strictly MASTER_ADMIN only)
-        if principal.role is SystemRole.MASTER_ADMIN:
+        if principal.role is SystemRole.MASTER_ADMIN and not has_roster_filters:
             op_rows = list(
                 (
                     await session.execute(

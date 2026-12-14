@@ -672,7 +672,7 @@ async def test_all_13_field_types_encrypted_attachments_and_submission_validatio
     t_bad1 = await _mint_ticket(client, auth_hdrs)
     r_dpdp = await client.post(
         "/api/v1/identities",
-        headers={**clerk_hdrs, "X-Approver-Biometric-Ticket": t_bad1},
+        headers={**auth_hdrs, "X-Approver-Biometric-Ticket": t_bad1},
         json={
             **base_enroll,
             "custom_metadata": {**valid_meta, "aadhaar_number": "123456789012"},
@@ -683,7 +683,7 @@ async def test_all_13_field_types_encrypted_attachments_and_submission_validatio
     t_bad2 = await _mint_ticket(client, auth_hdrs)
     r_alpha = await client.post(
         "/api/v1/identities",
-        headers={**clerk_hdrs, "X-Approver-Biometric-Ticket": t_bad2},
+        headers={**auth_hdrs, "X-Approver-Biometric-Ticket": t_bad2},
         json={
             **base_enroll,
             "custom_metadata": {**valid_meta, "blood_alpha": "Dr 123 Bad"},
@@ -694,7 +694,7 @@ async def test_all_13_field_types_encrypted_attachments_and_submission_validatio
     t_bad3 = await _mint_ticket(client, auth_hdrs)
     r_mismatch = await client.post(
         "/api/v1/identities",
-        headers={**clerk_hdrs, "X-Approver-Biometric-Ticket": t_bad3},
+        headers={**auth_hdrs, "X-Approver-Biometric-Ticket": t_bad3},
         json={**base_enroll, "form_template_key": "VEHICLE_ENROLLMENT"},
     )
     assert r_mismatch.status_code == 422
@@ -703,7 +703,7 @@ async def test_all_13_field_types_encrypted_attachments_and_submission_validatio
     t_ok = await _mint_ticket(client, auth_hdrs)
     r_ok = await client.post(
         "/api/v1/identities",
-        headers={**clerk_hdrs, "X-Approver-Biometric-Ticket": t_ok},
+        headers={**auth_hdrs, "X-Approver-Biometric-Ticket": t_ok},
         json=base_enroll,
     )
     assert r_ok.status_code == 201, r_ok.text
@@ -773,7 +773,7 @@ async def test_all_13_field_types_encrypted_attachments_and_submission_validatio
         merged = {**valid_meta, **patch_meta}
         r_case = await client.post(
             "/api/v1/identities",
-            headers={**clerk_hdrs, "X-Approver-Biometric-Ticket": t_case},
+            headers={**auth_hdrs, "X-Approver-Biometric-Ticket": t_case},
             json={
                 **base_enroll,
                 "service_or_emp_no": f"IAF-45{idx:03d}",
@@ -1012,7 +1012,7 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     )
     r_imp_pass = await client.post(
         "/api/v1/forms/templates/PASS_MASTER_PERSONNEL/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={
             "filename": "pass_import.xlsx",
             "content_b64": base64.b64encode(pass_wb).decode("ascii"),
@@ -1228,7 +1228,7 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     )
     r_imp_fam = await client.post(
         "/api/v1/forms/templates/PASS_DEPENDENT_FAMILY/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={"filename": "family.xlsx", "content_b64": base64.b64encode(fam_wb).decode("ascii")},
     )
     assert r_imp_fam.status_code == 200 and r_imp_fam.json()["created_count"] == 1
@@ -1251,7 +1251,7 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     )
     r_imp_dom = await client.post(
         "/api/v1/forms/templates/PASS_DOMESTIC_AND_GUEST/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={
             "filename": "domestic.xlsx",
             "content_b64": base64.b64encode(dom_wb).decode("ascii"),
@@ -1279,7 +1279,7 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     )
     r_imp_ctr = await client.post(
         "/api/v1/forms/templates/PASS_CONTRACTOR_INSTITUTIONAL/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={
             "filename": "contractor.xlsx",
             "content_b64": base64.b64encode(ctr_wb).decode("ascii"),
@@ -1328,7 +1328,7 @@ async def test_excel_template_bulk_import_partial_errors_and_export_all_scopes(
     )
     r_imp_sch = await client.post(
         "/api/v1/forms/templates/PASS_SCHOOL_AND_VETERAN/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={"filename": "school.xlsx", "content_b64": base64.b64encode(sch_wb).decode("ascii")},
     )
     assert r_imp_sch.status_code == 200 and r_imp_sch.json()["created_count"] == 3
@@ -1511,7 +1511,13 @@ def test_alembic_0014_dynamic_forms_upgrade_and_downgrade(tmp_path: Path) -> Non
 
         insp = inspect(engine)
         tables = set(insp.get_table_names())
-        assert set(Base.metadata.tables.keys()).issubset(tables)
+        assert (
+            set(Base.metadata.tables.keys())
+            - {
+                "pass_card_templates",
+                "station_unit_catalog",
+            }
+        ).issubset(tables)
         assert {
             "dynamic_form_templates",
             "dynamic_form_template_versions",
@@ -1619,7 +1625,7 @@ async def test_local_config_export_restore_and_long_excel_dropdown_import(
     )
     r_imp = await client.post(
         "/api/v1/forms/templates/SQUADRON_AIRCREW_V2/excel-import",
-        headers=clerk_hdrs,
+        headers=admin_hdrs,
         json={
             "filename": "label_import.xlsx",
             "content_b64": base64.b64encode(wb_labels).decode("ascii"),

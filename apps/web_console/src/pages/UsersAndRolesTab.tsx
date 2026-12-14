@@ -24,9 +24,10 @@ import {
 } from "@astryxdesign/core/Table";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import { apiRequest, formatValidityWindow24h } from "../api/client";
+import { Time24Input } from "../components/Time24Input";
+import { IdentityPickerField } from "../components/IdentityPickerField";
 import {
   ALL_ROLE_CAPABILITIES,
   STATION_GATES,
@@ -158,6 +159,11 @@ export function UsersAndRolesTab({
   const [newPassword, setNewPassword] = useState("SulurPass#2026");
   const [newCanApprove, setNewCanApprove] = useState(true);
   const [newEnrollOnFrt, setNewEnrollOnFrt] = useState(true);
+  const [newStandbyAdmin, setNewStandbyAdmin] = useState(false);
+  const [newLinkedIdentityId, setNewLinkedIdentityId] = useState("");
+  const [newLinkedIdentity, setNewLinkedIdentity] =
+    useState<IdentityDetailResponse | null>(null);
+  const [newAdminValidUntil, setNewAdminValidUntil] = useState("");
 
   const [editingOp, setEditingOp] = useState<OperatorDetailResponse | null>(null);
   const [editRank, setEditRank] = useState("");
@@ -167,6 +173,11 @@ export function UsersAndRolesTab({
   const [editIsActive, setEditIsActive] = useState(true);
   const [editNewPassword, setEditNewPassword] = useState("");
   const [editAllocatePin, setEditAllocatePin] = useState(true);
+  const [editStandbyAdmin, setEditStandbyAdmin] = useState(false);
+  const [editLinkedIdentityId, setEditLinkedIdentityId] = useState("");
+  const [editLinkedIdentity, setEditLinkedIdentity] =
+    useState<IdentityDetailResponse | null>(null);
+  const [editAdminValidUntil, setEditAdminValidUntil] = useState("");
   const [savingOp, setSavingOp] = useState(false);
   const [removingOp, setRemovingOp] = useState<OperatorDetailResponse | null>(null);
   const [showRemovedOps, setShowRemovedOps] = useState(false);
@@ -323,6 +334,10 @@ export function UsersAndRolesTab({
     setEditIsActive(op.is_active);
     setEditNewPassword("");
     setEditAllocatePin(op.device_pin !== null || op.role !== "COMMAND_VIEWER");
+    setEditStandbyAdmin(Boolean(op.is_device_super_admin));
+    setEditLinkedIdentityId(op.linked_identity_id ?? "");
+    setEditLinkedIdentity(null);
+    setEditAdminValidUntil(op.device_admin_valid_until ?? "");
   }
 
   function openEditPassAccess(idRow: IdentityDetailResponse) {
@@ -371,6 +386,12 @@ export function UsersAndRolesTab({
           password: newPassword,
           can_approve_passes: newCanApprove,
           enroll_on_frt: newEnrollOnFrt,
+          is_device_super_admin: newStandbyAdmin,
+          linked_identity_id: newLinkedIdentityId.trim() || null,
+          device_admin_valid_until:
+            newStandbyAdmin && newAdminValidUntil.trim()
+              ? newAdminValidUntil.trim()
+              : null,
           form_template_key: activeOperatorTemplate?.template_key ?? null,
           custom_metadata: cleanedCustom,
         },
@@ -384,6 +405,10 @@ export function UsersAndRolesTab({
       setNewServiceNo("");
       setNewRank("");
       setNewFullName("");
+      setNewStandbyAdmin(false);
+      setNewLinkedIdentityId("");
+      setNewLinkedIdentity(null);
+      setNewAdminValidUntil("");
       setCustomValues({});
       await loadOperators();
     } catch (err) {
@@ -420,6 +445,12 @@ export function UsersAndRolesTab({
             is_active: editIsActive,
             new_password: editNewPassword.trim() ? editNewPassword : null,
             enroll_on_frt: editAllocatePin,
+            is_device_super_admin: editStandbyAdmin,
+            linked_identity_id: editLinkedIdentityId.trim() || null,
+            device_admin_valid_until:
+              editStandbyAdmin && editAdminValidUntil.trim()
+                ? editAdminValidUntil.trim()
+                : null,
           },
         }
       );
@@ -670,6 +701,28 @@ export function UsersAndRolesTab({
                       />
                     )}
                   </HStack>
+                  <IdentityPickerField
+                    label="Link Pass Holder from Station DB (Optional — auto-fills details)"
+                    value={newLinkedIdentityId}
+                    selectedIdentity={newLinkedIdentity}
+                    token={token}
+                    onChange={(_idVal, picked) => {
+                      const chosen = picked ?? null;
+                      setNewLinkedIdentity(chosen);
+                      setNewLinkedIdentityId(chosen?.id ?? "");
+                      if (chosen) {
+                        if (chosen.service_or_emp_no || chosen.display_pass_code) {
+                          setNewServiceNo(
+                            chosen.service_or_emp_no ?? chosen.display_pass_code
+                          );
+                        }
+                        if (chosen.rank_or_title) {
+                          setNewRank(chosen.rank_or_title);
+                        }
+                        setNewFullName(chosen.full_name);
+                      }
+                    }}
+                  />
                   <Grid columns={{ minWidth: 190, max: 3 }} gap={3}>
                     <TextInput
                       label={getBuiltinFieldLabel(
@@ -752,7 +805,30 @@ export function UsersAndRolesTab({
                         onChange={setNewEnrollOnFrt}
                       />
                     )}
+                    <Switch
+                      label="Standby Device Super Admin (Pri=14 across all 38 gate FRTs · max 7)"
+                      value={newStandbyAdmin}
+                      onChange={(checked) => {
+                        setNewStandbyAdmin(checked);
+                        if (checked) setNewEnrollOnFrt(true);
+                      }}
+                    />
                   </HStack>
+                  {newStandbyAdmin && (
+                    <DateInput
+                      label="Standby Super Admin Expiry (Optional)"
+                      format="system_date"
+                      presentation="native"
+                      value={
+                        newAdminValidUntil
+                          ? toIsoDateString(newAdminValidUntil)
+                          : undefined
+                      }
+                      onChange={(v) => setNewAdminValidUntil(v ?? "")}
+                      hasClear
+                      isOptional
+                    />
+                  )}
                   <DynamicCustomSections
                     schema={activeSchema}
                     values={customValues}
@@ -806,6 +882,16 @@ export function UsersAndRolesTab({
                         <Text type="code" size="sm" color="secondary">
                           {op.service_no}
                         </Text>
+                        {op.is_device_super_admin && (
+                          <Badge
+                            variant="blue"
+                            label={
+                              op.device_admin_valid_until
+                                ? `Device Super Admin until ${op.device_admin_valid_until}`
+                                : "Device Super Admin (Pri=14)"
+                            }
+                          />
+                        )}
                       </VStack>
                     </TableCell>
                     <TableCell>
@@ -1209,6 +1295,40 @@ export function UsersAndRolesTab({
                     value={editAllocatePin}
                     onChange={setEditAllocatePin}
                   />
+                  <Switch
+                    label="Standby Device Super Admin (Unlock all 38 FRTs · max 7)"
+                    value={editStandbyAdmin}
+                    onChange={(checked) => {
+                      setEditStandbyAdmin(checked);
+                      if (checked) setEditAllocatePin(true);
+                    }}
+                  />
+                  {editStandbyAdmin && (
+                    <DateInput
+                      label="Standby Super Admin Expiry Date (Optional)"
+                      format="system_date"
+                      presentation="native"
+                      value={
+                        editAdminValidUntil
+                          ? toIsoDateString(editAdminValidUntil)
+                          : undefined
+                      }
+                      onChange={(v) => setEditAdminValidUntil(v ?? "")}
+                      hasClear
+                      isOptional
+                    />
+                  )}
+                  <IdentityPickerField
+                    label="Link Pass Holder from Station DB (Optional)"
+                    value={editLinkedIdentityId}
+                    selectedIdentity={editLinkedIdentity}
+                    token={token}
+                    onChange={(_idVal, picked) => {
+                      const chosen = picked ?? null;
+                      setEditLinkedIdentity(chosen);
+                      setEditLinkedIdentityId(chosen?.id ?? "");
+                    }}
+                  />
                   <TextInput
                     label="Reset Password (leave blank to keep current password)"
                     type="password"
@@ -1275,10 +1395,8 @@ export function UsersAndRolesTab({
                           format="system_date"
                           presentation="native"
                         />
-                        <TimeInput
+                        <Time24Input
                           label="From Time (24H)"
-                          hourFormat="24h"
-                          presentation="native"
                           value={toIsoTimeString(passValidFromTime, "00:00")}
                           onChange={(val) => setPassValidFromTime(val ?? "00:00")}
                         />
@@ -1289,10 +1407,8 @@ export function UsersAndRolesTab({
                           format="system_date"
                           presentation="native"
                         />
-                        <TimeInput
+                        <Time24Input
                           label="Until Time (24H)"
-                          hourFormat="24h"
-                          presentation="native"
                           value={toIsoTimeString(passValidUntilTime, "23:59")}
                           onChange={(val) => setPassValidUntilTime(val ?? "23:59")}
                         />

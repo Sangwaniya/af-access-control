@@ -131,6 +131,7 @@ async def test_adms_live_38_fleet_wire_flow(
     """Verify full ADMS wire flow: live approver scan, ENROLL_BIO, 60s gate, Gumti, QRT sync."""
     client, infra = live_adms_env
     admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    sharma_hdrs = await _login(client, "28491-F", "Sharma!123")
     feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
     sentry_hdrs = await _login(client, "SENTRY-01", "Sentry!123")
 
@@ -210,6 +211,8 @@ async def test_adms_live_38_fleet_wire_flow(
         assert opts["TimeZone"] == "330"
         assert opts["DuplicatePunchInterval"] == "1"
         assert (await term.ping()).status_code == 200
+    # Clear initial sync_pending_gate_purge barrier on PASS_SECTION desk after operator USERINFO queue
+    await pass_gate_term.poll_commands_once()
 
     # Create Contractor Day window (08:00-17:50 Mon-Sat on G2_MAIN + G5_TECH)
     win_ticket_resp = await client.post(
@@ -266,7 +269,7 @@ async def test_adms_live_38_fleet_wire_flow(
     today_ist = t_now_ist.date()
     enroll_resp = await client.post(
         "/api/v1/identities",
-        headers={**feeder_hdrs, "X-Approver-Biometric-Ticket": live_ticket},
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": live_ticket},
         json={
             "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
             "category": StationCategory.MES_WORKER.value,
@@ -301,9 +304,10 @@ async def test_adms_live_38_fleet_wire_flow(
     assert trig_resp.status_code == 200, trig_resp.text
     assert trig_resp.json()["queued_commands"] == 2
 
-    # Pass Gate polls /getrequest.aspx, executes USERINFO + ENROLL_BIO, pushes BIODATA + BIOPHOTO
+    # Pass Gate polls /getrequest.aspx, executes CLEAR_LOG + USERINFO + ENROLL_BIO, pushes BIODATA + BIOPHOTO
     pass_gate_cmds = await pass_gate_term.poll_commands_once()
-    assert len(pass_gate_cmds) == 2
+    assert len(pass_gate_cmds) == 3
+    assert {"CLEAR_LOG", "DATA", "ENROLL_BIO"}.issubset({item["cmd"] for item in pass_gate_cmds})
     assert all(item["return_code"] == 0 for item in pass_gate_cmds)
     assert (contractor_pin, 9) in pass_gate_term.bio_templates
 
@@ -532,7 +536,7 @@ async def test_adms_live_38_fleet_wire_flow(
         )
     ).json()
     decisions = [row["decision"] for row in tx_rows]
-    assert PunchDecision.DUPLICATE_IGNORED.value in decisions
+    assert PunchDecision.DUPLICATE_IGNORED.value not in decisions
     assert PunchDecision.ACCEPTED_OUT.value in decisions
     assert PunchDecision.ACCEPTED_IN.value in decisions
     assert PunchDecision.DENIED_TIME_WINDOW.value in decisions

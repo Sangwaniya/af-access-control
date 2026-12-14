@@ -5,7 +5,7 @@ from __future__ import annotations
 import csv
 import io
 from collections import defaultdict
-from datetime import UTC, date, datetime, timedelta
+from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -16,12 +16,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from core_server.logging_guard import scrub_value
 from core_server.models.device import DeviceRecord, GateAccessWindow
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
+from core_server.models.policy_governance import StationPolicyVersion
 from core_server.models.transaction import GateTransaction
 from core_server.models.vehicle import VehicleGateLog, VehicleRecord
 from core_server.models.visitor_rfid import VisitorPass
 from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.services.audit_service import AuditService
+from core_server.services.export_service import (
+    build_tabular_docx_bytes,
+    build_tabular_pdf_bytes,
+    build_tabular_xlsx_bytes,
+)
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.policy_governance_service import (
     CapabilityDeniedError,
@@ -57,6 +63,7 @@ from shared_contracts.enums import (
 )
 from shared_contracts.schemas import (
     ApproverStampRecord,
+    CommandKpiDrilldownResponse,
     CommandLogSearchItem,
     DailyInOutReportResponse,
     EnteredNotExitedItem,
@@ -65,13 +72,20 @@ from shared_contracts.schemas import (
     GateWallLiveEvent,
     GateWallPersonnelBanner,
     LivePresenceSummaryResponse,
+    LivingInCutoffUpdateRequest,
+    LivingInLeaveRequest,
+    LivingInManualPresenceRequest,
+    LivingInPersonItem,
+    LivingInTrackerResponse,
     ManualCheckoutRequest,
     ManualCheckoutResponse,
+    StationPolicyPayload,
     UnitAttendanceBucket,
     VisitorPassCheckoutRequest,
     WatchdogAlertResponse,
     WatchdogSweepRequest,
     ZoneOccupancyItem,
+    parse_time_24h_to_time,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -130,6 +144,37 @@ def _lane_for_vehicle_category(category: VehicleCategory) -> LaneType:
     return LaneType.FOUR_WHEELER
 
 
+def _is_living_in_on_leave(person: IdentityProfile, *, now_utc: datetime) -> bool:
+    if person.leave_ignored_from is None or person.leave_ignored_until is None:
+        return False
+    start = _ensure_aware_utc(person.leave_ignored_from)
+    end = _ensure_aware_utc(person.leave_ignored_until)
+    return start <= now_utc <= end
+
+
+def _is_living_in_overdue(
+    person: IdentityProfile,
+    *,
+    now_utc: datetime,
+    cutoff_time_ist: str,
+) -> bool:
+    if str(person.residency_type).upper() != ResidencyType.LIVING_IN_CPL_BELOW.value:
+        return False
+    if person.presence_state is not PresenceState.OUTSIDE:
+        return False
+    if _is_living_in_on_leave(person, now_utc=now_utc):
+        return False
+    cutoff_t = parse_time_24h_to_time(cutoff_time_ist, default=time(20, 0))
+    now_ist = now_utc.astimezone(_IST_TZ)
+    today_cutoff_ist = datetime.combine(now_ist.date(), cutoff_t, tzinfo=_IST_TZ)
+    if now_ist >= today_cutoff_ist:
+        return True
+    last_punch = _ensure_aware_utc_opt(person.last_accepted_punch_at)
+    if last_punch is not None:
+        return last_punch.astimezone(_IST_TZ) < (today_cutoff_ist - timedelta(days=1))
+    return False
+
+
 class CommandWatchdogService:
     """Computes live base presence, automated overstay sweeps, manual checkout, and reports."""
 
@@ -171,28 +216,58 @@ class CommandWatchdogService:
     ) -> LivePresenceSummaryResponse:
         """Aggregate real-time on-base presence across identities, visitors, vehicles, alerts."""
         now_utc = datetime.now(UTC)
+        cutoff_time_ist = "20:00"
+        if self._policy_service is not None:
+            policy = await self._policy_service.get_active_policy(session)
+            cutoff_time_ist = policy.living_in_cutoff_time_ist
 
-        inside_identities = (
+        active_identities = (
             (
                 await session.execute(
                     select(IdentityProfile).where(
                         IdentityProfile.status == IdentityStatus.ACTIVE,
-                        IdentityProfile.presence_state == PresenceState.INSIDE,
                     )
                 )
             )
             .scalars()
             .all()
         )
+        inside_identities = [
+            row for row in active_identities if row.presence_state == PresenceState.INSIDE
+        ]
         by_category: dict[str, int] = {cat.value: 0 for cat in StationCategory}
+        by_residency_inside: dict[str, int] = {res.value: 0 for res in ResidencyType}
+        by_residency_total: dict[str, int] = {res.value: 0 for res in ResidencyType}
         quarter_residents = 0
         outside_workers = 0
-        for row in inside_identities:
-            by_category[row.category.value] = by_category.get(row.category.value, 0) + 1
-            if row.residency_type is ResidencyType.INSIDE_QUARTER:
-                quarter_residents += 1
-            else:
-                outside_workers += 1
+        living_in_total = 0
+        living_in_inside = 0
+        living_in_outside = 0
+        living_in_overdue_outside = 0
+        living_in_on_leave_outside = 0
+
+        for row in active_identities:
+            res_key = str(row.residency_type).upper()
+            by_residency_total[res_key] = by_residency_total.get(res_key, 0) + 1
+            if res_key == ResidencyType.LIVING_IN_CPL_BELOW.value:
+                living_in_total += 1
+                if row.presence_state is PresenceState.INSIDE:
+                    living_in_inside += 1
+                else:
+                    living_in_outside += 1
+                    if _is_living_in_on_leave(row, now_utc=now_utc):
+                        living_in_on_leave_outside += 1
+                    elif _is_living_in_overdue(
+                        row, now_utc=now_utc, cutoff_time_ist=cutoff_time_ist
+                    ):
+                        living_in_overdue_outside += 1
+            if row.presence_state is PresenceState.INSIDE:
+                by_category[row.category.value] = by_category.get(row.category.value, 0) + 1
+                by_residency_inside[res_key] = by_residency_inside.get(res_key, 0) + 1
+                if res_key == ResidencyType.INSIDE_QUARTER.value:
+                    quarter_residents += 1
+                else:
+                    outside_workers += 1
 
         active_visitors = (
             (
@@ -377,7 +452,15 @@ class CommandWatchdogService:
             total_identities_inside=len(inside_identities),
             quarter_residents_inside=quarter_residents,
             outside_workers_inside=outside_workers,
+            living_in_total=living_in_total,
+            living_in_inside=living_in_inside,
+            living_in_outside=living_in_outside,
+            living_in_overdue_outside=living_in_overdue_outside,
+            living_in_on_leave_outside=living_in_on_leave_outside,
+            living_in_cutoff_time_ist=cutoff_time_ist,
             by_category_inside=by_category,
+            by_residency_inside=by_residency_inside,
+            by_residency_total=by_residency_total,
             active_visitors_inside=len(active_visitors),
             visitors_by_zone=visitors_by_zone,
             vehicles_inside=int(vehicles_inside_count),
@@ -394,6 +477,7 @@ class CommandWatchdogService:
         exclude_quarter_residents: bool = True,
         overstay_only: bool = False,
         category: StationCategory | None = None,
+        residency_type: str | None = None,
         unit_or_org: str | None = None,
         gate_id: str | None = None,
         as_of_time: datetime | None = None,
@@ -402,6 +486,11 @@ class CommandWatchdogService:
         now_utc = _input_dt_to_utc(as_of_time) if as_of_time is not None else datetime.now(UTC)
         unit_filter = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
         gate_filter = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        res_filter = (
+            residency_type.strip().upper()
+            if residency_type and residency_type.strip()
+            else None
+        )
 
         active_alert_pairs = set(
             (
@@ -424,8 +513,12 @@ class CommandWatchdogService:
         id_stmt = select(IdentityProfile).where(
             IdentityProfile.presence_state == PresenceState.INSIDE
         )
-        if exclude_quarter_residents:
-            id_stmt = id_stmt.where(IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER)
+        if exclude_quarter_residents and res_filter != ResidencyType.INSIDE_QUARTER.value:
+            id_stmt = id_stmt.where(
+                IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER.value
+            )
+        if res_filter is not None:
+            id_stmt = id_stmt.where(func.upper(IdentityProfile.residency_type) == res_filter)
         if category is not None:
             id_stmt = id_stmt.where(IdentityProfile.category == category)
         if gate_filter is not None:
@@ -448,7 +541,12 @@ class CommandWatchdogService:
                     display_name=person.full_name,
                     category_or_zone=person.category.value,
                     unit_or_host=person.unit_or_org,
-                    residency_type=person.residency_type,
+                    residency_type=str(person.residency_type),
+                    phone=person.phone,
+                    quarter_or_address=person.quarter_or_address,
+                    leave_ignored_from=_ensure_aware_utc_opt(person.leave_ignored_from),
+                    leave_ignored_until=_ensure_aware_utc_opt(person.leave_ignored_until),
+                    leave_reason=person.leave_reason,
                     entered_at=entered_at,
                     gate_id=person.last_gate_id or "PASS_SECTION",
                     duration_inside_minutes=duration_min,
@@ -457,7 +555,7 @@ class CommandWatchdogService:
                 )
             )
 
-        if category is None:
+        if category is None and res_filter is None:
             vp_stmt = select(VisitorPass).where(
                 VisitorPass.status.in_(
                     [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
@@ -485,6 +583,8 @@ class CommandWatchdogService:
                         category_or_zone=vp.assigned_zone.value,
                         unit_or_host=vp.host_quarter_or_unit,
                         residency_type=None,
+                        phone=vp.visitor_phone,
+                        quarter_or_address=vp.place_of_visit or vp.locality_summary,
                         entered_at=entered_at,
                         gate_id=vp.checked_in_gate_id,
                         duration_inside_minutes=duration_min,
@@ -531,7 +631,9 @@ class CommandWatchdogService:
                         display_name=f"{veh.make_model} ({veh.color})",
                         category_or_zone=veh.vehicle_category.value,
                         unit_or_host=unit_host,
-                        residency_type=owner.residency_type if owner is not None else None,
+                        residency_type=str(owner.residency_type) if owner is not None else None,
+                        phone=owner.phone if owner is not None else None,
+                        quarter_or_address=owner.quarter_or_address if owner is not None else None,
                         entered_at=entered_at,
                         gate_id=veh.last_gate_id or "G2_MAIN",
                         duration_inside_minutes=duration_min,
@@ -601,13 +703,18 @@ class CommandWatchdogService:
 
         candidates: list[SecurityWatchdogAlert] = []
 
-        # Rules 1 & 2: Exempt INSIDE_QUARTER residents; evaluate outsider shift & max-hours.
+        # Rules 1 & 2: Exempt on-base quarter & Living-In personnel from inside overstay.
         outsider_identities = (
             (
                 await session.execute(
                     select(IdentityProfile).where(
                         IdentityProfile.presence_state == PresenceState.INSIDE,
-                        IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER,
+                        IdentityProfile.residency_type.notin_(
+                            [
+                                ResidencyType.INSIDE_QUARTER.value,
+                                ResidencyType.LIVING_IN_CPL_BELOW.value,
+                            ]
+                        ),
                         IdentityProfile.status != IdentityStatus.SOFT_DELETED,
                     )
                 )
@@ -802,7 +909,10 @@ class CommandWatchdogService:
             veh_owners_by_id = {owner.id: owner for owner in veh_owners}
             for veh in inside_vehicles:
                 owner = veh_owners_by_id.get(veh.owner_identity_id)
-                if owner is not None and owner.residency_type is ResidencyType.INSIDE_QUARTER:
+                if (
+                    owner is not None
+                    and str(owner.residency_type) == ResidencyType.INSIDE_QUARTER.value
+                ):
                     continue
                 veh_entry_utc = _ensure_aware_utc(veh.last_accepted_scan_at or veh.created_at)
                 if (as_of_utc - veh_entry_utc) > timedelta(hours=max_vehicle_hours):
@@ -1491,14 +1601,19 @@ class CommandWatchdogService:
         name: str | None = None,
         gate_id: str | None = None,
         unit_or_org: str | None = None,
+        residency_type: str | None = None,
         decision: PunchDecision | None = None,
         from_time: datetime | None = None,
         to_time: datetime | None = None,
         limit: int = 100,
         offset: int = 0,
     ) -> list[CommandLogSearchItem]:
-        """Search gate transactions by name, gate, unit, decision, and time window."""
-        stmt = select(GateTransaction, IdentityProfile.unit_or_org).outerjoin(
+        """Search gate transactions by name, gate, unit, residency, decision, and time window."""
+        stmt = select(
+            GateTransaction,
+            IdentityProfile.unit_or_org,
+            IdentityProfile.residency_type,
+        ).outerjoin(
             IdentityProfile,
             IdentityProfile.id == GateTransaction.identity_id,
         )
@@ -1514,6 +1629,11 @@ class CommandWatchdogService:
             stmt = stmt.where(
                 IdentityProfile.unit_or_org.is_not(None),
                 func.lower(IdentityProfile.unit_or_org).contains(unit_or_org.strip().lower()),
+            )
+        if residency_type is not None and residency_type.strip():
+            stmt = stmt.where(
+                IdentityProfile.residency_type.is_not(None),
+                func.upper(IdentityProfile.residency_type) == residency_type.strip().upper(),
             )
         if decision is not None:
             stmt = stmt.where(GateTransaction.decision == decision)
@@ -1538,13 +1658,636 @@ class CommandWatchdogService:
                 full_name_snapshot=tx.full_name_snapshot,
                 category_snapshot=tx.category_snapshot,
                 unit_or_org=unit_val,
+                residency_type=str(res_val) if res_val is not None else None,
                 verify_method=tx.verify_method,
                 decision=tx.decision,
                 resulting_presence=tx.resulting_presence,
                 approver_lineage_snapshot=tx.approver_lineage_snapshot,
             )
-            for tx, unit_val in rows
+            for tx, unit_val, res_val in rows
         ]
+
+    async def get_living_in_tracker(
+        self,
+        session: AsyncSession,
+        *,
+        presence_filter: PresenceState | None = None,
+        overdue_only: bool = False,
+        unit_or_org: str | None = None,
+        as_of_time: datetime | None = None,
+    ) -> LivingInTrackerResponse:
+        """Return Living-In (Cpl & Below) outside/inside headcount, contacts & holiday flags."""
+        now_utc = _input_dt_to_utc(as_of_time) if as_of_time is not None else datetime.now(UTC)
+        cutoff_time_ist = "20:00"
+        if self._policy_service is not None:
+            policy = await self._policy_service.get_active_policy(session)
+            cutoff_time_ist = policy.living_in_cutoff_time_ist
+
+        unit_filter = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
+        rows = (
+            (
+                await session.execute(
+                    select(IdentityProfile)
+                    .where(
+                        IdentityProfile.status == IdentityStatus.ACTIVE,
+                        func.upper(IdentityProfile.residency_type)
+                        == ResidencyType.LIVING_IN_CPL_BELOW.value,
+                    )
+                    .order_by(IdentityProfile.full_name.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        inside_count = 0
+        outside_count = 0
+        overdue_count = 0
+        on_leave_count = 0
+        items: list[LivingInPersonItem] = []
+
+        for person in rows:
+            if unit_filter and unit_filter not in (person.unit_or_org or "").lower():
+                continue
+            on_leave = _is_living_in_on_leave(person, now_utc=now_utc)
+            overdue = _is_living_in_overdue(
+                person, now_utc=now_utc, cutoff_time_ist=cutoff_time_ist
+            )
+            if person.presence_state is PresenceState.INSIDE:
+                inside_count += 1
+            else:
+                outside_count += 1
+                if on_leave:
+                    on_leave_count += 1
+                elif overdue:
+                    overdue_count += 1
+            if presence_filter is not None and person.presence_state is not presence_filter:
+                continue
+            if overdue_only and not overdue:
+                continue
+            last_punch = _ensure_aware_utc_opt(person.last_accepted_punch_at)
+            mins_out = (
+                max(0, int((now_utc - last_punch).total_seconds() // 60))
+                if person.presence_state is PresenceState.OUTSIDE and last_punch is not None
+                else None
+            )
+            items.append(
+                LivingInPersonItem(
+                    identity_id=person.id,
+                    display_pass_code=person.display_pass_code,
+                    service_or_emp_no=person.service_or_emp_no,
+                    rank_or_title=person.rank_or_title,
+                    full_name=person.full_name,
+                    unit_or_org=person.unit_or_org,
+                    quarter_or_address=person.quarter_or_address,
+                    phone=person.phone,
+                    presence_state=person.presence_state,
+                    last_accepted_punch_at=last_punch,
+                    last_gate_id=person.last_gate_id,
+                    minutes_outside=mins_out,
+                    is_overdue_outside=overdue,
+                    is_on_leave_ignored=on_leave,
+                    leave_ignored_from=_ensure_aware_utc_opt(person.leave_ignored_from),
+                    leave_ignored_until=_ensure_aware_utc_opt(person.leave_ignored_until),
+                    leave_reason=person.leave_reason,
+                )
+            )
+        items.sort(
+            key=lambda x: (
+                not x.is_overdue_outside,
+                x.presence_state is PresenceState.INSIDE,
+                x.full_name,
+            )
+        )
+        return LivingInTrackerResponse(
+            as_of_utc=now_utc,
+            cutoff_time_ist=cutoff_time_ist,
+            total_living_in=inside_count + outside_count,
+            inside_count=inside_count,
+            outside_count=outside_count,
+            overdue_outside_count=overdue_count,
+            on_leave_outside_count=on_leave_count,
+            items=items,
+        )
+
+    async def set_living_in_leave(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+        payload: LivingInLeaveRequest | None,
+        actor: OperatorPrincipal,
+    ) -> LivingInPersonItem:
+        """Set or clear a Living-In leave/holiday period in DB so curfew does not alert."""
+        person = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == identity_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if person is None:
+            raise CommandNotFoundError(f"Identity {identity_id} not found")
+        now_utc = datetime.now(UTC)
+        before_leave = {
+            "leave_ignored_from": (
+                person.leave_ignored_from.isoformat() if person.leave_ignored_from else None
+            ),
+            "leave_ignored_until": (
+                person.leave_ignored_until.isoformat() if person.leave_ignored_until else None
+            ),
+            "leave_reason": person.leave_reason,
+        }
+        if payload is None:
+            person.leave_ignored_from = None
+            person.leave_ignored_until = None
+            person.leave_reason = None
+            action_name = "LIVING_IN_LEAVE_CLEARED"
+        else:
+            person.leave_ignored_from = _input_dt_to_utc(payload.leave_from)
+            person.leave_ignored_until = _input_dt_to_utc(payload.leave_until)
+            person.leave_reason = payload.reason
+            action_name = "LIVING_IN_LEAVE_SET"
+        person.updated_at = now_utc
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type=action_name,
+            target_type="identities",
+            target_id=person.display_pass_code,
+            before_state=before_leave,
+            after_state={
+                "leave_ignored_from": (
+                    person.leave_ignored_from.isoformat() if person.leave_ignored_from else None
+                ),
+                "leave_ignored_until": (
+                    person.leave_ignored_until.isoformat() if person.leave_ignored_until else None
+                ),
+                "leave_reason": person.leave_reason,
+            },
+        )
+        await session.commit()
+        cutoff_time_ist = "20:00"
+        if self._policy_service is not None:
+            cutoff_time_ist = (await self._policy_service.get_active_policy(session)).living_in_cutoff_time_ist
+        return LivingInPersonItem(
+            identity_id=person.id,
+            display_pass_code=person.display_pass_code,
+            service_or_emp_no=person.service_or_emp_no,
+            rank_or_title=person.rank_or_title,
+            full_name=person.full_name,
+            unit_or_org=person.unit_or_org,
+            quarter_or_address=person.quarter_or_address,
+            phone=person.phone,
+            presence_state=person.presence_state,
+            last_accepted_punch_at=_ensure_aware_utc_opt(person.last_accepted_punch_at),
+            last_gate_id=person.last_gate_id,
+            minutes_outside=None,
+            is_overdue_outside=_is_living_in_overdue(
+                person, now_utc=now_utc, cutoff_time_ist=cutoff_time_ist
+            ),
+            is_on_leave_ignored=_is_living_in_on_leave(person, now_utc=now_utc),
+            leave_ignored_from=_ensure_aware_utc_opt(person.leave_ignored_from),
+            leave_ignored_until=_ensure_aware_utc_opt(person.leave_ignored_until),
+            leave_reason=person.leave_reason,
+        )
+
+    async def manual_living_in_presence(
+        self,
+        session: AsyncSession,
+        *,
+        identity_id: UUID,
+        payload: LivingInManualPresenceRequest,
+        actor: OperatorPrincipal,
+    ) -> ManualCheckoutResponse:
+        """Manually mark a Living-In personnel returned INSIDE or exited OUTSIDE with audit."""
+        person = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == identity_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if person is None:
+            raise CommandNotFoundError(f"Identity {identity_id} not found")
+
+        now_utc = datetime.now(UTC)
+        previous_state = person.presence_state.value
+        decision = (
+            PunchDecision.ACCEPTED_IN
+            if payload.target_presence is PresenceState.INSIDE
+            else PunchDecision.ACCEPTED_OUT
+        )
+        person.presence_state = payload.target_presence
+        person.last_accepted_punch_at = now_utc
+        person.last_gate_id = payload.gate_id
+        person.last_device_serial = "COMMAND-WORKSTATION"
+        person.updated_at = now_utc
+
+        await self._tx_logger.record_gate_transaction(
+            session,
+            event_time=now_utc,
+            device_serial="COMMAND-WORKSTATION",
+            device_display_name=f"Living-In Roll Call ({payload.gate_id})",
+            gate_id=payload.gate_id,
+            device_pin=person.device_pin or 0,
+            verify_method=VerificationMethod.SENTRY_OVERRIDE_BIO,
+            decision=decision,
+            resulting_presence=payload.target_presence,
+            identity_id=person.id,
+            service_no_snapshot=person.display_pass_code,
+            full_name_snapshot=person.full_name,
+            category_snapshot=person.category.value,
+            approver_lineage={
+                "manual_rollcall_by": actor.service_no,
+                "actor_rank": actor.rank,
+                "reason_note": payload.reason_note,
+            },
+        )
+        resolved_ids = await self._resolve_subject_alerts(
+            session,
+            subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+            subject_id=person.id,
+            actor_service_no=actor.service_no,
+            resolved_at=now_utc,
+            resolution_note=f"LIVING_IN_MANUAL: {payload.reason_note}"[:240],
+        )
+        audit_entry = await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="LIVING_IN_MANUAL_PRESENCE",
+            target_type="identities",
+            target_id=person.display_pass_code,
+            before_state={"presence_state": previous_state},
+            after_state={
+                "presence_state": payload.target_presence.value,
+                "gate_id": payload.gate_id,
+                "reason_note": payload.reason_note,
+            },
+        )
+        await session.commit()
+        return ManualCheckoutResponse(
+            subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+            subject_id=person.id,
+            identifier_code=person.display_pass_code,
+            previous_state=previous_state,
+            resulting_state=payload.target_presence.value,
+            gate_id=payload.gate_id,
+            checked_out_at=now_utc,
+            resolved_alert_ids=resolved_ids,
+            rfid_card_released=None,
+            audit_id=audit_entry.audit_id,
+        )
+
+    async def update_living_in_cutoff(
+        self,
+        session: AsyncSession,
+        *,
+        payload: LivingInCutoffUpdateRequest,
+        actor: OperatorPrincipal,
+    ) -> str:
+        """Persist updated Living-In daily cutoff time in append-only active station policy."""
+        now_utc = datetime.now(UTC)
+        if self._policy_service is not None:
+            await self._policy_service.ensure_persisted_defaults(session)
+        current_row = (
+            await session.execute(
+                select(StationPolicyVersion).where(StationPolicyVersion.is_active.is_(True)).limit(1)
+            )
+        ).scalar_one_or_none()
+        base_payload = (
+            StationPolicyPayload.model_validate(current_row.policy_payload)
+            if current_row is not None
+            else StationPolicyPayload()
+        )
+        next_payload = StationPolicyPayload.model_validate(
+            {**base_payload.model_dump(mode="python"), "living_in_cutoff_time_ist": payload.cutoff_time_ist}
+        )
+        max_ver = (
+            await session.execute(select(func.max(StationPolicyVersion.version_no)))
+        ).scalar_one_or_none() or 0
+        if current_row is not None:
+            current_row.is_active = False
+        new_row = StationPolicyVersion(
+            version_no=int(max_ver) + 1,
+            policy_id=uuid4(),
+            is_active=True,
+            change_summary=payload.change_summary,
+            policy_payload=next_payload.model_dump(mode="json"),
+            created_by_service_no=actor.service_no,
+            approver_stamp_json=None,
+            created_at=now_utc,
+        )
+        session.add(new_row)
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="LIVING_IN_CUTOFF_UPDATED",
+            target_type="STATION_POLICY_VERSION",
+            target_id=f"v{new_row.version_no}",
+            before_state={"living_in_cutoff_time_ist": base_payload.living_in_cutoff_time_ist},
+            after_state={"living_in_cutoff_time_ist": payload.cutoff_time_ist},
+        )
+        await session.commit()
+        if self._policy_service is not None:
+            self._policy_service.invalidate_cache()
+        return payload.cutoff_time_ist
+
+    async def get_kpi_drilldown(
+        self,
+        session: AsyncSession,
+        *,
+        box_key: str,
+        unit_or_org: str | None = None,
+        residency_type: str | None = None,
+    ) -> CommandKpiDrilldownResponse:
+        """Return contactable roster popup items for any Station Live Command KPI card."""
+        normalized_box = box_key.strip().upper()
+        if normalized_box in {"LIVING_IN", "LIVING_IN_OUTSIDE", "LIVING_IN_OVERDUE"}:
+            presence_f = (
+                PresenceState.OUTSIDE
+                if normalized_box in {"LIVING_IN_OUTSIDE", "LIVING_IN_OVERDUE"}
+                else None
+            )
+            tracker = await self.get_living_in_tracker(
+                session,
+                presence_filter=presence_f,
+                overdue_only=(normalized_box == "LIVING_IN_OVERDUE"),
+                unit_or_org=unit_or_org,
+            )
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title=f"Living In (Cpl & Below) — Cutoff {tracker.cutoff_time_ist} IST",
+                total_count=len(tracker.items),
+                living_in_items=tracker.items,
+            )
+        if normalized_box == "OPEN_ALERTS":
+            alerts = await self.list_watchdog_alerts(session, limit=200)
+            open_only = [
+                a for a in alerts if a.status in {AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED}
+            ]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Open Watchdog & Security Alerts",
+                total_count=len(open_only),
+                alerts=open_only,
+            )
+        if normalized_box == "TOTAL_INSIDE":
+            rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=False,
+                residency_type=residency_type,
+                unit_or_org=unit_or_org,
+            )
+            only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="All Personnel Currently Inside Base",
+                total_count=len(only_people),
+                items=only_people,
+            )
+        if normalized_box == "QUARTER_RESIDENTS":
+            rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=False,
+                residency_type=ResidencyType.INSIDE_QUARTER.value,
+                unit_or_org=unit_or_org,
+            )
+            only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Station Quarter Residents Inside",
+                total_count=len(only_people),
+                items=only_people,
+            )
+        if normalized_box == "OUTSIDE_WORKERS":
+            rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=True,
+                residency_type=residency_type,
+                unit_or_org=unit_or_org,
+            )
+            only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="External Workers & Contractors Inside",
+                total_count=len(only_people),
+                items=only_people,
+            )
+        if normalized_box == "ACTIVE_VISITORS":
+            rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=False,
+                unit_or_org=unit_or_org,
+            )
+            visitors = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.VISITOR_PASS]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Active Checked-In Visitors Inside",
+                total_count=len(visitors),
+                items=visitors,
+            )
+        if normalized_box == "VEHICLES_INSIDE":
+            rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=False,
+                unit_or_org=unit_or_org,
+            )
+            vehicles = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.VEHICLE]
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Vehicles Inside Base",
+                total_count=len(vehicles),
+                items=vehicles,
+            )
+        all_rows = await self.list_entered_not_exited(
+            session,
+            exclude_quarter_residents=False,
+            residency_type=residency_type,
+            unit_or_org=unit_or_org,
+        )
+        return CommandKpiDrilldownResponse(
+            box_key=normalized_box,
+            title="Station Presence Roster",
+            total_count=len(all_rows),
+            items=all_rows,
+        )
+
+    async def export_command_report(
+        self,
+        session: AsyncSession,
+        *,
+        kind: str,
+        export_format: str,
+        exclude_quarter_residents: bool = False,
+        residency_type: str | None = None,
+        unit_or_org: str | None = None,
+        gate_id: str | None = None,
+        name: str | None = None,
+        decision: PunchDecision | None = None,
+        from_time: datetime | None = None,
+        to_time: datetime | None = None,
+        actor: OperatorPrincipal | None = None,
+    ) -> tuple[bytes, str, str]:
+        """Export command evacuation, Living-In, or transaction logs as PDF, DOCX, XLSX, or CSV."""
+        if actor is not None and self._policy_service is not None:
+            await self._policy_service.assert_role_capability(
+                session,
+                actor=actor,
+                capability_key=RoleCapabilityKey.EXPORT_EVACUATION_AND_DAILY_REPORTS,
+            )
+        norm_kind = kind.strip().lower()
+        norm_fmt = export_format.strip().lower()
+        stamp = datetime.now(UTC).astimezone(_IST_TZ).strftime("%Y%m%d_%H%M")
+
+        if norm_kind == "living_in":
+            tracker = await self.get_living_in_tracker(session, unit_or_org=unit_or_org)
+            title = "AFS Sulur — Living-In (Cpl & Below) Roster"
+            subtitle = f"Daily Return Cutoff: {tracker.cutoff_time_ist} IST | Total: {tracker.total_living_in} | Outside: {tracker.outside_count} | Overdue: {tracker.overdue_outside_count}"
+            headers = [
+                "Pass Number",
+                "Service No",
+                "Rank",
+                "Full Name",
+                "Unit",
+                "Quarter / Billet",
+                "Phone",
+                "Presence",
+                "Status",
+                "Leave Window",
+            ]
+            rows = [
+                [
+                    r.display_pass_code,
+                    r.service_or_emp_no or "",
+                    r.rank_or_title or "",
+                    r.full_name,
+                    r.unit_or_org or "",
+                    r.quarter_or_address or "",
+                    r.phone or "",
+                    r.presence_state.value,
+                    "ON HOLIDAY/LEAVE"
+                    if r.is_on_leave_ignored
+                    else ("OVERDUE OUTSIDE" if r.is_overdue_outside else "NORMAL"),
+                    (
+                        f"{r.leave_ignored_from.astimezone(_IST_TZ).strftime('%d-%b %H:%M')} -> "
+                        f"{r.leave_ignored_until.astimezone(_IST_TZ).strftime('%d-%b %H:%M')}"
+                    )
+                    if r.leave_ignored_from and r.leave_ignored_until
+                    else "",
+                ]
+                for r in tracker.items
+            ]
+            file_stem = f"afs_sulur_living_in_{stamp}"
+        elif norm_kind == "logs":
+            log_rows = await self.search_gate_logs(
+                session,
+                name=name,
+                gate_id=gate_id,
+                unit_or_org=unit_or_org,
+                residency_type=residency_type,
+                decision=decision,
+                from_time=from_time,
+                to_time=to_time,
+                limit=500,
+            )
+            title = "AFS Sulur — Gate Transaction Logs"
+            subtitle = f"Exported {len(log_rows)} transactions at {stamp} IST"
+            headers = [
+                "Time (IST)",
+                "Pass Number",
+                "Name",
+                "Category",
+                "Residency",
+                "Unit",
+                "Gate",
+                "Method",
+                "Decision",
+                "Presence",
+            ]
+            rows = [
+                [
+                    tx.event_time.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M:%S"),
+                    tx.service_no_snapshot or str(tx.device_pin),
+                    tx.full_name_snapshot or "",
+                    tx.category_snapshot or "",
+                    tx.residency_type or "",
+                    tx.unit_or_org or "",
+                    tx.gate_id,
+                    tx.verify_method.value,
+                    tx.decision.value,
+                    tx.resulting_presence.value if tx.resulting_presence else "",
+                ]
+                for tx in log_rows
+            ]
+            file_stem = f"afs_sulur_gate_logs_{stamp}"
+        else:
+            muster = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=exclude_quarter_residents,
+                residency_type=residency_type,
+                unit_or_org=unit_or_org,
+                gate_id=gate_id,
+            )
+            title = "AFS Sulur — Station Emergency Evacuation & Presence Muster"
+            subtitle = f"Total Inside: {len(muster)} | Generated: {stamp} IST"
+            headers = [
+                "Type",
+                "Identifier",
+                "Name / Vehicle",
+                "Category / Zone",
+                "Residency",
+                "Unit / Host",
+                "Phone",
+                "Gate",
+                "Entered (IST)",
+                "Duration (min)",
+                "Overstay",
+            ]
+            rows = [
+                [
+                    item.subject_kind.value,
+                    item.identifier_code,
+                    item.display_name,
+                    item.category_or_zone,
+                    item.residency_type or "",
+                    item.unit_or_host or "",
+                    item.phone or "",
+                    item.gate_id,
+                    item.entered_at.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                    item.duration_inside_minutes,
+                    "YES" if item.is_overstay else "NO",
+                ]
+                for item in muster
+            ]
+            file_stem = f"afs_sulur_evacuation_roll_{stamp}"
+
+        if norm_fmt == "pdf":
+            return (
+                build_tabular_pdf_bytes(title=title, subtitle=subtitle, headers=headers, rows=rows),
+                "application/pdf",
+                f"{file_stem}.pdf",
+            )
+        if norm_fmt == "docx":
+            return (
+                build_tabular_docx_bytes(title=title, subtitle=subtitle, headers=headers, rows=rows),
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                f"{file_stem}.docx",
+            )
+        if norm_fmt == "xlsx":
+            return (
+                build_tabular_xlsx_bytes(sheet_name=norm_kind or "Report", headers=headers, rows=rows),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                f"{file_stem}.xlsx",
+            )
+        buf = io.StringIO(newline="")
+        writer = csv.writer(buf, lineterminator="\r\n")
+        writer.writerow(headers)
+        for row in rows:
+            writer.writerow(["" if v is None else str(v) for v in row])
+        return buf.getvalue().encode("utf-8"), "text/csv; charset=utf-8", f"{file_stem}.csv"
 
     async def export_evacuation_roll_csv(
         self,
@@ -1592,7 +2335,7 @@ class CommandWatchdogService:
                     item.display_name,
                     item.category_or_zone,
                     item.unit_or_host or "",
-                    item.residency_type.value if item.residency_type is not None else "",
+                    str(item.residency_type) if item.residency_type is not None else "",
                     item.gate_id,
                     entered_ist,
                     str(item.duration_inside_minutes),

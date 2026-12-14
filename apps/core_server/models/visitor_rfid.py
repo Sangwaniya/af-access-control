@@ -1,6 +1,6 @@
 """SQLAlchemy 2.0 models for 001-200 RFID card pool, visitor passes, and BA checks."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -14,6 +14,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    Time,
 )
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -76,7 +77,10 @@ class VisitorPass(Base):
     pass_number: Mapped[str] = mapped_column(String(48), unique=True, index=True, nullable=False)
     visitor_full_name: Mapped[str] = mapped_column(String(160), index=True, nullable=False)
     visitor_phone: Mapped[str | None] = mapped_column(String(32), nullable=True)
+    visitor_gender: Mapped[str | None] = mapped_column(String(32), nullable=True)
     locality_summary: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    permanent_address: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    id_card_number_masked: Mapped[str | None] = mapped_column(String(64), nullable=True)
     id_verification_source: Mapped[str] = mapped_column(String(32), nullable=False)
     id_redaction_status: Mapped[str] = mapped_column(
         String(32),
@@ -84,6 +88,21 @@ class VisitorPass(Base):
         nullable=False,
     )
     visitor_photo_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    visit_kind: Mapped[str] = mapped_column(
+        String(32),
+        default="PERSONAL",
+        server_default="PERSONAL",
+        nullable=False,
+    )
+    place_of_visit: Mapped[str | None] = mapped_column(String(160), nullable=True)
+    rc_dl_verified: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    nationality: Mapped[str] = mapped_column(
+        String(64),
+        default="INDIAN",
+        server_default="INDIAN",
+        nullable=False,
+    )
+    remarks: Mapped[str | None] = mapped_column(String(255), nullable=True)
     assigned_zone: Mapped[SecurityZone] = mapped_column(
         Enum(SecurityZone, native_enum=False, length=32),
         index=True,
@@ -113,9 +132,21 @@ class VisitorPass(Base):
     purpose_of_visit: Mapped[str] = mapped_column(String(240), nullable=False)
     checked_in_gate_id: Mapped[str] = mapped_column(String(64), nullable=False)
     valid_from: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    valid_from_time: Mapped[time] = mapped_column(
+        Time,
+        default=lambda: time(0, 0),
+        server_default="00:00:00",
+        nullable=False,
+    )
     valid_until: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         index=True,
+        nullable=False,
+    )
+    valid_until_time: Mapped[time] = mapped_column(
+        Time,
+        default=lambda: time(23, 59),
+        server_default="23:59:00",
         nullable=False,
     )
     checked_out_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

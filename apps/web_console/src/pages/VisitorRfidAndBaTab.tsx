@@ -3,6 +3,7 @@ import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
+import { CheckboxInput } from "@astryxdesign/core/CheckboxInput";
 import { Divider } from "@astryxdesign/core/Divider";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Grid } from "@astryxdesign/core/Grid";
@@ -31,10 +32,14 @@ import {
   apiRequest,
   buildEdgeHardwareWsUrl,
   edgeHardwareRequest,
+  fetchAuthorizedImageDataUrl,
   fetchEdgeHardwareCapabilities,
+  fileToBase64,
   formatIstTimestamp,
+  runVisitorRfidDailyReset,
   type EdgeHardwareEndpoint,
 } from "../api/client";
+import { Time24Input } from "../components/Time24Input";
 import {
   STATION_GATES,
   type AdbBreathalyzerStatusResponse,
@@ -183,6 +188,17 @@ export function VisitorRfidAndBaTab({
   const [visitorFullName, setVisitorFullName] = useState("");
   const [visitorPhone, setVisitorPhone] = useState("");
   const [localitySummary, setLocalitySummary] = useState("");
+  const [visitorGender, setVisitorGender] = useState("");
+  const [permanentAddress, setPermanentAddress] = useState("");
+  const [idCardNumber, setIdCardNumber] = useState("");
+  const [visitKind, setVisitKind] = useState<"CASUAL" | "SERVICE">("CASUAL");
+  const [placeOfVisit, setPlaceOfVisit] = useState("");
+  const [rcDlVerified, setRcDlVerified] = useState(false);
+  const [nationality, setNationality] = useState("Indian");
+  const [remarks, setRemarks] = useState("");
+  const [validFromTime, setValidFromTime] = useState("08:00");
+  const [validUntilTime, setValidUntilTime] = useState("18:00");
+  const [uploadedPhotoB64, setUploadedPhotoB64] = useState<string | null>(null);
   const [assignedZone, setAssignedZone] =
     useState<SecurityZone>("DOMESTIC_GREEN");
   const [selectedSubzones, setSelectedSubzones] = useState<string[]>(["COM"]);
@@ -192,11 +208,13 @@ export function VisitorRfidAndBaTab({
   const [purposeOfVisit, setPurposeOfVisit] = useState("Official / Domestic Visit");
   const [checkedInGate, setCheckedInGate] = useState("G2_MAIN");
 
+  const [showRfidPool, setShowRfidPool] = useState(false);
   const [rfidFilter, setRfidFilter] = useState<RfidGridFilter>("MATCH_ZONE");
   const [selectedRfidCard, setSelectedRfidCard] = useState<number | null>(null);
   const [printablePass, setPrintablePass] = useState<VisitorPassResponse | null>(
     null
   );
+  const [printablePhotoUrl, setPrintablePhotoUrl] = useState<string | null>(null);
 
   const [baGateId, setBaGateId] = useState("G2_MAIN");
   const [analyzerSerial, setAnalyzerSerial] = useState("BA-ALK-SULUR-01");
@@ -628,8 +646,19 @@ export function VisitorRfidAndBaTab({
               locality_summary: isBuiltinFieldVisible(activeSchema, "locality_summary", true)
                 ? localitySummary.trim() || null
                 : null,
+              visitor_gender: visitorGender.trim() || null,
+              permanent_address: permanentAddress.trim() || null,
+              id_card_number_masked: idCardNumber.trim() || null,
+              visit_kind: visitKind,
+              place_of_visit: placeOfVisit.trim() || null,
+              rc_dl_verified: rcDlVerified,
+              nationality: nationality.trim() || "Indian",
+              remarks: remarks.trim() || null,
+              valid_from_time: validFromTime || "08:00",
+              valid_until_time: validUntilTime || "18:00",
               id_verification_source: parsedQr ? "OFFLINE_QR_SCAN" : "MANUAL_GOVT_ID",
-              visitor_photo_b64: parsedQr?.embedded_photo_b64 ?? null,
+              visitor_photo_b64:
+                uploadedPhotoB64 ?? parsedQr?.embedded_photo_b64 ?? null,
               assigned_zone: assignedZone,
               granular_subzones: isBuiltinFieldVisible(
                 activeSchema,
@@ -650,6 +679,21 @@ export function VisitorRfidAndBaTab({
           }
         );
         setPrintablePass(created);
+        setPrintablePhotoUrl(
+          uploadedPhotoB64
+            ? `data:image/jpeg;base64,${uploadedPhotoB64}`
+            : parsedQr?.embedded_photo_b64
+              ? `data:image/jpeg;base64,${parsedQr.embedded_photo_b64}`
+              : null
+        );
+        if (created.has_visitor_photo) {
+          void fetchAuthorizedImageDataUrl(
+            `/api/v1/visitors/passes/${created.id}/photo`,
+            token
+          ).then((url) => {
+            if (url) setPrintablePhotoUrl(url);
+          });
+        }
         setStatusMsg(
           `Issued Visitor Pass ${created.pass_number} for ${created.visitor_full_name}${
             created.rfid_card_label ? ` (RFID ${created.rfid_card_label})` : ""
@@ -1062,7 +1106,98 @@ export function VisitorRfidAndBaTab({
                       value={purposeOfVisit}
                       onChange={setPurposeOfVisit}
                     />
+                    <Selector
+                      placement="below"
+                      label="Visit Type (Casual / Service)"
+                      value={visitKind}
+                      onChange={(v) =>
+                        setVisitKind((v as "CASUAL" | "SERVICE") ?? "CASUAL")
+                      }
+                      options={[
+                        { value: "CASUAL", label: "Casual / Personal Visit" },
+                        { value: "SERVICE", label: "Service / Official Work" },
+                      ]}
+                    />
+                    <Selector
+                      placement="below"
+                      label="Visitor Gender"
+                      hasClear
+                      value={visitorGender || null}
+                      onChange={(v) => setVisitorGender(v ?? "")}
+                      options={[
+                        { value: "Male", label: "Male" },
+                        { value: "Female", label: "Female" },
+                        { value: "Other", label: "Other" },
+                      ]}
+                    />
+                    <TextInput
+                      label="Place of Visit (Quarter / Unit / Shop)"
+                      value={placeOfVisit}
+                      onChange={setPlaceOfVisit}
+                      isOptional
+                      placeholder="e.g., MES Office / Qtr 14-B"
+                    />
+                    <TextInput
+                      label="Permanent Address"
+                      value={permanentAddress}
+                      onChange={setPermanentAddress}
+                      isOptional
+                      placeholder="Home town / district / state"
+                    />
+                    <TextInput
+                      label="Govt ID / Aadhaar No (12-digit auto-masked)"
+                      value={idCardNumber}
+                      onChange={setIdCardNumber}
+                      isOptional
+                      placeholder="Aadhaar masks to XXXX-XXXX-1234"
+                    />
+                    <TextInput
+                      label="Nationality"
+                      value={nationality}
+                      onChange={setNationality}
+                      isOptional
+                    />
+                    <Time24Input
+                      label="Entry Time IST (24H)"
+                      value={validFromTime}
+                      onChange={(v) => setValidFromTime(v ? v.slice(0, 5) : "08:00")}
+                    />
+                    <Time24Input
+                      label="Expected Exit Time IST (24H)"
+                      value={validUntilTime}
+                      onChange={(v) => setValidUntilTime(v ? v.slice(0, 5) : "18:00")}
+                    />
+                    <TextInput
+                      label="Remarks / Escort Note"
+                      value={remarks}
+                      onChange={setRemarks}
+                      isOptional
+                    />
                   </Grid>
+                  <HStack gap={3} wrap="wrap" vAlign="center">
+                    <CheckboxInput
+                      label="Vehicle RC / DL Visually Checked at Gate"
+                      value={rcDlVerified}
+                      onChange={setRcDlVerified}
+                    />
+                    <label>
+                      <Text size="sm" weight="semibold">
+                        Upload / Capture Visitor Photo (Optional)
+                      </Text>
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                          const f = e.target.files?.[0];
+                          if (!f) {
+                            setUploadedPhotoB64(null);
+                            return;
+                          }
+                          void fileToBase64(f).then(setUploadedPhotoB64);
+                        }}
+                      />
+                    </label>
+                  </HStack>
                 </VStack>
               </Card>
 
@@ -1243,93 +1378,141 @@ export function VisitorRfidAndBaTab({
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                     <VStack gap={0.5}>
                       <Heading level={3}>
-                        3. Visual 001–200 RFID Card Pool Picker
+                        3. Station RFID Card Assignment (001–200)
                       </Heading>
                       <Text type="supporting" color="secondary">
                         Available: {rfidCounts.available} · Issued: {rfidCounts.issued} · Lost/Retired: {rfidCounts.retiredOrLost}
                       </Text>
                     </VStack>
-                    {me.role === "MASTER_ADMIN" && rfidCounts.total === 0 && (
+                    <HStack gap={1.5} wrap="wrap">
                       <Button
                         size="sm"
-                        variant="primary"
-                        label="Seed 200-Card Pool (001–200)"
-                        onClick={() => void handleSeedRfidPool()}
+                        variant="secondary"
+                        label={
+                          showRfidPool
+                            ? "Hide 200-RFID Pool Grid"
+                            : "Show 200-RFID Pool"
+                        }
+                        onClick={() => setShowRfidPool((prev) => !prev)}
                       />
-                    )}
-                  </HStack>
-
-                  <HStack gap={1.5} wrap="wrap">
-                    {(
-                      [
-                        { id: "MATCH_ZONE", label: "Match Selected Zone" },
-                        { id: "PINK_DOMESTIC", label: "Pink 001–120" },
-                        { id: "AMBER_SCHOOL", label: "Amber 121–160" },
-                        { id: "RED_TECHNICAL", label: "Red 161–200" },
-                        { id: "AVAILABLE_ONLY", label: "Available Only" },
-                        { id: "ALL", label: "All 200 Cards" },
-                      ] as const
-                    ).map((chip) => (
-                      <ToggleButton
-                        key={chip.id}
-                        label={chip.label}
-                        isPressed={rfidFilter === chip.id}
+                      <Button
                         size="sm"
-                        onPressedChange={() => setRfidFilter(chip.id)}
+                        variant="ghost"
+                        label="Run Daily RFID Reset"
+                        onClick={() =>
+                          void runVisitorRfidDailyReset(token).then(async (r) => {
+                            setStatusMsg(
+                              `Released ${r.released_count} expired visitor RFID card(s).`
+                            );
+                            await loadAll();
+                          })
+                        }
                       />
-                    ))}
+                      {me.role === "MASTER_ADMIN" && rfidCounts.total === 0 && (
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          label="Seed 200-Card Pool (001–200)"
+                          onClick={() => void handleSeedRfidPool()}
+                        />
+                      )}
+                    </HStack>
                   </HStack>
 
-                  {visibleRfidCards.length === 0 ? (
-                    <EmptyState
-                      title="No RFID cards in filter"
-                      description="Switch filter or seed the 200-card station pool."
-                      isCompact
-                    />
-                  ) : (
-                    <div
-                      className="afs-rfid-grid"
-                      role="listbox"
-                      aria-label="200-Card RFID Visual Grid"
-                    >
-                      {visibleRfidCards.map((card) => {
-                        const isAvail = card.status === "AVAILABLE";
-                        const isSel = selectedRfidCard === card.card_number;
-                        return (
-                          <button
-                            key={card.card_number}
-                            type="button"
-                            className={`afs-rfid-tile ${tileBatchClass(
-                              card.color_batch
-                            )} ${isSel ? "is-selected" : ""}`}
-                            disabled={!isAvail}
-                            aria-selected={isSel}
-                            aria-label={`RFID Card ${String(card.card_number).padStart(
-                              3,
-                              "0"
-                            )} ${RFID_BATCH_LABELS[card.color_batch]} ${
-                              RFID_STATUS_LABELS[card.status]
-                            }`}
-                            onClick={() =>
-                              setSelectedRfidCard((prev) =>
-                                prev === card.card_number
-                                  ? null
-                                  : card.card_number
-                              )
-                            }
-                          >
-                            <span>{String(card.card_number).padStart(3, "0")}</span>
-                            <span style={{ fontSize: "0.62rem", opacity: 0.85 }}>
-                              {card.status === "AVAILABLE"
-                                ? "FREE"
-                                : card.status === "ISSUED"
-                                ? "OUT"
-                                : "BLK"}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
+                  <Selector
+                    placement="below"
+                    label="Assign Available RFID Card (Quick Picker)"
+                    hasClear
+                    placeholder="None (Paper / Slipped Visitor)"
+                    value={
+                      selectedRfidCard !== null ? String(selectedRfidCard) : null
+                    }
+                    onChange={(val) =>
+                      setSelectedRfidCard(val ? Number(val) : null)
+                    }
+                    options={visibleRfidCards
+                      .filter((c) => c.status === "AVAILABLE")
+                      .map((c) => ({
+                        value: String(c.card_number),
+                        label: `#${String(c.card_number).padStart(3, "0")} — ${RFID_BATCH_LABELS[c.color_batch]}`,
+                      }))}
+                  />
+
+                  {showRfidPool && (
+                    <>
+                      <HStack gap={1.5} wrap="wrap">
+                        {(
+                          [
+                            { id: "MATCH_ZONE", label: "Match Selected Zone" },
+                            { id: "PINK_DOMESTIC", label: "Pink 001–120" },
+                            { id: "AMBER_SCHOOL", label: "Amber 121–160" },
+                            { id: "RED_TECHNICAL", label: "Red 161–200" },
+                            { id: "AVAILABLE_ONLY", label: "Available Only" },
+                            { id: "ALL", label: "All 200 Cards" },
+                          ] as const
+                        ).map((chip) => (
+                          <ToggleButton
+                            key={chip.id}
+                            label={chip.label}
+                            isPressed={rfidFilter === chip.id}
+                            size="sm"
+                            onPressedChange={() => setRfidFilter(chip.id)}
+                          />
+                        ))}
+                      </HStack>
+
+                      {visibleRfidCards.length === 0 ? (
+                        <EmptyState
+                          title="No RFID cards in filter"
+                          description="Switch filter or seed the 200-card station pool."
+                          isCompact
+                        />
+                      ) : (
+                        <div
+                          className="afs-rfid-grid"
+                          role="listbox"
+                          aria-label="200-Card RFID Visual Grid"
+                        >
+                          {visibleRfidCards.map((card) => {
+                            const isAvail = card.status === "AVAILABLE";
+                            const isSel = selectedRfidCard === card.card_number;
+                            return (
+                              <button
+                                key={card.card_number}
+                                type="button"
+                                className={`afs-rfid-tile ${tileBatchClass(
+                                  card.color_batch
+                                )} ${isSel ? "is-selected" : ""}`}
+                                disabled={!isAvail}
+                                aria-selected={isSel}
+                                aria-label={`RFID Card ${String(card.card_number).padStart(
+                                  3,
+                                  "0"
+                                )} ${RFID_BATCH_LABELS[card.color_batch]} ${
+                                  RFID_STATUS_LABELS[card.status]
+                                }`}
+                                onClick={() =>
+                                  setSelectedRfidCard((prev) =>
+                                    prev === card.card_number
+                                      ? null
+                                      : card.card_number
+                                  )
+                                }
+                              >
+                                <span>{String(card.card_number).padStart(3, "0")}</span>
+                                <span style={{ fontSize: "0.62rem", opacity: 0.85 }}>
+                                  {card.status === "AVAILABLE"
+                                    ? "FREE"
+                                    : card.status === "ISSUED"
+                                      ? "OUT"
+                                      : "BLK"}
+                                </span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
                   )}
 
                   <Divider />
@@ -1384,10 +1567,33 @@ export function VisitorRfidAndBaTab({
                           <strong>AFS SULUR · VISITOR GATE PASS</strong>
                           <strong>{printablePass.printable_pass_summary.pass_number}</strong>
                         </HStack>
+                        {printablePhotoUrl && (
+                          <img
+                            src={printablePhotoUrl}
+                            alt={`Visitor ${printablePass.visitor_full_name}`}
+                            style={{
+                              width: 72,
+                              height: 84,
+                              objectFit: "cover",
+                              borderRadius: 6,
+                            }}
+                          />
+                        )}
                         <div>
                           <strong>Visitor:</strong>{" "}
                           {printablePass.printable_pass_summary.visitor_full_name}
+                          {printablePass.visitor_gender
+                            ? ` (${printablePass.visitor_gender})`
+                            : ""}
                         </div>
+                        {(printablePass.visit_kind || printablePass.place_of_visit) && (
+                          <div>
+                            <strong>Visit:</strong> {printablePass.visit_kind ?? "CASUAL"}
+                            {printablePass.place_of_visit
+                              ? ` · Place: ${printablePass.place_of_visit}`
+                              : ""}
+                          </div>
+                        )}
                         <div>
                           <strong>DPDP-23 Verification:</strong>{" "}
                           {printablePass.printable_pass_summary.id_redaction_status}

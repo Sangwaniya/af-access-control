@@ -21,14 +21,15 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { StatusDot } from "@astryxdesign/core/StatusDot";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
   apiRequestBlob,
+  fetchAuthorizedImageDataUrl,
   formatIstTimestamp,
   formatValidityWindow24h,
 } from "../api/client";
+import { Time24Input } from "./Time24Input";
 import {
   STATION_GATES,
   type ApproverStampRecord,
@@ -278,6 +279,9 @@ export function EntityInspectorDrawer({
   const [formAttachments, setFormAttachments] = useState<
     FormAttachmentSummaryResponse[]
   >([]);
+  const [profilePhotoUrl, setProfilePhotoUrl] = useState<string | null>(null);
+  const [visitorPhotoUrl, setVisitorPhotoUrl] = useState<string | null>(null);
+  const [showVehiclePermitPrint, setShowVehiclePermitPrint] = useState(false);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
@@ -307,6 +311,9 @@ export function EntityInspectorDrawer({
     setIsEditingProfile(false);
     setPassCardOpen(false);
     setFormAttachments([]);
+    setProfilePhotoUrl(null);
+    setVisitorPhotoUrl(null);
+    setShowVehiclePermitPrint(false);
     setLocalShifts(getAllAvailableLocalShifts());
     if (!entity) {
       return;
@@ -325,6 +332,14 @@ export function EntityInspectorDrawer({
         // Ignore if endpoint is unmocked or entity has no attachments
       });
     if (entity.kind === "IDENTITY") {
+      if (entity.data.has_profile_photo !== false) {
+        void fetchAuthorizedImageDataUrl(
+          `/api/v1/biometrics/identities/${entity.data.id}/photo`,
+          token
+        ).then((url) => {
+          if (active && url) setProfilePhotoUrl(url);
+        });
+      }
       setDrawerGates(
         hydratePermSelectionsFromIdentity(
           entity.data.gate_permissions,
@@ -335,6 +350,15 @@ export function EntityInspectorDrawer({
       setRenewValidFromTime(entity.data.valid_from_time ?? "00:00");
       setRenewValidUntil(addDaysIso(365));
       setRenewValidUntilTime(entity.data.valid_until_time ?? "23:59");
+    } else if (entity.kind === "VISITOR_PASS") {
+      if (entity.data.has_visitor_photo) {
+        void fetchAuthorizedImageDataUrl(
+          `/api/v1/visitors/passes/${entity.data.id}/photo`,
+          token
+        ).then((url) => {
+          if (active && url) setVisitorPhotoUrl(url);
+        });
+      }
     } else if (entity.kind === "VEHICLE") {
       setRenewRc("");
       setRenewDl("");
@@ -662,6 +686,19 @@ export function EntityInspectorDrawer({
                         <Card padding={3}>
                           <VStack gap={2}>
                             <HStack gap={2} wrap="wrap" vAlign="center">
+                              {profilePhotoUrl && (
+                                <img
+                                  src={profilePhotoUrl}
+                                  alt={`${person.full_name} Pass Photo`}
+                                  style={{
+                                    width: 64,
+                                    height: 76,
+                                    objectFit: "cover",
+                                    borderRadius: 6,
+                                    border: "1px solid var(--color-border-subtle)",
+                                  }}
+                                />
+                              )}
                               <StatusDot
                                 variant={
                                   person.presence_state === "INSIDE"
@@ -696,7 +733,8 @@ export function EntityInspectorDrawer({
                                 {person.unit_or_org ?? "—"}
                               </MetadataListItem>
                               <MetadataListItem label="Residency">
-                                {RESIDENCY_LABELS[person.residency_type]}
+                                {RESIDENCY_LABELS[person.residency_type] ??
+                                  person.residency_type}
                               </MetadataListItem>
                               <MetadataListItem label="Quarter / Address">
                                 {person.quarter_or_address ?? "—"}
@@ -777,10 +815,8 @@ export function EntityInspectorDrawer({
                                     if (val) setRenewValidFrom(val);
                                   }}
                                 />
-                                <TimeInput
+                                <Time24Input
                                   label="From Time (24H)"
-                                  hourFormat="24h"
-                                  presentation="native"
                                   value={toIsoTimeString(renewValidFromTime, "00:00")}
                                   onChange={(val) =>
                                     setRenewValidFromTime(val ?? "00:00")
@@ -795,10 +831,8 @@ export function EntityInspectorDrawer({
                                     if (val) setRenewValidUntil(val);
                                   }}
                                 />
-                                <TimeInput
+                                <Time24Input
                                   label="Until Time (24H)"
-                                  hourFormat="24h"
-                                  presentation="native"
                                   value={toIsoTimeString(renewValidUntilTime, "23:59")}
                                   onChange={(val) =>
                                     setRenewValidUntilTime(val ?? "23:59")
@@ -1108,11 +1142,25 @@ export function EntityInspectorDrawer({
                                 {vp.printable_pass_summary.pass_number}
                               </Text>
                             </HStack>
+                            {visitorPhotoUrl && (
+                              <img
+                                src={visitorPhotoUrl}
+                                alt={`${vp.visitor_full_name} Photo`}
+                                style={{
+                                  width: 72,
+                                  height: 84,
+                                  objectFit: "cover",
+                                  borderRadius: 6,
+                                  border: "1px solid var(--color-border-subtle)",
+                                }}
+                              />
+                            )}
                             <Text>
                               Visitor:{" "}
                               <strong>
                                 {vp.printable_pass_summary.visitor_full_name}
                               </strong>
+                              {vp.visitor_gender ? ` (${vp.visitor_gender})` : ""}
                             </Text>
                             <Text>
                               Zone: {zoneMeta.label}{" "}
@@ -1120,6 +1168,18 @@ export function EntityInspectorDrawer({
                                 ", "
                               )}
                             </Text>
+                            {(vp.visit_kind || vp.place_of_visit) && (
+                              <Text>
+                                Visit: {vp.visit_kind ?? "CASUAL"}
+                                {vp.place_of_visit ? ` · Place: ${vp.place_of_visit}` : ""}
+                              </Text>
+                            )}
+                            {(vp.valid_from_time || vp.valid_until_time) && (
+                              <Text>
+                                Time Window (24H):{" "}
+                                {`${vp.valid_from_time ?? "08:00"} – ${vp.valid_until_time ?? "18:00"} IST`}
+                              </Text>
+                            )}
                             <Text>
                               Host: {vp.printable_pass_summary.host_summary}
                             </Text>
@@ -1390,36 +1450,89 @@ export function EntityInspectorDrawer({
                                     setRenewPermit(v ?? "");
                                   }}
                                 />
-                                <TimeInput
+                                <Time24Input
                                   label="Permit From Time (24H)"
-                                  hourFormat="24h"
-                                  presentation="native"
                                   value={toIsoTimeString(renewPermitFromTime, "00:00")}
                                   onChange={(v) =>
                                     setRenewPermitFromTime(v ?? "00:00")
                                   }
                                 />
-                                <TimeInput
+                                <Time24Input
                                   label="Permit Until Time (24H)"
-                                  hourFormat="24h"
-                                  presentation="native"
                                   value={toIsoTimeString(renewPermitUntilTime, "23:59")}
                                   onChange={(v) =>
                                     setRenewPermitUntilTime(v ?? "23:59")
                                   }
                                 />
                               </Grid>
-                              <Button
-                                size="sm"
-                                variant="primary"
-                                label="Approve & Renew Certificates"
-                                onClick={() =>
-                                  setPendingAction({
-                                    kind: "RENEW_VEHICLE_DOCS",
-                                  })
-                                }
-                              />
+                              <HStack gap={2} wrap="wrap">
+                                <Button
+                                  size="sm"
+                                  variant="primary"
+                                  label="Approve & Renew Certificates"
+                                  onClick={() =>
+                                    setPendingAction({
+                                      kind: "RENEW_VEHICLE_DOCS",
+                                    })
+                                  }
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  icon={<PrinterIcon width={14} height={14} />}
+                                  label="Vehicle Permit Print View"
+                                  onClick={() =>
+                                    setShowVehiclePermitPrint((prev) => !prev)
+                                  }
+                                />
+                              </HStack>
                             </VStack>
+                          </Card>
+                        )}
+
+                        {showVehiclePermitPrint && (
+                          <Card padding={3}>
+                            <div className="afs-printable-pass">
+                              <VStack gap={1}>
+                                <HStack hAlign="between" vAlign="center">
+                                  <Text weight="bold">
+                                    AIR FORCE STATION SULUR — VEHICLE PERMIT
+                                  </Text>
+                                  <Text type="code" weight="bold">
+                                    {veh.station_permit_no ?? veh.plate_number_normalized}
+                                  </Text>
+                                </HStack>
+                                <Text>
+                                  Registration: <strong>{veh.plate_number_normalized}</strong> ({veh.vehicle_category})
+                                </Text>
+                                <Text>
+                                  Owner: {veh.owner_rank_or_title ? `${veh.owner_rank_or_title} ` : ""}
+                                  {veh.owner_full_name} ({veh.owner_display_pass_code})
+                                </Text>
+                                <Text>Make &amp; Color: {veh.make_model} · {veh.color}</Text>
+                                <Text>
+                                  Permit Window (24H):{" "}
+                                  {formatValidityWindow24h(
+                                    veh.permit_valid_from,
+                                    veh.permit_valid_from_time,
+                                    veh.permit_valid_until,
+                                    veh.permit_valid_until_time
+                                  )}
+                                </Text>
+                                <Text>
+                                  Tier: {veh.compliance_report.alert_tier} · RFID Tag: {veh.rfid_tag_uid ?? "None"}
+                                </Text>
+                                <HStack hAlign="end">
+                                  <Button
+                                    size="sm"
+                                    variant="secondary"
+                                    icon={<PrinterIcon width={14} height={14} />}
+                                    label="Print Vehicle Permit"
+                                    onClick={() => window.print()}
+                                  />
+                                </HStack>
+                              </VStack>
+                            </div>
                           </Card>
                         )}
 

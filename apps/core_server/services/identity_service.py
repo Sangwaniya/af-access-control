@@ -12,6 +12,7 @@ from sqlalchemy import delete, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
+from core_server.models.biometric import BiometricCredential
 from core_server.models.device import DeviceRecord, GateAccessWindow
 from core_server.models.identity import (
     IdentityGatePermission,
@@ -35,6 +36,7 @@ from core_server.services.policy_governance_service import (
 from core_server.services.transaction_logger import TransactionLogger
 from core_server.services.vehicle_service import reinstate_owner_vehicles_in_session
 from shared_contracts.enums import (
+    BiometricCredentialKind,
     DeviceOperationalMode,
     EnrollmentModule,
     IdentityStatus,
@@ -44,6 +46,7 @@ from shared_contracts.enums import (
     RoleCapabilityKey,
     SponsorType,
     StationCategory,
+    SystemRole,
 )
 from shared_contracts.schemas import (
     ActivateStudentBiometricsRequest,
@@ -104,6 +107,7 @@ class _EnrollmentResolution:
     is_govt_employee: bool
     pv_status: PoliceVerificationStatus
     pv_reference_no: str | None
+    pv_reference_date: date | None
     pv_valid_until: date | None
     dormant_student: bool
     sponsor_drafts: list[_SponsorLinkDraft]
@@ -148,14 +152,28 @@ def _identity_audit_state(identity: IdentityProfile) -> dict[str, Any]:
         "rank_or_title": identity.rank_or_title,
         "unit_or_org": identity.unit_or_org,
         "trade_or_branch": identity.trade_or_branch,
-        "residency_type": identity.residency_type.value,
+        "residency_type": str(identity.residency_type),
         "quarter_or_address": identity.quarter_or_address,
         "phone": identity.phone,
+        "father_name": identity.father_name,
+        "gender": identity.gender,
+        "id_card_number_masked": identity.id_card_number_masked,
+        "date_of_birth": identity.date_of_birth.isoformat() if identity.date_of_birth else None,
+        "height_cm": identity.height_cm,
+        "eye_color": identity.eye_color,
+        "hair_color": identity.hair_color,
+        "visible_identification_mark": identity.visible_identification_mark,
+        "work_type": identity.work_type,
+        "work_place": identity.work_place,
+        "purpose_or_place": identity.purpose_or_place,
         "rfid_card_no": identity.rfid_card_no,
         "is_govt_employee": identity.is_govt_employee,
         "gov_id_verified_offline": identity.gov_id_verified_offline,
         "gov_id_type": identity.gov_id_type,
         "pv_reference_no": identity.pv_reference_no,
+        "pv_reference_date": (
+            identity.pv_reference_date.isoformat() if identity.pv_reference_date else None
+        ),
     }
 
 
@@ -191,15 +209,20 @@ class IdentityService:
         principal: OperatorPrincipal,
         check_custom_fields: bool = True,
         for_renewal: bool = False,
+        skip_capability_check: bool = False,
     ) -> tuple[date | None, dict[str, Any], StationPolicyPayload | None]:
         if self._policy_service is None:
             return pv_valid_until, dict(custom_metadata or {}), None
 
-        await self._policy_service.assert_role_capability(
-            session,
-            actor=principal,
-            capability_key=capability_for_enrollment_module(module),
-        )
+        if not skip_capability_check:
+            await self._policy_service.assert_enrollment_allowed(
+                session,
+                actor=principal,
+                module=module,
+                category=category,
+                valid_from=valid_from,
+                valid_until=valid_until,
+            )
         policy = await self._policy_service.get_active_policy(session)
         today_ist = datetime.now(_IST_TZ).date()
         anchor_date = max(valid_from, today_ist) if for_renewal else valid_from
@@ -337,6 +360,7 @@ class IdentityService:
                 is_govt_employee=True,
                 pv_status=PoliceVerificationStatus.NOT_REQUIRED,
                 pv_reference_no=None,
+                pv_reference_date=None,
                 pv_valid_until=None,
                 dormant_student=False,
                 sponsor_drafts=[],
@@ -357,6 +381,7 @@ class IdentityService:
                 is_govt_employee=payload.is_govt_employee,
                 pv_status=PoliceVerificationStatus.NOT_REQUIRED,
                 pv_reference_no=None,
+                pv_reference_date=None,
                 pv_valid_until=None,
                 dormant_student=False,
                 sponsor_drafts=[
@@ -403,6 +428,7 @@ class IdentityService:
                 is_govt_employee=False,
                 pv_status=payload.pv_status,
                 pv_reference_no=payload.pv_reference_no,
+                pv_reference_date=payload.pv_reference_date,
                 pv_valid_until=payload.pv_valid_until,
                 dormant_student=False,
                 sponsor_drafts=drafts,
@@ -456,6 +482,7 @@ class IdentityService:
                 is_govt_employee=False,
                 pv_status=payload.pv_status,
                 pv_reference_no=payload.pv_reference_no,
+                pv_reference_date=payload.pv_reference_date,
                 pv_valid_until=payload.pv_valid_until,
                 dormant_student=False,
                 sponsor_drafts=drafts,
@@ -481,6 +508,7 @@ class IdentityService:
                 is_govt_employee=False,
                 pv_status=PoliceVerificationStatus.NOT_REQUIRED,
                 pv_reference_no=None,
+                pv_reference_date=None,
                 pv_valid_until=None,
                 dormant_student=False,
                 sponsor_drafts=[],
@@ -502,6 +530,7 @@ class IdentityService:
                 is_govt_employee=False,
                 pv_status=PoliceVerificationStatus.NOT_REQUIRED,
                 pv_reference_no=None,
+                pv_reference_date=None,
                 pv_valid_until=None,
                 dormant_student=True,
                 sponsor_drafts=[],
@@ -545,6 +574,7 @@ class IdentityService:
             is_govt_employee=False,
             pv_status=PoliceVerificationStatus.NOT_REQUIRED,
             pv_reference_no=None,
+            pv_reference_date=None,
             pv_valid_until=None,
             dormant_student=False,
             sponsor_drafts=[],
@@ -786,6 +816,21 @@ class IdentityService:
             for row in school_rows
         ]
 
+        has_profile_photo = (
+            await session.execute(
+                select(BiometricCredential.id)
+                .where(
+                    BiometricCredential.identity_id == identity.id,
+                    BiometricCredential.credential_kind.in_(
+                        [
+                            BiometricCredentialKind.USER_REFERENCE_PIC,
+                            BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                        ]
+                    ),
+                )
+                .limit(1)
+            )
+        ).scalar_one_or_none() is not None
         safe_metadata = scrub_value(dict(identity.custom_metadata))
         return IdentityDetailResponse(
             id=identity.id,
@@ -799,16 +844,32 @@ class IdentityService:
             full_name=identity.full_name,
             unit_or_org=identity.unit_or_org,
             trade_or_branch=identity.trade_or_branch,
-            residency_type=identity.residency_type,
+            residency_type=str(identity.residency_type),
             quarter_or_address=identity.quarter_or_address,
             phone=identity.phone,
             rfid_card_no=identity.rfid_card_no,
             is_govt_employee=identity.is_govt_employee,
             pv_status=identity.pv_status,
             pv_reference_no=identity.pv_reference_no,
+            pv_reference_date=identity.pv_reference_date,
             pv_valid_until=identity.pv_valid_until,
             gov_id_verified_offline=identity.gov_id_verified_offline,
             gov_id_type=identity.gov_id_type,
+            father_name=identity.father_name,
+            gender=identity.gender,
+            id_card_number_masked=identity.id_card_number_masked,
+            date_of_birth=identity.date_of_birth,
+            height_cm=identity.height_cm,
+            eye_color=identity.eye_color,
+            hair_color=identity.hair_color,
+            visible_identification_mark=identity.visible_identification_mark,
+            work_type=identity.work_type,
+            work_place=identity.work_place,
+            purpose_or_place=identity.purpose_or_place,
+            has_profile_photo=has_profile_photo,
+            leave_ignored_from=_ensure_aware_utc(identity.leave_ignored_from),
+            leave_ignored_until=_ensure_aware_utc(identity.leave_ignored_until),
+            leave_reason=identity.leave_reason,
             valid_from=identity.valid_from,
             valid_from_time=(
                 identity.valid_from_time.strftime("%H:%M")
@@ -915,16 +976,34 @@ class IdentityService:
                 "rank_or_title": payload.rank_or_title,
                 "unit_or_org": payload.unit_or_org,
                 "trade_or_branch": payload.trade_or_branch,
-                "residency_type": payload.residency_type.value,
+                "residency_type": str(payload.residency_type),
                 "quarter_or_address": payload.quarter_or_address,
                 "phone": payload.phone,
                 "rfid_card_no": payload.rfid_card_no,
                 "gov_id_verified_offline": payload.gov_id_verified_offline,
                 "gov_id_type": payload.gov_id_type,
+                "father_name": payload.father_name,
+                "gender": payload.gender,
+                "id_card_number_masked": payload.id_card_number_masked,
+                "date_of_birth": payload.date_of_birth.isoformat() if payload.date_of_birth else None,
+                "height_cm": payload.height_cm,
+                "eye_color": payload.eye_color,
+                "hair_color": payload.hair_color,
+                "visible_identification_mark": payload.visible_identification_mark,
+                "work_type": payload.work_type,
+                "work_place": payload.work_place,
+                "purpose_or_place": payload.purpose_or_place,
                 "valid_from": payload.valid_from.isoformat(),
+                "valid_from_time": payload.valid_from_time,
                 "valid_until": payload.valid_until.isoformat(),
+                "valid_until_time": payload.valid_until_time,
                 "pv_status": resolved.pv_status.value,
                 "pv_reference_no": resolved.pv_reference_no,
+                "pv_reference_date": (
+                    resolved.pv_reference_date.isoformat()
+                    if resolved.pv_reference_date is not None
+                    else None
+                ),
                 "pv_valid_until": (
                     effective_pv_valid_until.isoformat()
                     if effective_pv_valid_until is not None
@@ -1023,16 +1102,28 @@ class IdentityService:
             full_name=payload.full_name,
             unit_or_org=payload.unit_or_org,
             trade_or_branch=payload.trade_or_branch,
-            residency_type=payload.residency_type,
+            residency_type=str(payload.residency_type),
             quarter_or_address=payload.quarter_or_address,
             phone=payload.phone,
             rfid_card_no=payload.rfid_card_no,
             is_govt_employee=resolved.is_govt_employee,
             pv_status=resolved.pv_status,
             pv_reference_no=resolved.pv_reference_no,
+            pv_reference_date=resolved.pv_reference_date,
             pv_valid_until=effective_pv_valid_until,
             gov_id_verified_offline=payload.gov_id_verified_offline,
             gov_id_type=payload.gov_id_type,
+            father_name=payload.father_name,
+            gender=payload.gender,
+            id_card_number_masked=payload.id_card_number_masked,
+            date_of_birth=payload.date_of_birth,
+            height_cm=payload.height_cm,
+            eye_color=payload.eye_color,
+            hair_color=payload.hair_color,
+            visible_identification_mark=payload.visible_identification_mark,
+            work_type=payload.work_type,
+            work_place=payload.work_place,
+            purpose_or_place=payload.purpose_or_place,
             valid_from=payload.valid_from,
             valid_from_time=parse_time_24h_to_time(
                 payload.valid_from_time,
@@ -1509,6 +1600,8 @@ class IdentityService:
             identity.pv_status = payload.pv_status
         if payload.pv_reference_no is not None:
             identity.pv_reference_no = payload.pv_reference_no
+        if payload.pv_reference_date is not None:
+            identity.pv_reference_date = payload.pv_reference_date
         if (
             payload.pv_valid_until is not None
             or payload.pv_status is PoliceVerificationStatus.PROVISIONAL_ONLINE
@@ -1552,13 +1645,6 @@ class IdentityService:
     ) -> IdentityDetailResponse:
         """Edit mutable demographic, PV, or validity fields while keeping UID/PIN fixed."""
         identity = await self._get_identity_or_404(session, identity_id)
-        if self._policy_service is not None:
-            await self._policy_service.assert_role_capability(
-                session,
-                actor=principal,
-                capability_key=capability_for_enrollment_module(identity.enrollment_module),
-            )
-
         fields_set = payload.model_fields_set
         valid_from_changed = "valid_from" in fields_set and payload.valid_from is not None
         valid_until_changed = "valid_until" in fields_set and payload.valid_until is not None
@@ -1572,6 +1658,28 @@ class IdentityService:
             if valid_until_changed and payload.valid_until is not None
             else identity.valid_until
         )
+        restricted_feeder_keys = {
+            "valid_from",
+            "valid_until",
+            "valid_from_time",
+            "valid_until_time",
+            "residency_type",
+            "pv_status",
+            "pv_valid_until",
+        }
+        demographic_only_feeder_edit = (
+            principal.role is SystemRole.DATA_FEEDER
+            and not (restricted_feeder_keys & set(fields_set))
+        )
+        if self._policy_service is not None and not demographic_only_feeder_edit:
+            await self._policy_service.assert_enrollment_allowed(
+                session,
+                actor=principal,
+                module=identity.enrollment_module,
+                category=identity.category,
+                valid_from=new_valid_from,
+                valid_until=new_valid_until,
+            )
         new_from_time = parse_time_24h_to_time(
             payload.valid_from_time,
             default=getattr(identity, "valid_from_time", time(0, 0)),
@@ -1627,6 +1735,7 @@ class IdentityService:
                 principal=principal,
                 check_custom_fields=("custom_metadata" in fields_set),
                 for_renewal=not valid_from_changed,
+                skip_capability_check=True,
             )
 
         before_state = _identity_audit_state(identity)
@@ -1649,7 +1758,19 @@ class IdentityService:
             "phone",
             "rfid_card_no",
             "gov_id_type",
+            "father_name",
+            "gender",
+            "id_card_number_masked",
+            "date_of_birth",
+            "height_cm",
+            "eye_color",
+            "hair_color",
+            "visible_identification_mark",
+            "work_type",
+            "work_place",
+            "purpose_or_place",
             "pv_reference_no",
+            "pv_reference_date",
         ):
             if nullable_field in fields_set:
                 setattr(identity, nullable_field, getattr(payload, nullable_field))
@@ -1989,6 +2110,7 @@ class IdentityService:
         service_or_emp_no: str | None = None,
         full_name: str | None = None,
         unit_or_org: str | None = None,
+        residency_type: str | None = None,
         category: StationCategory | None = None,
         status: IdentityStatus | None = None,
         presence_state: PresenceState | None = None,
@@ -2013,6 +2135,10 @@ class IdentityService:
             stmt = stmt.where(IdentityProfile.full_name.ilike(f"%{full_name.strip()}%"))
         if unit_or_org is not None and unit_or_org.strip():
             stmt = stmt.where(IdentityProfile.unit_or_org.ilike(f"%{unit_or_org.strip()}%"))
+        if residency_type is not None and residency_type.strip():
+            stmt = stmt.where(
+                func.upper(IdentityProfile.residency_type) == residency_type.strip().upper()
+            )
         if category is not None:
             stmt = stmt.where(IdentityProfile.category == category)
         if status is not None:

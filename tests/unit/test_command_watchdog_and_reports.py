@@ -848,7 +848,7 @@ async def test_daily_unit_reports_search_entered_not_exited_and_evacuation_csv(
     ).json()
     assert daily["report_date_ist"] == today_ist.isoformat()
     assert daily["total_accepted_in"] >= 3  # officer + worker + visitor
-    assert daily["total_duplicate_ignored"] >= 1
+    assert daily["total_duplicate_ignored"] == 0
     assert daily["total_denied"] >= 1
     assert daily["unique_personnel_seen"] >= 2
     buckets = {b["unit_or_org"]: b for b in daily["unit_breakdown"]}

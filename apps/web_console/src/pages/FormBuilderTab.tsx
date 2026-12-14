@@ -872,6 +872,17 @@ export function FormBuilderTab({
     : [];
   const newTargetCategories = PASS_TARGET_CATEGORIES[newBaseTarget] ?? [];
 
+  if (me.role !== "MASTER_ADMIN") {
+    return (
+      <Banner
+        status="warning"
+        collapsible={false}
+        title="Super Admin Access Required"
+        description="Form Builder Studio is restricted strictly to MASTER_ADMIN accounts."
+      />
+    );
+  }
+
   return (
     <Section variant="transparent" maxWidth={1140}>
       <VStack gap={4}>

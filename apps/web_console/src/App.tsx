@@ -47,6 +47,7 @@ import { EnrollmentAndQrRenewTab } from "./pages/EnrollmentAndQrRenewTab";
 import { FormBuilderTab } from "./pages/FormBuilderTab";
 import { GateTvWallScreen } from "./pages/GateTvWallScreen";
 import { LoginScreen } from "./pages/LoginScreen";
+import { PassCardStudioTab } from "./pages/PassCardStudioTab";
 import { PolicyAndRuleStudioTab } from "./pages/PolicyAndRuleStudioTab";
 import { SystemHaAndUpgradeTab } from "./pages/SystemHaAndUpgradeTab";
 import { UniversalSearchTab } from "./pages/UniversalSearchTab";
@@ -65,6 +66,7 @@ export type AppTabId =
   | "users"
   | "policy"
   | "forms"
+  | "pass_cards"
   | "audit"
   | "system";
 
@@ -88,7 +90,7 @@ function parseRoute(pathname: string, search: string): ParsedRoute {
     return { kind: "LOGIN" };
   }
   const appMatch =
-    /^\/app\/(command|enrollment|visitors|ba_machine|vehicles|search|devices|users|policy|forms|audit|system)$/i.exec(
+    /^\/app\/(command|enrollment|visitors|ba_machine|vehicles|search|devices|users|policy|forms|pass_cards|audit|system)$/i.exec(
       cleanPath
     );
   if (appMatch && appMatch[1]) {
@@ -113,6 +115,7 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
   const canEnroll =
     me.role === "MASTER_ADMIN" ||
     me.role === "PASS_AUTHORIZER" ||
+    me.role === "DATA_FEEDER" ||
     caps.has("ENROLL_MASTER_PERSONNEL") ||
     caps.has("ENROLL_DEPENDENT_AND_DOMESTIC") ||
     caps.has("ENROLL_CONTRACTOR_AND_SCHOOL");
@@ -198,6 +201,11 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
     tabs.push({
       id: "forms",
       label: "Form Builder Studio",
+      section: "ADMIN",
+    });
+    tabs.push({
+      id: "pass_cards",
+      label: "Pass Card Studio",
       section: "ADMIN",
     });
     tabs.push({
@@ -695,6 +703,10 @@ export function App() {
             token={token}
             onTemplatesUpdated={refreshFormTemplatesOnly}
           />
+        )}
+
+        {effectiveTab === "pass_cards" && me.role === "MASTER_ADMIN" && (
+          <PassCardStudioTab me={me} token={token} />
         )}
 
         {effectiveTab === "audit" && me.role === "MASTER_ADMIN" && (

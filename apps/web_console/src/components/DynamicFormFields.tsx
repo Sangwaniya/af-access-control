@@ -17,8 +17,8 @@ import { Selector } from "@astryxdesign/core/Selector";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
-import { TimeInput } from "@astryxdesign/core/TimeInput";
 import { VStack } from "@astryxdesign/core/VStack";
+import { Time24Input } from "./Time24Input";
 import { apiRequest } from "../api/client";
 import type {
   FormAttachmentSummaryResponse,
@@ -205,11 +205,9 @@ export function SchemaAdaptableField({
 
   if (ftype === "TIME") {
     return (
-      <TimeInput
+      <Time24Input
         label={label}
         description={description}
-        hourFormat="24h"
-        presentation="native"
         value={value ? toIsoTimeString(value) : undefined}
         onChange={(v) => onChange(v ?? "")}
         isRequired={isReq}
@@ -463,13 +461,11 @@ export function DynamicFieldControl({
 
   if (field.field_type === "TIME") {
     return (
-      <TimeInput
+      <Time24Input
         label={field.label}
         description={field.help_text ?? undefined}
         value={toBrandedTime(value)}
         onChange={(t) => onChange(t ?? "")}
-        hourFormat="24h"
-        presentation="native"
         hasClear={!field.is_required}
         isRequired={field.is_required}
         isOptional={!field.is_required}

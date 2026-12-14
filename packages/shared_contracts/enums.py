@@ -83,7 +83,7 @@ class EnrollmentModule(StrEnum):
 
 
 class StationCategory(StrEnum):
-    """Granular 12 station access categories tracked by AFS Sulur."""
+    """Granular station access categories tracked by AFS Sulur."""
 
     IAF_SERVING = "IAF_SERVING"
     DEFENCE_CIVILIAN = "DEFENCE_CIVILIAN"
@@ -91,10 +91,12 @@ class StationCategory(StrEnum):
     DSC_PERSONNEL = "DSC_PERSONNEL"
     FAMILY_DEPENDENT = "FAMILY_DEPENDENT"
     DOMESTIC_SERVANT = "DOMESTIC_SERVANT"
+    DOMESTIC_SERVANT_FAMILY_GUEST = "DOMESTIC_SERVANT_FAMILY_GUEST"
     QUARTER_GUEST = "QUARTER_GUEST"
     MES_WORKER = "MES_WORKER"
     PARTNER_AGENCY = "PARTNER_AGENCY"
     COMMERCIAL_SHOP_MESS = "COMMERCIAL_SHOP_MESS"
+    SERVICE_VISITOR = "SERVICE_VISITOR"
     SCHOOL_GUARDIAN_STUDENT = "SCHOOL_GUARDIAN_STUDENT"
     EX_SERVICEMAN = "EX_SERVICEMAN"
 
@@ -130,6 +132,7 @@ class ResidencyType(StrEnum):
     INSIDE_QUARTER = "INSIDE_QUARTER"
     OUTSIDE_CIVIL = "OUTSIDE_CIVIL"
     INSTITUTIONAL_ENCLAVE = "INSTITUTIONAL_ENCLAVE"
+    LIVING_IN_CPL_BELOW = "LIVING_IN_CPL_BELOW"
 
 
 class PoliceVerificationStatus(StrEnum):
@@ -524,6 +527,7 @@ MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategor
     EnrollmentModule.DOMESTIC_AND_GUEST: frozenset(
         {
             StationCategory.DOMESTIC_SERVANT,
+            StationCategory.DOMESTIC_SERVANT_FAMILY_GUEST,
             StationCategory.QUARTER_GUEST,
         }
     ),
@@ -532,6 +536,7 @@ MODULE_ALLOWED_CATEGORIES: Final[dict[EnrollmentModule, frozenset[StationCategor
             StationCategory.MES_WORKER,
             StationCategory.PARTNER_AGENCY,
             StationCategory.COMMERCIAL_SHOP_MESS,
+            StationCategory.SERVICE_VISITOR,
         }
     ),
     EnrollmentModule.SCHOOL_AND_VETERAN: frozenset(

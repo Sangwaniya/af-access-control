@@ -24,7 +24,11 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import {
+  apiRequest,
+  downloadUniversalSearchExport,
+  formatIstTimestamp,
+} from "../api/client";
 import type {
   FormFieldConfig,
   FormTemplateResponse,
@@ -36,8 +40,9 @@ import type {
 import type { AppTabId } from "../App";
 import type { InspectedEntity } from "../components/EntityInspectorDrawer";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
-import { RefreshIcon, SearchIcon } from "../components/Icons";
+import { DownloadIcon, RefreshIcon, SearchIcon } from "../components/Icons";
 import { fetchInspectedEntity } from "../utils/entityLookup";
+import { RESIDENCY_LABELS } from "../utils/humanLabels";
 
 interface UniversalSearchTabProps {
   me: OperatorMeResponse;
@@ -89,6 +94,9 @@ export function UniversalSearchTab({
   const [selectedTemplateKey, setSelectedTemplateKey] = useState<string>("ALL");
   const [selectedFieldKey, setSelectedFieldKey] = useState<string>("ALL");
   const [fieldValueFilter, setFieldValueFilter] = useState("");
+  const [unitFilter, setUnitFilter] = useState("");
+  const [residencyFilter, setResidencyFilter] = useState<string>("");
+  const [presenceFilter, setPresenceFilter] = useState<string>("");
   const [viewMode, setViewMode] = useState<ViewMode>("CARDS");
 
   const [loading, setLoading] = useState(false);
@@ -160,6 +168,9 @@ export function UniversalSearchTab({
         params: {
           q: queryText.trim(),
           category: scopeFilter !== "ALL" ? scopeFilter : undefined,
+          unit_or_org: unitFilter.trim() || undefined,
+          residency_type: residencyFilter || undefined,
+          presence_state: presenceFilter || undefined,
           template_key:
             selectedTemplateKey !== "ALL" ? selectedTemplateKey : undefined,
           field_key: selectedFieldKey !== "ALL" ? selectedFieldKey : undefined,
@@ -179,6 +190,9 @@ export function UniversalSearchTab({
     token,
     queryText,
     scopeFilter,
+    unitFilter,
+    residencyFilter,
+    presenceFilter,
     selectedTemplateKey,
     selectedFieldKey,
     fieldValueFilter,
@@ -331,6 +345,9 @@ export function UniversalSearchTab({
     setSelectedTemplateKey("ALL");
     setSelectedFieldKey("ALL");
     setFieldValueFilter("");
+    setUnitFilter("");
+    setResidencyFilter("");
+    setPresenceFilter("");
   }
 
   const hits = searchResp?.hits ?? [];
@@ -361,6 +378,73 @@ export function UniversalSearchTab({
             label="Refresh Search"
             isLoading={loading}
             onClick={() => void executeSearch()}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<DownloadIcon width={14} height={14} />}
+            label="PDF"
+            onClick={() =>
+              void downloadUniversalSearchExport(
+                "pdf",
+                {
+                  q: queryText.trim() || undefined,
+                  category: scopeFilter !== "ALL" ? scopeFilter : undefined,
+                  unit_or_org: unitFilter.trim() || undefined,
+                  residency_type: residencyFilter || undefined,
+                  presence_state: presenceFilter || undefined,
+                  template_key:
+                    selectedTemplateKey !== "ALL" ? selectedTemplateKey : undefined,
+                  field_key: selectedFieldKey !== "ALL" ? selectedFieldKey : undefined,
+                  field_value: fieldValueFilter.trim() || undefined,
+                },
+                token
+              )
+            }
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            label="Word"
+            onClick={() =>
+              void downloadUniversalSearchExport(
+                "docx",
+                {
+                  q: queryText.trim() || undefined,
+                  category: scopeFilter !== "ALL" ? scopeFilter : undefined,
+                  unit_or_org: unitFilter.trim() || undefined,
+                  residency_type: residencyFilter || undefined,
+                  presence_state: presenceFilter || undefined,
+                  template_key:
+                    selectedTemplateKey !== "ALL" ? selectedTemplateKey : undefined,
+                  field_key: selectedFieldKey !== "ALL" ? selectedFieldKey : undefined,
+                  field_value: fieldValueFilter.trim() || undefined,
+                },
+                token
+              )
+            }
+          />
+          <Button
+            size="sm"
+            variant="secondary"
+            label="Excel"
+            onClick={() =>
+              void downloadUniversalSearchExport(
+                "xlsx",
+                {
+                  q: queryText.trim() || undefined,
+                  category: scopeFilter !== "ALL" ? scopeFilter : undefined,
+                  unit_or_org: unitFilter.trim() || undefined,
+                  residency_type: residencyFilter || undefined,
+                  presence_state: presenceFilter || undefined,
+                  template_key:
+                    selectedTemplateKey !== "ALL" ? selectedTemplateKey : undefined,
+                  field_key: selectedFieldKey !== "ALL" ? selectedFieldKey : undefined,
+                  field_value: fieldValueFilter.trim() || undefined,
+                },
+                token
+              )
+            }
           />
         </HStack>
       </HStack>
@@ -456,6 +540,37 @@ export function UniversalSearchTab({
                   onChange={setFieldValueFilter}
                   isOptional
                   placeholder="Exact or partial custom/built-in answer..."
+                />
+                <TextInput
+                  label="Unit / Squadron / Firm Filter"
+                  value={unitFilter}
+                  onChange={setUnitFilter}
+                  isOptional
+                  placeholder="e.g., 43 WING, 5 BRD"
+                />
+                <Selector
+                  placement="below"
+                  label="Residency Classification"
+                  value={residencyFilter}
+                  onChange={(v) => setResidencyFilter(v ?? "")}
+                  options={[
+                    { value: "", label: "All Residencies" },
+                    ...Object.entries(RESIDENCY_LABELS).map(([val, lbl]) => ({
+                      value: val,
+                      label: lbl,
+                    })),
+                  ]}
+                />
+                <Selector
+                  placement="below"
+                  label="Base Presence State"
+                  value={presenceFilter}
+                  onChange={(v) => setPresenceFilter(v ?? "")}
+                  options={[
+                    { value: "", label: "Inside & Outside (All)" },
+                    { value: "INSIDE", label: "Currently Inside Base" },
+                    { value: "OUTSIDE", label: "Currently Outside Base" },
+                  ]}
                 />
               </Grid>
             </VStack>

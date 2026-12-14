@@ -336,7 +336,7 @@ class EdgeStore:
             rank_or_title=row["rank_or_title"],
             category=StationCategory(row["category"]),
             unit_or_org=row["unit_or_org"],
-            residency_type=ResidencyType(row["residency_type"]),
+            residency_type=str(row["residency_type"]),
             status=IdentityStatus(row["status"]),
             pv_status=PoliceVerificationStatus(row["pv_status"]),
             valid_from=date.fromisoformat(row["valid_from"]),
@@ -364,7 +364,7 @@ class EdgeStore:
                 StationCategory(row["owner_category"]) if row["owner_category"] else None
             ),
             owner_residency_type=(
-                ResidencyType(row["owner_residency_type"]) if row["owner_residency_type"] else None
+                str(row["owner_residency_type"]) if row["owner_residency_type"] else None
             ),
             owner_pv_status=(
                 PoliceVerificationStatus(row["owner_pv_status"]) if row["owner_pv_status"] else None
@@ -702,7 +702,7 @@ class EdgeStore:
                             person.rank_or_title,
                             person.category.value,
                             person.unit_or_org,
-                            person.residency_type.value,
+                            str(person.residency_type),
                             person.status.value,
                             person.pv_status.value,
                             person.valid_from.isoformat(),
@@ -787,7 +787,7 @@ class EdgeStore:
                             veh.owner_status.value if veh.owner_status else None,
                             veh.owner_valid_until.isoformat() if veh.owner_valid_until else None,
                             veh.owner_category.value if veh.owner_category else None,
-                            veh.owner_residency_type.value if veh.owner_residency_type else None,
+                            str(veh.owner_residency_type) if veh.owner_residency_type else None,
                             veh.owner_pv_status.value if veh.owner_pv_status else None,
                             json.dumps(veh.owner_custom_metadata),
                             veh.vehicle_category.value,

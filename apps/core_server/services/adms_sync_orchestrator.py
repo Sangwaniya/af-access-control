@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from typing import Literal
 from urllib.parse import parse_qsl
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.models.adms_queue import DeviceCommandQueue
@@ -89,6 +89,19 @@ _USERINFO_VERBS = frozenset(
     }
 )
 _ALL_IDENTITY_SYNC_VERBS = _USERINFO_VERBS | _BIOMETRIC_UPSERT_VERBS
+_DUPLICATE_INTERVAL_OPTION_MODES = frozenset(
+    {
+        DeviceOperationalMode.BIDIRECTIONAL_GATE,
+        DeviceOperationalMode.HANDHELD_ROAMING,
+    }
+)
+
+
+def compute_device_duplicate_interval_minutes(duplicate_cooldown_sec: int) -> int:
+    """Convert backend second-level duplicate cooldown into integer ADMS option minutes."""
+    if duplicate_cooldown_sec <= 0:
+        return 0
+    return max(1, (duplicate_cooldown_sec + 30) // 60)
 
 
 class AdmsDeviceNotFoundError(LookupError):
@@ -188,6 +201,22 @@ def _parse_ack_lines(raw_body: str) -> list[tuple[int, int, str]]:
 def build_adms_queue_aad_context(device_serial: str, command_uid: UUID) -> str:
     """Return canonical AES-256-GCM AAD context binding an encrypted queue payload."""
     return f"adms_queue:{device_serial}:{command_uid}"
+
+
+def is_operator_device_super_admin_active(
+    operator: SystemOperator,
+    *,
+    today_ist: date,
+) -> bool:
+    """Return True when operator holds an active, unexpired standby Device Super Admin grant."""
+    if not operator.is_active or not operator.is_device_super_admin:
+        return False
+    if operator.device_pin is None:
+        return False
+    return not (
+        operator.device_admin_valid_until is not None
+        and operator.device_admin_valid_until < today_ist
+    )
 
 
 def _format_operator_userinfo_command(operator: SystemOperator) -> str:
@@ -425,12 +454,68 @@ class AdmsSyncOrchestrator:
         device_serial: str,
         now_utc: datetime | None = None,
     ) -> int:
-        approving_ops = (
+        effective_now = _ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        today_ist = effective_now.astimezone(_IST_TZ).date()
+        candidate_ops = (
             (
                 await session.execute(
                     select(SystemOperator).where(
                         SystemOperator.is_active.is_(True),
-                        SystemOperator.can_approve_passes.is_(True),
+                        SystemOperator.device_pin.is_not(None),
+                        or_(
+                            SystemOperator.can_approve_passes.is_(True),
+                            SystemOperator.is_device_super_admin.is_(True),
+                        ),
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        queued = 0
+        for op in candidate_ops:
+            if not op.can_approve_passes and not is_operator_device_super_admin_active(
+                op, today_ist=today_ist
+            ):
+                continue
+            await self.enqueue_command(
+                session,
+                device_serial=device_serial,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+                raw_body=_format_operator_userinfo_command(op),
+                now_utc=now_utc,
+            )
+            queued += 1
+            for bio_verb, bio_body in await self._extract_operator_biometric_raw_commands(
+                session, op.id
+            ):
+                await self.enqueue_command(
+                    session,
+                    device_serial=device_serial,
+                    identity_id=None,
+                    command_verb=bio_verb,
+                    raw_body=bio_body,
+                    now_utc=now_utc,
+                )
+                queued += 1
+        return queued
+
+    async def _enqueue_standby_super_admins_for_device(
+        self,
+        session: AsyncSession,
+        *,
+        device_serial: str,
+        now_utc: datetime | None = None,
+    ) -> int:
+        effective_now = _ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        today_ist = effective_now.astimezone(_IST_TZ).date()
+        standby_ops = (
+            (
+                await session.execute(
+                    select(SystemOperator).where(
+                        SystemOperator.is_active.is_(True),
+                        SystemOperator.is_device_super_admin.is_(True),
                         SystemOperator.device_pin.is_not(None),
                     )
                 )
@@ -439,7 +524,9 @@ class AdmsSyncOrchestrator:
             .all()
         )
         queued = 0
-        for op in approving_ops:
+        for op in standby_ops:
+            if not is_operator_device_super_admin_active(op, today_ist=today_ist):
+                continue
             await self.enqueue_command(
                 session,
                 device_serial=device_serial,
@@ -470,44 +557,42 @@ class AdmsSyncOrchestrator:
         *,
         exclude_serial: str | None = None,
     ) -> int:
-        """Push Verifying Officer USERINFO and biometric templates to enabled desk FRTs."""
+        """Push operator Pri=14 USERINFO + biometrics to desk FRTs (and gate FRTs if Standby Admin)."""
         operator = (
             await session.execute(
                 select(SystemOperator).where(SystemOperator.id == operator_id).limit(1)
             )
         ).scalar_one_or_none()
-        if (
-            operator is None
-            or not operator.is_active
-            or not operator.can_approve_passes
-            or operator.device_pin is None
-        ):
+        if operator is None or not operator.is_active or operator.device_pin is None:
             return 0
 
-        desk_devices = (
-            (
-                await session.execute(
-                    select(DeviceRecord).where(
-                        DeviceRecord.is_enabled.is_(True),
-                        DeviceRecord.operational_mode.in_(
-                            [
-                                DeviceOperationalMode.PASS_GATE_ENROLL_IN,
-                                DeviceOperationalMode.ENROLLMENT_DESK,
-                            ]
-                        ),
-                    )
+        today_ist = datetime.now(UTC).astimezone(_IST_TZ).date()
+        standby_active = is_operator_device_super_admin_active(operator, today_ist=today_ist)
+        approver_active = bool(operator.can_approve_passes)
+        if not standby_active and not approver_active:
+            return 0
+
+        stmt = select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))
+        if standby_active:
+            stmt = stmt.where(DeviceRecord.operational_mode != DeviceOperationalMode.DORMANT_STANDBY)
+        else:
+            stmt = stmt.where(
+                DeviceRecord.operational_mode.in_(
+                    [
+                        DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                        DeviceOperationalMode.ENROLLMENT_DESK,
+                    ]
                 )
             )
-            .scalars()
-            .all()
-        )
-        if not desk_devices:
+
+        target_devices = (await session.execute(stmt)).scalars().all()
+        if not target_devices:
             return 0
 
         bio_commands = await self._extract_operator_biometric_raw_commands(session, operator.id)
         exclude_norm = exclude_serial.strip().upper() if exclude_serial else None
         queued = 0
-        for dev in desk_devices:
+        for dev in target_devices:
             if exclude_norm and dev.serial_number == exclude_norm:
                 continue
             await self.enqueue_command(
@@ -527,6 +612,42 @@ class AdmsSyncOrchestrator:
                     raw_body=bio_body,
                 )
                 queued += 1
+        return queued
+
+    async def revoke_operator_from_devices(
+        self,
+        session: AsyncSession,
+        *,
+        operator: SystemOperator,
+        keep_on_desks: bool = False,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Queue USERINFO_DELETE for an operator PIN across gate (and optionally desk) FRTs."""
+        if operator.device_pin is None:
+            return 0
+        stmt = select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))
+        if keep_on_desks:
+            stmt = stmt.where(
+                DeviceRecord.operational_mode.notin_(
+                    [
+                        DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                        DeviceOperationalMode.ENROLLMENT_DESK,
+                    ]
+                )
+            )
+        devices = (await session.execute(stmt)).scalars().all()
+        queued = 0
+        delete_body = f"DATA DELETE USERINFO\tPIN={operator.device_pin}"
+        for dev in devices:
+            await self.enqueue_command(
+                session,
+                device_serial=dev.serial_number,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                raw_body=delete_body,
+                now_utc=now_utc,
+            )
+            queued += 1
         return queued
 
     async def _extract_biometric_raw_commands(
@@ -923,7 +1044,56 @@ class AdmsSyncOrchestrator:
                 device_serial=device.serial_number,
                 now_utc=now_utc,
             )
+        elif device.operational_mode is not DeviceOperationalMode.DORMANT_STANDBY:
+            queued_count += await self._enqueue_standby_super_admins_for_device(
+                session,
+                device_serial=device.serial_number,
+                now_utc=now_utc,
+            )
         return queued_count
+
+    async def enqueue_duplicate_interval_options(
+        self,
+        session: AsyncSession,
+        device: DeviceRecord,
+        *,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Queue ZKTeco/eSSL ADMS duplicate-punch interval options for gate FRTs."""
+        if (
+            not device.is_enabled
+            or device.operational_mode not in _DUPLICATE_INTERVAL_OPTION_MODES
+        ):
+            return 0
+
+        interval_minutes = compute_device_duplicate_interval_minutes(device.duplicate_cooldown_sec)
+        effective_now = _ensure_aware_utc(now_utc) if now_utc is not None else datetime.now(UTC)
+        queued = 0
+        for body in (
+            f"SET OPTION DuplicatePunchInterval={interval_minutes}",
+            f"SET OPTION ReVerifyTime={interval_minutes}",
+        ):
+            await self.enqueue_command(
+                session,
+                device_serial=device.serial_number,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.RAW_ADMIN,
+                raw_body=body,
+                now_utc=effective_now,
+            )
+            queued += 1
+        return queued
+
+    def _is_benign_unsupported_raw_admin(self, row: DeviceCommandQueue) -> bool:
+        aad_context = build_adms_queue_aad_context(row.device_serial, row.command_uid)
+        try:
+            decrypted_body = self._vault.decrypt_str(
+                row.payload_encrypted,
+                aad_context=aad_context,
+            )
+        except Exception:
+            return False
+        return decrypted_body.lstrip().startswith("CANCEL_ENROLL")
 
     async def resync_entire_device(
         self,
@@ -969,14 +1139,20 @@ class AdmsSyncOrchestrator:
             today_ist=now_utc.astimezone(_IST_TZ),
             include_all_active_station_users=include_all_active_station_users,
         )
-        queued_count = await self._queue_identities_and_desk_operators(
+        identity_queued = await self._queue_identities_and_desk_operators(
             session,
             device,
             identities,
             now_utc=now_utc,
         )
+        option_queued = await self.enqueue_duplicate_interval_options(
+            session,
+            device,
+            now_utc=now_utc,
+        )
+        queued_count = identity_queued + option_queued
         device.sync_updated_at = now_utc
-        if queued_count == 0 and device.sync_pending_gate_purge:
+        if identity_queued == 0 and device.sync_pending_gate_purge:
             device.sync_pending_gate_purge = False
 
         await self._audit_service.record_event(
@@ -1047,14 +1223,20 @@ class AdmsSyncOrchestrator:
                 device,
                 today_ist=effective_now.astimezone(_IST_TZ),
             )
-        queued_count = await self._queue_identities_and_desk_operators(
+        identity_queued = await self._queue_identities_and_desk_operators(
             session,
             device,
             identities,
             now_utc=effective_now,
         )
+        option_queued = await self.enqueue_duplicate_interval_options(
+            session,
+            device,
+            now_utc=effective_now,
+        )
+        queued_count = identity_queued + option_queued
         device.sync_updated_at = effective_now
-        if queued_count == 0 and device.sync_pending_gate_purge:
+        if identity_queued == 0 and device.sync_pending_gate_purge:
             device.sync_pending_gate_purge = False
 
         await self._audit_service.record_event(
@@ -1206,6 +1388,11 @@ class AdmsSyncOrchestrator:
                 .all()
             )
             for op in ops:
+                if (
+                    device.operational_mode is not DeviceOperationalMode.DORMANT_STANDBY
+                    and is_operator_device_super_admin_active(op, today_ist=today_ist)
+                ):
+                    continue
                 await self.enqueue_command(
                     session,
                     device_serial=norm_serial,
@@ -1233,9 +1420,24 @@ class AdmsSyncOrchestrator:
                 device_serial=norm_serial,
                 now_utc=now_utc,
             )
+        elif (
+            device.is_enabled
+            and device.operational_mode is not DeviceOperationalMode.DORMANT_STANDBY
+        ):
+            queued_upserts += await self._enqueue_standby_super_admins_for_device(
+                session,
+                device_serial=norm_serial,
+                now_utc=now_utc,
+            )
 
-        total_queued = queued_deletes + queued_upserts
-        device.sync_pending_gate_purge = bool(mark_sync_barrier and total_queued > 0)
+        identity_sync_queued = queued_deletes + queued_upserts
+        queued_options = await self.enqueue_duplicate_interval_options(
+            session,
+            device,
+            now_utc=now_utc,
+        )
+        total_queued = identity_sync_queued + queued_options
+        device.sync_pending_gate_purge = bool(mark_sync_barrier and identity_sync_queued > 0)
         device.sync_updated_at = now_utc
 
         await self._audit_service.record_event(
@@ -2034,6 +2236,13 @@ class AdmsSyncOrchestrator:
             row.last_return_code = ret_code
             if ret_code == 0:
                 row.status = DeviceCommandStatus.ACKED_OK
+                row.acked_at = effective_now
+            elif (
+                row.command_verb is AdmsCommandVerb.RAW_ADMIN
+                and ret_code in {-1002, -1004}
+                and self._is_benign_unsupported_raw_admin(row)
+            ):
+                row.status = DeviceCommandStatus.SUPERSEDED
                 row.acked_at = effective_now
             elif ret_code == -1004 and row.attempt_count < row.max_attempts:
                 aad_context = build_adms_queue_aad_context(row.device_serial, row.command_uid)

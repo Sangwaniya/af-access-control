@@ -21,6 +21,7 @@ interface IdentityPickerFieldProps {
   isOptional?: boolean;
   placeholder?: string;
   searchFirstMode?: boolean;
+  allowManualUuid?: boolean;
   selectedIdentity?: IdentityDetailResponse | null;
 }
 
@@ -31,8 +32,9 @@ export function IdentityPickerField({
   token,
   isRequired = false,
   isOptional = false,
-  placeholder = "Paste Identity UUID or search by name/pass...",
+  placeholder = "Search by name, Service No, or Pass No...",
   searchFirstMode = false,
+  allowManualUuid = false,
   selectedIdentity = null,
 }: IdentityPickerFieldProps) {
   const [searchTerm, setSearchTerm] = useState("");
@@ -163,15 +165,17 @@ export function IdentityPickerField({
                 isLoading={searching}
                 onClick={() => void runLookup()}
               />
-              <Button
-                size="md"
-                variant="ghost"
-                label={showUuidInput ? "Hide UUID" : "Enter UUID"}
-                onClick={() => setShowUuidInput((prev) => !prev)}
-              />
+              {allowManualUuid && (
+                <Button
+                  size="md"
+                  variant="ghost"
+                  label={showUuidInput ? "Hide UUID" : "Enter UUID"}
+                  onClick={() => setShowUuidInput((prev) => !prev)}
+                />
+              )}
             </HStack>
 
-            {showUuidInput && (
+            {allowManualUuid && showUuidInput && (
               <TextInput
                 label="Manual Sponsor Identity UUID"
                 size="sm"

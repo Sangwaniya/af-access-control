@@ -3,7 +3,7 @@
 from typing import Annotated, Literal, cast
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response, status
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.db import get_db_session
@@ -137,6 +137,31 @@ async def list_biometric_credentials(
         return await vault_service.get_credential_summary(session, identity_id)
     except IdentityNotFoundError as exc:
         raise _translate_biometric_error(exc) from exc
+
+
+@router.get(
+    "/identities/{identity_id}/photo",
+)
+async def get_identity_profile_photo(
+    identity_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    vault_service: Annotated[BiometricVaultService, Depends(_get_biometric_vault_service)],
+) -> Response:
+    """Return decrypted profile/FRT photo bytes for UI inspection and pass card printing."""
+    del principal
+    try:
+        raw_bytes, mime_type = await vault_service.get_decrypted_profile_photo(
+            session,
+            identity_id=identity_id,
+        )
+    except (IdentityNotFoundError, IdentityValidationError) as exc:
+        raise _translate_biometric_error(exc) from exc
+    return Response(
+        content=raw_bytes,
+        media_type=mime_type,
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get(

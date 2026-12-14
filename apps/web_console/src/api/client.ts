@@ -1,4 +1,19 @@
-import type { EdgeHardwareCapabilitiesResponse } from "./types";
+import type {
+  CommandKpiBoxKey,
+  CommandKpiDrilldownResponse,
+  EdgeHardwareCapabilitiesResponse,
+  IdentityDetailResponse,
+  LivingInCutoffUpdateRequest,
+  LivingInLeaveRequest,
+  LivingInManualPresenceRequest,
+  LivingInTrackerResponse,
+  PassCardTemplateCreateRequest,
+  PassCardTemplateResponse,
+  PassCardTemplateUpdateRequest,
+  RfidDailyResetResponse,
+  StationUnitCreateRequest,
+  StationUnitResponse,
+} from "./types";
 
 export class ApiError extends Error {
   readonly status: number;
@@ -200,6 +215,15 @@ export function buildGateWallWsUrl(gateId: string, token: string | null): string
   return `${base}?token=${encodeURIComponent(token)}`;
 }
 
+export function buildCommandLiveWsUrl(token: string | null): string {
+  const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+  const base = `${protocol}//${window.location.host}/ws/command/live`;
+  if (!token) {
+    return base;
+  }
+  return `${base}?token=${encodeURIComponent(token)}`;
+}
+
 export interface EdgeHardwareEndpoint {
   baseUrl: string;
   capabilities: EdgeHardwareCapabilitiesResponse;
@@ -328,6 +352,10 @@ export async function fileToBase64(file: File): Promise<string> {
 export function triggerJsonDownload(filename: string, payload: unknown): void {
   const jsonText = JSON.stringify(payload, null, 2);
   const blob = new Blob([jsonText], { type: "application/json" });
+  triggerBlobDownload(filename, blob);
+}
+
+export function triggerBlobDownload(filename: string, blob: Blob): void {
   const objectUrl = URL.createObjectURL(blob);
   const link = document.createElement("a");
   link.href = objectUrl;
@@ -336,4 +364,213 @@ export function triggerJsonDownload(filename: string, payload: unknown): void {
   link.click();
   document.body.removeChild(link);
   URL.revokeObjectURL(objectUrl);
+}
+
+export async function fetchAuthorizedImageDataUrl(
+  path: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<string | null> {
+  try {
+    const blob = await apiRequestBlob(path, { token });
+    return await new Promise<string | null>((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve(typeof reader.result === "string" ? reader.result : null);
+      };
+      reader.onerror = () => resolve(null);
+      reader.readAsDataURL(blob);
+    });
+  } catch {
+    return null;
+  }
+}
+
+export async function fetchLivingInTracker(
+  params?: { search?: string; presence_state?: string },
+  token: string | null = getStoredOperatorToken()
+): Promise<LivingInTrackerResponse> {
+  return await apiRequest<LivingInTrackerResponse>("/api/v1/command/living-in", {
+    token,
+    params,
+  });
+}
+
+export async function setLivingInLeave(
+  identityId: string,
+  body: LivingInLeaveRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<IdentityDetailResponse> {
+  return await apiRequest<IdentityDetailResponse>(
+    `/api/v1/command/living-in/${encodeURIComponent(identityId)}/leave`,
+    { method: "POST", body, token }
+  );
+}
+
+export async function clearLivingInLeave(
+  identityId: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<IdentityDetailResponse> {
+  return await apiRequest<IdentityDetailResponse>(
+    `/api/v1/command/living-in/${encodeURIComponent(identityId)}/leave`,
+    { method: "DELETE", token }
+  );
+}
+
+export async function setLivingInManualPresence(
+  identityId: string,
+  body: LivingInManualPresenceRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<IdentityDetailResponse> {
+  return await apiRequest<IdentityDetailResponse>(
+    `/api/v1/command/living-in/${encodeURIComponent(identityId)}/presence`,
+    { method: "POST", body, token }
+  );
+}
+
+export async function updateLivingInCutoff(
+  body: LivingInCutoffUpdateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<{ cutoff_time_ist: string }> {
+  return await apiRequest<{ cutoff_time_ist: string }>(
+    "/api/v1/command/living-in/cutoff",
+    { method: "PUT", body, token }
+  );
+}
+
+export async function fetchCommandKpiDrilldown(
+  boxKey: CommandKpiBoxKey,
+  params?: { gate_id?: string; search?: string; limit?: number },
+  token: string | null = getStoredOperatorToken()
+): Promise<CommandKpiDrilldownResponse> {
+  return await apiRequest<CommandKpiDrilldownResponse>(
+    `/api/v1/command/kpi-drilldown/${encodeURIComponent(boxKey)}`,
+    { token, params }
+  );
+}
+
+export async function downloadCommandReport(
+  format: "pdf" | "docx" | "xlsx",
+  params?: {
+    report_kind?: "gate-logs" | "entered-not-exited" | "living-in";
+    date_ist?: string;
+    gate_id?: string;
+    decision?: string;
+    residency_type?: string;
+    from_time_ist?: string;
+    to_time_ist?: string;
+    search?: string;
+  },
+  token: string | null = getStoredOperatorToken()
+): Promise<void> {
+  const blob = await apiRequestBlob("/api/v1/command/reports/export", {
+    token,
+    params: { ...params, format },
+  });
+  const kind = params?.report_kind ?? "gate-logs";
+  triggerBlobDownload(`afs-sulur-${kind}.${format}`, blob);
+}
+
+export async function downloadUniversalSearchExport(
+  format: "pdf" | "docx" | "xlsx",
+  params?: {
+    q?: string;
+    category?: string;
+    status?: string;
+    gate_id?: string;
+    unit_or_org?: string;
+    residency_type?: string;
+    presence_state?: string;
+    template_key?: string;
+    field_key?: string;
+    field_value?: string;
+  },
+  token: string | null = getStoredOperatorToken()
+): Promise<void> {
+  const blob = await apiRequestBlob("/api/v1/search/export", {
+    token,
+    params: { ...params, format },
+  });
+  triggerBlobDownload(`afs-sulur-search.${format}`, blob);
+}
+
+export async function listStationUnits(
+  token: string | null = getStoredOperatorToken()
+): Promise<StationUnitResponse[]> {
+  return await apiRequest<StationUnitResponse[]>("/api/v1/forms/units", {
+    token,
+  });
+}
+
+export async function createStationUnit(
+  body: StationUnitCreateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<StationUnitResponse> {
+  return await apiRequest<StationUnitResponse>("/api/v1/forms/units", {
+    method: "POST",
+    body,
+    token,
+  });
+}
+
+export async function runVisitorRfidDailyReset(
+  token: string | null = getStoredOperatorToken()
+): Promise<RfidDailyResetResponse> {
+  return await apiRequest<RfidDailyResetResponse>(
+    "/api/v1/visitors/rfid-cards/daily-reset",
+    { method: "POST", token }
+  );
+}
+
+export async function listPassCardTemplates(
+  includeInactive = false,
+  token: string | null = getStoredOperatorToken()
+): Promise<PassCardTemplateResponse[]> {
+  return await apiRequest<PassCardTemplateResponse[]>(
+    "/api/v1/pass-cards/templates",
+    {
+      token,
+      params: includeInactive ? { include_inactive: true } : undefined,
+    }
+  );
+}
+
+export async function createPassCardTemplate(
+  body: PassCardTemplateCreateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<PassCardTemplateResponse> {
+  return await apiRequest<PassCardTemplateResponse>(
+    "/api/v1/pass-cards/templates",
+    { method: "POST", body, token }
+  );
+}
+
+export async function updatePassCardTemplate(
+  templateKey: string,
+  body: PassCardTemplateUpdateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<PassCardTemplateResponse> {
+  return await apiRequest<PassCardTemplateResponse>(
+    `/api/v1/pass-cards/templates/${encodeURIComponent(templateKey)}`,
+    { method: "PUT", body, token }
+  );
+}
+
+export async function resetPassCardTemplate(
+  templateKey: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<PassCardTemplateResponse> {
+  return await apiRequest<PassCardTemplateResponse>(
+    `/api/v1/pass-cards/templates/${encodeURIComponent(templateKey)}/reset`,
+    { method: "POST", token }
+  );
+}
+
+export async function deletePassCardTemplate(
+  templateKey: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<{ template_key: string; deleted: boolean }> {
+  return await apiRequest<{ template_key: string; deleted: boolean }>(
+    `/api/v1/pass-cards/templates/${encodeURIComponent(templateKey)}`,
+    { method: "DELETE", token }
+  );
 }
