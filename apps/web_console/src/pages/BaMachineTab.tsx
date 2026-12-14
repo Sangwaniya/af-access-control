@@ -38,10 +38,12 @@ import {
   ALL_ASSIGNABLE_GATES,
   STATION_GATES,
   type AdbBreathalyzerStatusResponse,
+  type BaPunchDirection,
   type BreathalyzerCheckLogItem,
   type BreathalyzerCheckResponse,
   type BreathalyzerRegisterResponse,
   type BreathalyzerResult,
+  type DeviceResponse,
   type EdgeHardwareLiveEvent,
   type OperatorMeResponse,
   type RecentFrtPunchItem,
@@ -99,6 +101,13 @@ export function BaMachineTab({
     useState<AdbBreathalyzerStatusResponse | null>(null);
   const [adbCaptureBusy, setAdbCaptureBusy] = useState(false);
   const [configuredBaGate, setConfiguredBaGate] = useState<string>("G2_MAIN");
+  const [configuredPunchDir, setConfiguredPunchDir] = useState<BaPunchDirection>("IN");
+  const [configuredDeviceSerials, setConfiguredDeviceSerials] = useState<string[]>([]);
+  const [configuredGraceSec, setConfiguredGraceSec] = useState<number>(60);
+  const [customGraceDraft, setCustomGraceDraft] = useState<number>(60);
+  const [stationDevices, setStationDevices] = useState<
+    Array<{ serial_number: string; display_name: string; gate_id: string }>
+  >([]);
   const [savingBaGate, setSavingBaGate] = useState(false);
   const [armedLabel, setArmedLabel] = useState<string | null>(null);
   const [recentPunches, setRecentPunches] = useState<RecentFrtPunchItem[]>([]);
@@ -162,6 +171,12 @@ export function BaMachineTab({
         hw?.capabilities.ba_gate_id ||
         hw?.capabilities.assigned_gate_id ||
         baGateId;
+      const effectiveDir: BaPunchDirection =
+        hw?.capabilities.ba_punch_direction || configuredPunchDir || "IN";
+      const effectiveSerials =
+        hw?.capabilities.ba_device_serials ?? configuredDeviceSerials;
+      const effectiveGrace =
+        hw?.capabilities.ba_disconnect_grace_sec ?? configuredGraceSec;
       if (effectiveGate) {
         setConfiguredBaGate(effectiveGate);
         if (
@@ -172,7 +187,14 @@ export function BaMachineTab({
           setBaGateId(effectiveGate);
         }
       }
-      const [reg, punchesResp, visitors] = await Promise.all([
+      setConfiguredPunchDir(effectiveDir);
+      setConfiguredDeviceSerials(effectiveSerials);
+      setConfiguredGraceSec(effectiveGrace);
+      setCustomGraceDraft(effectiveGrace);
+
+      const serialsCsv =
+        effectiveSerials.length > 0 ? effectiveSerials.join(",") : undefined;
+      const [reg, punchesResp, visitors, coreDevs, edgeDevs] = await Promise.all([
         apiRequest<BreathalyzerRegisterResponse>("/api/v1/visitors/ba-checks", {
           token,
           params: {
@@ -193,7 +215,9 @@ export function BaMachineTab({
                   gate_id: effectiveGate,
                   limit: 10,
                   offset: 0,
-                  entry_only: true,
+                  entry_only: effectiveDir === "IN",
+                  punch_direction: effectiveDir,
+                  device_serials: serialsCsv,
                 },
               }
             ).catch(() => ({
@@ -210,7 +234,9 @@ export function BaMachineTab({
                   gate_id: effectiveGate,
                   limit: 10,
                   offset: 0,
-                  entry_only: true,
+                  entry_only: effectiveDir === "IN",
+                  punch_direction: effectiveDir,
+                  device_serials: serialsCsv,
                 },
               }
             ).catch(() => ({
@@ -223,7 +249,29 @@ export function BaMachineTab({
           token,
           params: { limit: 100 },
         }).catch(() => []),
+        apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
+        hw
+          ? edgeHardwareRequest<
+              Array<{ serial_number: string; display_name: string; gate_id: string }>
+            >(hw.baseUrl, "/api/v1/edge/hardware/ba/devices", { token }).catch(
+              () => []
+            )
+          : Promise.resolve([]),
       ]);
+      const devMap = new Map<
+        string,
+        { serial_number: string; display_name: string; gate_id: string }
+      >();
+      for (const d of [...coreDevs, ...edgeDevs]) {
+        if (d?.serial_number && !devMap.has(d.serial_number)) {
+          devMap.set(d.serial_number, {
+            serial_number: d.serial_number,
+            display_name: d.display_name || d.serial_number,
+            gate_id: d.gate_id || "G2_MAIN",
+          });
+        }
+      }
+      setStationDevices(Array.from(devMap.values()));
       setRegisterData(reg);
       setEdgeHw(hw);
       const loadedItems = punchesResp.items ?? [];
@@ -255,6 +303,16 @@ export function BaMachineTab({
               ) {
                 setBaGateId(cfg.ba_gate_id);
               }
+            }
+            if (cfg?.punch_direction) {
+              setConfiguredPunchDir(cfg.punch_direction);
+            }
+            if (cfg?.device_serials) {
+              setConfiguredDeviceSerials(cfg.device_serials);
+            }
+            if (typeof cfg?.disconnect_grace_sec === "number") {
+              setConfiguredGraceSec(cfg.disconnect_grace_sec);
+              setCustomGraceDraft(cfg.disconnect_grace_sec);
             }
             if (cfg?.armed_active && cfg.armed_employee_name) {
               setArmedLabel(
@@ -330,6 +388,9 @@ export function BaMachineTab({
     registerSearch,
     baVisitorPassId,
     baGateId,
+    configuredPunchDir,
+    configuredDeviceSerials,
+    configuredGraceSec,
   ]);
 
   useEffect(() => {
@@ -375,6 +436,16 @@ export function BaMachineTab({
                 setBaGateId(parsedEvt.ba_gate_id);
               }
             }
+            if (parsedEvt.ba_punch_direction) {
+              setConfiguredPunchDir(parsedEvt.ba_punch_direction);
+            }
+            if (parsedEvt.ba_device_serials) {
+              setConfiguredDeviceSerials(parsedEvt.ba_device_serials);
+            }
+            if (typeof parsedEvt.ba_disconnect_grace_sec === "number") {
+              setConfiguredGraceSec(parsedEvt.ba_disconnect_grace_sec);
+              setCustomGraceDraft(parsedEvt.ba_disconnect_grace_sec);
+            }
             if (parsedEvt.ba_armed_active === true && parsedEvt.ba_armed_name) {
               setArmedLabel(
                 parsedEvt.ba_armed_pass_code
@@ -385,12 +456,6 @@ export function BaMachineTab({
               setArmedLabel(null);
               setBaIdentityId("");
               setBaVisitorPassId("");
-            }
-            if (
-              parsedEvt.ba_event_note &&
-              parsedEvt.ba_event_note.toLowerCase().includes("without")
-            ) {
-              setWarningMsg(parsedEvt.ba_event_note);
             }
           } else if (
             parsedEvt.event_kind === "ADB_BA_CHECK_CAPTURED" &&
@@ -439,8 +504,14 @@ export function BaMachineTab({
     }
   }
 
-  async function reloadRecentForGate(targetGate: string) {
+  async function reloadRecentForGate(
+    targetGate: string,
+    targetDir: BaPunchDirection = configuredPunchDir,
+    targetSerials: string[] = configuredDeviceSerials
+  ) {
     try {
+      const serialsCsv =
+        targetSerials.length > 0 ? targetSerials.join(",") : undefined;
       const resp = edgeHw
         ? await edgeHardwareRequest<RecentFrtPunchesResponse>(
             edgeHw.baseUrl,
@@ -451,7 +522,9 @@ export function BaMachineTab({
                 gate_id: targetGate,
                 limit: 10,
                 offset: 0,
-                entry_only: true,
+                entry_only: targetDir === "IN",
+                punch_direction: targetDir,
+                device_serials: serialsCsv,
                 refresh: true,
               },
             }
@@ -464,7 +537,9 @@ export function BaMachineTab({
                 gate_id: targetGate,
                 limit: 10,
                 offset: 0,
-                entry_only: true,
+                entry_only: targetDir === "IN",
+                punch_direction: targetDir,
+                device_serials: serialsCsv,
               },
             }
           );
@@ -477,17 +552,33 @@ export function BaMachineTab({
     }
   }
 
-  async function handleChangeWorkstationBaGate(nextGate: string) {
-    const cleanGate = nextGate.trim().toUpperCase();
-    if (!cleanGate) return;
-    setConfiguredBaGate(cleanGate);
-    if (STATION_GATES.includes(cleanGate as (typeof STATION_GATES)[number])) {
-      setBaGateId(cleanGate);
+  async function updateWorkstationBaSettings(patch: {
+    gate_id?: string;
+    punch_direction?: BaPunchDirection;
+    device_serials?: string[];
+    disconnect_grace_sec?: number;
+  }) {
+    const nextGate = (patch.gate_id ?? configuredBaGate).trim().toUpperCase();
+    const nextDir = patch.punch_direction ?? configuredPunchDir;
+    const nextSerials = patch.device_serials ?? configuredDeviceSerials;
+    const nextGrace = Math.max(
+      0,
+      Math.min(3600, Math.round(patch.disconnect_grace_sec ?? configuredGraceSec))
+    );
+    if (!nextGate) return;
+
+    setConfiguredBaGate(nextGate);
+    setConfiguredPunchDir(nextDir);
+    setConfiguredDeviceSerials(nextSerials);
+    setConfiguredGraceSec(nextGrace);
+    setCustomGraceDraft(nextGrace);
+    if (STATION_GATES.includes(nextGate as (typeof STATION_GATES)[number])) {
+      setBaGateId(nextGate);
     }
     setErrorMsg(null);
     setStatusMsg(null);
     if (!edgeHw) {
-      await reloadRecentForGate(cleanGate);
+      await reloadRecentForGate(nextGate, nextDir, nextSerials);
       return;
     }
     setSavingBaGate(true);
@@ -498,25 +589,46 @@ export function BaMachineTab({
         {
           method: "PUT",
           token,
-          body: { gate_id: cleanGate, acknowledge_device: true },
+          body: {
+            gate_id: nextGate,
+            punch_direction: nextDir,
+            device_serials: nextSerials,
+            disconnect_grace_sec: nextGrace,
+            acknowledge_device: true,
+          },
         }
       );
-      const effective = cfg.ba_gate_id || cleanGate;
-      setConfiguredBaGate(effective);
-      if (STATION_GATES.includes(effective as (typeof STATION_GATES)[number])) {
-        setBaGateId(effective);
+      const effectiveGate = cfg.ba_gate_id || nextGate;
+      const effectiveDir = cfg.punch_direction || nextDir;
+      const effectiveSerials = cfg.device_serials ?? nextSerials;
+      const effectiveGrace = cfg.disconnect_grace_sec ?? nextGrace;
+      setConfiguredBaGate(effectiveGate);
+      setConfiguredPunchDir(effectiveDir);
+      setConfiguredDeviceSerials(effectiveSerials);
+      setConfiguredGraceSec(effectiveGrace);
+      setCustomGraceDraft(effectiveGrace);
+      if (STATION_GATES.includes(effectiveGate as (typeof STATION_GATES)[number])) {
+        setBaGateId(effectiveGate);
       }
-      await reloadRecentForGate(effective);
+      await reloadRecentForGate(effectiveGate, effectiveDir, effectiveSerials);
       setStatusMsg(
-        `Configured BA workstation gate to ${humanGateLabel(effective)} and pushed to connected SC806.`
+        `BA Test Settings synced (${humanGateLabel(effectiveGate)} · ${effectiveDir} · Hold ${effectiveGrace === 0 ? "Until Manual Hide" : `${effectiveGrace}s`}).`
       );
     } catch (err) {
       setErrorMsg(
-        formatOperatorError(err, "Failed to update BA gate on workstation")
+        formatOperatorError(err, "Failed to update BA test settings on workstation")
       );
     } finally {
       setSavingBaGate(false);
     }
+  }
+
+  function toggleBaDeviceSerial(serialNumber: string) {
+    const exists = configuredDeviceSerials.includes(serialNumber);
+    const nextSerials = exists
+      ? configuredDeviceSerials.filter((s) => s !== serialNumber)
+      : [...configuredDeviceSerials, serialNumber];
+    void updateWorkstationBaSettings({ device_serials: nextSerials });
   }
 
   async function handleClearArmed() {
@@ -549,6 +661,10 @@ export function BaMachineTab({
     setFetchingMoreRecent(true);
     setErrorMsg(null);
     try {
+      const serialsCsv =
+        configuredDeviceSerials.length > 0
+          ? configuredDeviceSerials.join(",")
+          : undefined;
       const resp = edgeHw
         ? await edgeHardwareRequest<RecentFrtPunchesResponse>(
             edgeHw.baseUrl,
@@ -559,7 +675,9 @@ export function BaMachineTab({
                 gate_id: activeGate,
                 limit: 10,
                 offset: recentPunches.length,
-                entry_only: true,
+                entry_only: configuredPunchDir === "IN",
+                punch_direction: configuredPunchDir,
+                device_serials: serialsCsv,
               },
             }
           )
@@ -571,7 +689,9 @@ export function BaMachineTab({
                 gate_id: activeGate,
                 limit: 10,
                 offset: recentPunches.length,
-                entry_only: true,
+                entry_only: configuredPunchDir === "IN",
+                punch_direction: configuredPunchDir,
+                device_serials: serialsCsv,
               },
             }
           );
@@ -806,7 +926,7 @@ export function BaMachineTab({
       <HStack hAlign="between" vAlign="center" wrap="wrap" gap={3}>
         <VStack gap={0.5}>
           <Heading level={2}>
-            Breathalyzer (BA) Machine Control &amp; Register
+            BA Machine Control &amp; Register
           </Heading>
           <Text type="supporting" color="secondary">
             Live SC806 / ABA-2380A USB ADB breathalyzer bridge, FRT subject arming, 0.00 mg zero-tolerance logging &amp; station-wide BA register
@@ -933,59 +1053,190 @@ export function BaMachineTab({
               )}
             </HStack>
 
-            {edgeHw?.capabilities.adb_ba_enabled && (
-              <Card padding={3} variant="blue">
-                <VStack gap={2}>
-                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                    <VStack gap={0.5}>
-                      <Text weight="semibold">
-                        SC806 / ABA-2380A USB ADB Telemetry
-                      </Text>
-                      <Text type="supporting" color="secondary">
-                        {adbStatus?.device_model
-                          ? `${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})`
-                          : "Connected Workstation USB Bridge"}
-                        {adbStatus?.battery_level !== null &&
-                        adbStatus?.battery_level !== undefined
-                          ? ` · Battery ${adbStatus.battery_level}%`
-                          : ""}
-                        {adbStatus?.usb_powered ? " · USB Power" : ""}
-                      </Text>
-                    </VStack>
-                    {canRecordTests && (
-                      <Button
-                        variant="primary"
-                        label="Fetch Live BA Reading via USB (ADB)"
-                        isLoading={adbCaptureBusy}
-                        isDisabled={adbCaptureBusy}
-                        onClick={() => void handleCaptureAdbBa()}
-                      />
-                    )}
-                  </HStack>
-                  {canRecordTests && (
-                    <Selector
-                      placement="below"
-                      label="Configured Gate for Connected BA Analyser"
-                      value={configuredBaGate}
-                      isDisabled={savingBaGate}
-                      onChange={(v) => {
-                        if (v) void handleChangeWorkstationBaGate(v);
-                      }}
-                      options={ALL_ASSIGNABLE_GATES.map((g) => ({
-                        label: humanGateLabel(g),
-                        value: g,
-                      }))}
+            <Card padding={3} variant="blue">
+              <VStack gap={3}>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <VStack gap={0.5}>
+                    <Text weight="semibold">
+                      BA Test Sync &amp; Disconnect Hold Settings
+                    </Text>
+                    <Text type="supporting" color="secondary">
+                      {edgeHw?.capabilities.adb_ba_enabled
+                        ? adbStatus?.device_model
+                          ? `${adbStatus.device_model} (${adbStatus.device_serial ?? "USB"})${adbStatus?.battery_level !== null && adbStatus?.battery_level !== undefined ? ` · Battery ${adbStatus.battery_level}%` : ""}`
+                          : "Workstation USB ADB Bridge Ready"
+                        : "Server Direct Mode"}
+                    </Text>
+                  </VStack>
+                  {canRecordTests && edgeHw?.capabilities.adb_ba_enabled && (
+                    <Button
+                      variant="primary"
+                      label="Fetch Live BA Reading via USB (ADB)"
+                      isLoading={adbCaptureBusy}
+                      isDisabled={adbCaptureBusy}
+                      onClick={() => void handleCaptureAdbBa()}
                     />
                   )}
-                </VStack>
-              </Card>
-            )}
+                </HStack>
+
+                {canRecordTests && (
+                  <VStack gap={2}>
+                    <Grid columns={{ minWidth: 220, max: 2 }} gap={2}>
+                      <Selector
+                        placement="below"
+                        label="Configured Gate for BA"
+                        value={configuredBaGate}
+                        isDisabled={savingBaGate}
+                        onChange={(v) => {
+                          if (!v) return;
+                          const nextGate = v.trim().toUpperCase();
+                          const nextValidSerials =
+                            nextGate === "ALL"
+                              ? configuredDeviceSerials
+                              : configuredDeviceSerials.filter((sn) =>
+                                  stationDevices.some(
+                                    (d) =>
+                                      d.serial_number === sn &&
+                                      d.gate_id === nextGate
+                                  )
+                                );
+                          void updateWorkstationBaSettings({
+                            gate_id: nextGate,
+                            device_serials: nextValidSerials,
+                          });
+                        }}
+                        options={[
+                          { label: "All Station Gates", value: "ALL" },
+                          ...ALL_ASSIGNABLE_GATES.map((g) => ({
+                            label: humanGateLabel(g),
+                            value: g,
+                          })),
+                        ]}
+                      />
+
+                      <SegmentedControl
+                        label="FRT Punch Filter"
+                        value={configuredPunchDir}
+                        onChange={(v) => {
+                          void updateWorkstationBaSettings({
+                            punch_direction: v as BaPunchDirection,
+                          });
+                        }}
+                      >
+                        <SegmentedControlItem value="IN" label="Punch In" />
+                        <SegmentedControlItem value="OUT" label="Punch Out" />
+                        <SegmentedControlItem value="BOTH" label="Both" />
+                      </SegmentedControl>
+                    </Grid>
+
+                    <VStack gap={1}>
+                      <Text type="supporting" weight="semibold">
+                        Specific FRT Devices (Optional Filter Along With Gate)
+                      </Text>
+                      <HStack gap={1.5} wrap="wrap">
+                        <Button
+                          size="sm"
+                          variant={
+                            configuredDeviceSerials.length === 0
+                              ? "primary"
+                              : "secondary"
+                          }
+                          isDisabled={savingBaGate}
+                          label="All Devices at Gate"
+                          onClick={() =>
+                            void updateWorkstationBaSettings({
+                              device_serials: [],
+                            })
+                          }
+                        />
+                        {stationDevices
+                          .filter(
+                            (d) =>
+                              configuredBaGate === "ALL" ||
+                              d.gate_id === configuredBaGate
+                          )
+                          .map((dev) => {
+                            const selected = configuredDeviceSerials.includes(
+                              dev.serial_number
+                            );
+                            return (
+                              <Button
+                                key={dev.serial_number}
+                                size="sm"
+                                variant={selected ? "primary" : "secondary"}
+                                isDisabled={savingBaGate}
+                                label={`${dev.display_name} (${dev.serial_number})`}
+                                onClick={() =>
+                                  toggleBaDeviceSerial(dev.serial_number)
+                                }
+                              />
+                            );
+                          })}
+                      </HStack>
+                    </VStack>
+
+                    <VStack gap={1}>
+                      <Text type="supporting" weight="semibold">
+                        SC806 Disconnect Pop-up Hold (keeps overlay &amp; armed name if USB is loose)
+                      </Text>
+                      <HStack gap={1.5} wrap="wrap" vAlign="end">
+                        {[
+                          { label: "60s Default", val: 60 },
+                          { label: "15s", val: 15 },
+                          { label: "30s", val: 30 },
+                          { label: "120s", val: 120 },
+                          { label: "300s", val: 300 },
+                          { label: "Until Manually Removed", val: 0 },
+                        ].map((preset) => (
+                          <Button
+                            key={preset.val}
+                            size="sm"
+                            variant={
+                              configuredGraceSec === preset.val
+                                ? "primary"
+                                : "secondary"
+                            }
+                            isDisabled={savingBaGate}
+                            label={preset.label}
+                            onClick={() =>
+                              void updateWorkstationBaSettings({
+                                disconnect_grace_sec: preset.val,
+                              })
+                            }
+                          />
+                        ))}
+                        <NumberInput
+                          label="Custom (sec, 0=Manual)"
+                          value={customGraceDraft}
+                          onChange={setCustomGraceDraft}
+                          min={0}
+                          max={3600}
+                          step={5}
+                          isDisabled={savingBaGate}
+                        />
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          isDisabled={savingBaGate}
+                          label="Apply"
+                          onClick={() =>
+                            void updateWorkstationBaSettings({
+                              disconnect_grace_sec: customGraceDraft,
+                            })
+                          }
+                        />
+                      </HStack>
+                    </VStack>
+                  </VStack>
+                )}
+              </VStack>
+            </Card>
 
             <Card padding={3} variant="muted">
               <VStack gap={2}>
                 <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                   <Text weight="semibold">
-                    Recent Punch-In Users ({humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)}) — Showing {recentPunches.length}{recentTotalCount > recentPunches.length ? ` of ${recentTotalCount}` : ""}
+                    Recent Users ({humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)} · {configuredPunchDir === "BOTH" ? "In & Out" : configuredPunchDir === "OUT" ? "Punch Out" : "Punch In"}) — Showing {recentPunches.length}{recentTotalCount > recentPunches.length ? ` of ${recentTotalCount}` : ""}
                   </Text>
                   <HStack gap={1.5} wrap="wrap">
                     <Button
@@ -1014,8 +1265,8 @@ export function BaMachineTab({
                 </HStack>
                 {recentPunches.length === 0 ? (
                   <Text type="supporting" color="secondary">
-                    No recent FRT punch-in users queued at{" "}
-                    {humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)} yet. Pick a subject below or scan at the gate FRT terminal.
+                    No matching FRT punches queued for{" "}
+                    {humanGateLabel(configuredBaGate || edgeHw?.capabilities.ba_gate_id || edgeHw?.capabilities.assigned_gate_id || baGateId)}. Adjust gate/device/direction above or scan at the FRT terminal.
                   </Text>
                 ) : (
                   <HStack gap={1.5} wrap="wrap">
@@ -1026,12 +1277,18 @@ export function BaMachineTab({
                       const label = punch.rank_or_title
                         ? `${punch.rank_or_title} ${punch.full_name}`
                         : punch.full_name;
+                      const dirTag =
+                        punch.decision === "ACCEPTED_OUT" ||
+                        (punch.decision === "DUPLICATE_IGNORED" &&
+                          punch.resulting_presence === "OUTSIDE")
+                          ? "OUT"
+                          : "IN";
                       return (
                         <Button
                           key={punch.tx_id}
                           size="sm"
                           variant={isSel ? "primary" : "secondary"}
-                          label={`${label} (${punch.display_pass_code} · ${humanGateLabel(punch.gate_id)})`}
+                          label={`${label} [${dirTag}] (${punch.display_pass_code} · ${punch.device_display_name})`}
                           onClick={() => void handleSelectPunchAndArm(punch)}
                         />
                       );
@@ -1461,6 +1718,10 @@ export function BaMachineTab({
           edgeHw?.capabilities.assigned_gate_id ||
           baGateId
         }
+        punchDirection={configuredPunchDir}
+        deviceSerials={configuredDeviceSerials}
+        disconnectGraceSec={configuredGraceSec}
+        stationDevices={stationDevices}
         workstationCode={edgeHw?.capabilities.workstation_code}
         canRecordTests={canRecordTests}
         onGateConfigured={(nextGate) => {
@@ -1471,6 +1732,33 @@ export function BaMachineTab({
             setBaGateId(nextGate);
           }
           void reloadRecentForGate(nextGate);
+        }}
+        onSettingsConfigured={(cfg) => {
+          if (cfg.ba_gate_id) {
+            setConfiguredBaGate(cfg.ba_gate_id);
+            if (
+              STATION_GATES.includes(
+                cfg.ba_gate_id as (typeof STATION_GATES)[number]
+              )
+            ) {
+              setBaGateId(cfg.ba_gate_id);
+            }
+          }
+          if (cfg.punch_direction) {
+            setConfiguredPunchDir(cfg.punch_direction);
+          }
+          if (cfg.device_serials) {
+            setConfiguredDeviceSerials(cfg.device_serials);
+          }
+          if (typeof cfg.disconnect_grace_sec === "number") {
+            setConfiguredGraceSec(cfg.disconnect_grace_sec);
+            setCustomGraceDraft(cfg.disconnect_grace_sec);
+          }
+          void reloadRecentForGate(
+            cfg.ba_gate_id || configuredBaGate,
+            cfg.punch_direction || configuredPunchDir,
+            cfg.device_serials ?? configuredDeviceSerials
+          );
         }}
         onArmedSubject={(punch, speechText) => {
           const displayName = punch.rank_or_title

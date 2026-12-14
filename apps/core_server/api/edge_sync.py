@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Annotated, cast
+from typing import Annotated, Literal, cast
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
@@ -333,13 +333,25 @@ async def list_recent_frt_punches(
     offset: Annotated[int, Query(ge=0, le=1000)] = 0,
     gate_id: str | None = None,
     entry_only: bool = False,
+    punch_direction: Literal["IN", "OUT", "BOTH"] | None = None,
+    device_serials: str | None = None,
 ) -> RecentFrtPunchesResponse:
     """Return latest real FRT punches for workstation BA screens & sentry selection."""
     del principal
+    parsed_serials = (
+        [s.strip() for s in device_serials.split(",") if s.strip() and s.strip().upper() != "ALL"]
+        if device_serials
+        else None
+    )
+    resolved_direction: Literal["IN", "OUT", "BOTH"] = (
+        punch_direction if punch_direction is not None else ("IN" if entry_only else "BOTH")
+    )
     return await edge_sync_service.list_recent_frt_punches(
         session,
         limit=limit,
         offset=offset,
         gate_id=gate_id,
-        entry_only=entry_only,
+        entry_only=resolved_direction == "IN",
+        punch_direction=resolved_direction,
+        device_serials=parsed_serials,
     )

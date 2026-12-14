@@ -7,8 +7,11 @@ import { Dialog, DialogHeader } from "@astryxdesign/core/Dialog";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { HStack } from "@astryxdesign/core/HStack";
 import { Layout, LayoutContent, LayoutFooter } from "@astryxdesign/core/Layout";
+import {
+  SegmentedControl,
+  SegmentedControlItem,
+} from "@astryxdesign/core/SegmentedControl";
 import { Selector } from "@astryxdesign/core/Selector";
-import { Switch } from "@astryxdesign/core/Switch";
 import {
   Table,
   TableBody,
@@ -30,6 +33,7 @@ import {
 import {
   ALL_ASSIGNABLE_GATES,
   type AdbBreathalyzerStatusResponse,
+  type BaPunchDirection,
   type BreathalyzerCheckResponse,
   type EdgeHardwareLiveEvent,
   type RecentFrtPunchesResponse,
@@ -49,9 +53,18 @@ export interface BaGatePunchPopupDialogProps {
   edgeHw: EdgeHardwareEndpoint | null;
   adbStatus: AdbBreathalyzerStatusResponse | null;
   assignedGateId: string;
+  punchDirection?: BaPunchDirection;
+  deviceSerials?: string[];
+  disconnectGraceSec?: number;
+  stationDevices?: Array<{
+    serial_number: string;
+    display_name: string;
+    gate_id: string;
+  }>;
   workstationCode?: string | null;
   canRecordTests: boolean;
   onGateConfigured?: (gateId: string) => void;
+  onSettingsConfigured?: (cfg: Partial<WorkstationBaConfigResponse>) => void;
   onArmedSubject?: (punch: RecentFrtPunchItem, speechText: string) => void;
   onClearedArmed?: () => void;
   onCapturedReading?: (res: BreathalyzerCheckResponse) => void;
@@ -89,9 +102,14 @@ export function BaGatePunchPopupDialog({
   edgeHw,
   adbStatus,
   assignedGateId,
+  punchDirection = "IN",
+  deviceSerials = [],
+  disconnectGraceSec = 60,
+  stationDevices = [],
   workstationCode,
   canRecordTests,
   onGateConfigured,
+  onSettingsConfigured,
   onArmedSubject,
   onClearedArmed,
   onCapturedReading,
@@ -100,6 +118,9 @@ export function BaGatePunchPopupDialog({
   const [configuredGate, setConfiguredGate] = useState<string>(
     (assignedGateId || "G2_MAIN").trim().toUpperCase()
   );
+  const [punchDir, setPunchDir] = useState<BaPunchDirection>(punchDirection);
+  const [selectedSerials, setSelectedSerials] = useState<string[]>(deviceSerials);
+  const [graceSec, setGraceSec] = useState<number>(disconnectGraceSec);
   const [savingGate, setSavingGate] = useState(false);
   const [items, setItems] = useState<RecentFrtPunchItem[]>([]);
   const [totalCount, setTotalCount] = useState(0);
@@ -109,7 +130,6 @@ export function BaGatePunchPopupDialog({
   const [pushingToDevice, setPushingToDevice] = useState(false);
   const [armingTxId, setArmingTxId] = useState<string | null>(null);
   const [capturing, setCapturing] = useState(false);
-  const [entryOnly, setEntryOnly] = useState(true);
   const [filterText, setFilterText] = useState("");
   const [armedPunch, setArmedPunch] = useState<RecentFrtPunchItem | null>(null);
   const [armedSpeech, setArmedSpeech] = useState<string | null>(null);
@@ -125,6 +145,18 @@ export function BaGatePunchPopupDialog({
     }
   }, [assignedGateId]);
 
+  useEffect(() => {
+    setPunchDir(punchDirection);
+  }, [punchDirection]);
+
+  useEffect(() => {
+    setSelectedSerials(deviceSerials);
+  }, [deviceSerials]);
+
+  useEffect(() => {
+    setGraceSec(disconnectGraceSec);
+  }, [disconnectGraceSec]);
+
   const normalizedGate = (configuredGate || assignedGateId || "G2_MAIN")
     .trim()
     .toUpperCase();
@@ -134,8 +166,18 @@ export function BaGatePunchPopupDialog({
     : null;
 
   const loadPage = useCallback(
-    async (offset: number, append: boolean, gateOverride?: string) => {
+    async (
+      offset: number,
+      append: boolean,
+      gateOverride?: string,
+      dirOverride?: BaPunchDirection,
+      serialsOverride?: string[]
+    ) => {
       const targetGate = (gateOverride || normalizedGate).trim().toUpperCase();
+      const targetDir = dirOverride || punchDir;
+      const targetSerials = serialsOverride ?? selectedSerials;
+      const serialsCsv =
+        targetSerials.length > 0 ? targetSerials.join(",") : undefined;
       if (append) {
         setFetchingMore(true);
       } else {
@@ -153,7 +195,9 @@ export function BaGatePunchPopupDialog({
                   gate_id: targetGate,
                   limit: PAGE_SIZE,
                   offset,
-                  entry_only: entryOnly,
+                  entry_only: targetDir === "IN",
+                  punch_direction: targetDir,
+                  device_serials: serialsCsv,
                   refresh: offset === 0,
                 },
               }
@@ -166,7 +210,9 @@ export function BaGatePunchPopupDialog({
                   gate_id: targetGate,
                   limit: PAGE_SIZE,
                   offset,
-                  entry_only: entryOnly,
+                  entry_only: targetDir === "IN",
+                  punch_direction: targetDir,
+                  device_serials: serialsCsv,
                 },
               }
             );
@@ -185,7 +231,7 @@ export function BaGatePunchPopupDialog({
         setErrorMsg(
           formatOperatorError(
             err,
-            `Failed to load recent punch-in users for ${targetGate}`
+            `Failed to load recent users for ${targetGate}`
           )
         );
       } finally {
@@ -193,7 +239,7 @@ export function BaGatePunchPopupDialog({
         setFetchingMore(false);
       }
     },
-    [edgeHw, entryOnly, normalizedGate, token]
+    [edgeHw, normalizedGate, punchDir, selectedSerials, token]
   );
 
   useEffect(() => {
@@ -210,6 +256,15 @@ export function BaGatePunchPopupDialog({
         .then((cfg) => {
           if (cfg?.ba_gate_id) {
             setConfiguredGate(cfg.ba_gate_id.toUpperCase());
+          }
+          if (cfg?.punch_direction) {
+            setPunchDir(cfg.punch_direction);
+          }
+          if (cfg?.device_serials) {
+            setSelectedSerials(cfg.device_serials);
+          }
+          if (typeof cfg?.disconnect_grace_sec === "number") {
+            setGraceSec(cfg.disconnect_grace_sec);
           }
           if (cfg && !cfg.armed_active) {
             setArmedPunch(null);
@@ -284,15 +339,28 @@ export function BaGatePunchPopupDialog({
     });
   }, [items, filterText]);
 
-  async function handleChangeBaGate(nextGate: string) {
-    const cleanGate = nextGate.trim().toUpperCase();
+  async function handleUpdateSettings(patch: {
+    gate_id?: string;
+    punch_direction?: BaPunchDirection;
+    device_serials?: string[];
+  }) {
+    const cleanGate = (patch.gate_id ?? normalizedGate).trim().toUpperCase();
+    const nextDir = patch.punch_direction ?? punchDir;
+    const nextSerials = patch.device_serials ?? selectedSerials;
     if (!cleanGate) return;
     setConfiguredGate(cleanGate);
+    setPunchDir(nextDir);
+    setSelectedSerials(nextSerials);
     setErrorMsg(null);
     setStatusMsg(null);
     if (!edgeHw || !canRecordTests) {
       onGateConfigured?.(cleanGate);
-      await loadPage(0, false, cleanGate);
+      onSettingsConfigured?.({
+        ba_gate_id: cleanGate,
+        punch_direction: nextDir,
+        device_serials: nextSerials,
+      });
+      await loadPage(0, false, cleanGate, nextDir, nextSerials);
       return;
     }
     setSavingGate(true);
@@ -303,19 +371,29 @@ export function BaGatePunchPopupDialog({
         {
           method: "PUT",
           token,
-          body: { gate_id: cleanGate },
+          body: {
+            gate_id: cleanGate,
+            punch_direction: nextDir,
+            device_serials: nextSerials,
+            disconnect_grace_sec: graceSec,
+          },
         }
       );
       const activeGate = res.ba_gate_id || cleanGate;
+      const activeDir = res.punch_direction || nextDir;
+      const activeSerials = res.device_serials ?? nextSerials;
       setConfiguredGate(activeGate);
+      setPunchDir(activeDir);
+      setSelectedSerials(activeSerials);
       onGateConfigured?.(activeGate);
-      await loadPage(0, false, activeGate);
+      onSettingsConfigured?.(res);
+      await loadPage(0, false, activeGate, activeDir, activeSerials);
       setStatusMsg(
-        `Configured BA workstation gate to ${humanGateLabel(activeGate)} and synced floating BR pop-up on SC806.`
+        `Configured BA workstation (${humanGateLabel(activeGate)} · ${activeDir}) and synced SC806.`
       );
     } catch (err) {
       setErrorMsg(
-        formatOperatorError(err, "Failed to update workstation BA gate")
+        formatOperatorError(err, "Failed to update workstation BA settings")
       );
     } finally {
       setSavingGate(false);
@@ -340,7 +418,9 @@ export function BaGatePunchPopupDialog({
           gate_id: normalizedGate,
           limit: Math.max(PAGE_SIZE, items.length),
           offset: 0,
-          entry_only: entryOnly,
+          entry_only: punchDir === "IN",
+          punch_direction: punchDir,
+          device_serials: selectedSerials,
           open_popup: true,
         },
       });
@@ -538,21 +618,54 @@ export function BaGatePunchPopupDialog({
                   </HStack>
 
                   {canRecordTests && (
-                    <HStack gap={2} vAlign="end" wrap="wrap">
-                      <Selector
-                        placement="below"
-                        label="Configured Gate (Workstation BA)"
-                        value={normalizedGate}
-                        isDisabled={savingGate}
-                        onChange={(v) => {
-                          if (v) void handleChangeBaGate(v);
-                        }}
-                        options={ALL_ASSIGNABLE_GATES.map((g) => ({
-                          label: humanGateLabel(g),
-                          value: g,
-                        }))}
-                      />
-                    </HStack>
+                    <VStack gap={2}>
+                      <HStack gap={2} vAlign="end" wrap="wrap">
+                        <Selector
+                          placement="below"
+                          label="Configured Gate (Workstation BA)"
+                          value={normalizedGate}
+                          isDisabled={savingGate}
+                          onChange={(v) => {
+                            if (v) void handleUpdateSettings({ gate_id: v });
+                          }}
+                          options={[
+                            { label: "All Station Gates", value: "ALL" },
+                            ...ALL_ASSIGNABLE_GATES.map((g) => ({
+                              label: humanGateLabel(g),
+                              value: g,
+                            })),
+                          ]}
+                        />
+                        {stationDevices.length > 0 && (
+                          <Selector
+                            placement="below"
+                            label="Specific FRT Device"
+                            value={selectedSerials[0] ?? "ALL"}
+                            isDisabled={savingGate}
+                            onChange={(v) => {
+                              const nextSerials =
+                                !v || v === "ALL" ? [] : [v];
+                              void handleUpdateSettings({
+                                device_serials: nextSerials,
+                              });
+                            }}
+                            options={[
+                              { label: "All Devices at Gate", value: "ALL" },
+                              ...stationDevices
+                                .filter(
+                                  (d) =>
+                                    normalizedGate === "ALL" ||
+                                    d.gate_id === normalizedGate
+                                )
+                                .map((d) => ({
+                                  label: `${d.display_name} (${d.serial_number})`,
+                                  value: d.serial_number,
+                                })),
+                            ]}
+                          />
+                        )}
+                      </HStack>
+                    </VStack>
                   )}
                 </VStack>
               </Card>
@@ -636,15 +749,21 @@ export function BaGatePunchPopupDialog({
                   value={filterText}
                   onChange={setFilterText}
                   hasClear
-                  width={320}
+                  width={260}
                 />
-                <Switch
-                  label="Punch-in users only"
-                  value={entryOnly}
-                  onChange={(checked) => {
-                    setEntryOnly(checked);
+                <SegmentedControl
+                  label="Punch Filter"
+                  value={punchDir}
+                  onChange={(val) => {
+                    void handleUpdateSettings({
+                      punch_direction: val as BaPunchDirection,
+                    });
                   }}
-                />
+                >
+                  <SegmentedControlItem value="IN" label="Punch In" />
+                  <SegmentedControlItem value="OUT" label="Punch Out" />
+                  <SegmentedControlItem value="BOTH" label="Both" />
+                </SegmentedControl>
               </HStack>
 
               {filteredItems.length === 0 && !loading ? (

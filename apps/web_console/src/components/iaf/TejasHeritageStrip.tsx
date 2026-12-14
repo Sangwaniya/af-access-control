@@ -77,7 +77,7 @@ const TIMELINE_EVENTS = [
   {
     year: "2026",
     title: "Trident Gate & Station Command",
-    detail: "Unified biometric, ANPR, and visitor perimeter console for 43 Wing operations.",
+    detail: "Unified biometric, ANPR, and visitor perimeter console for 43 Wing.",
   },
 ] as const;
 

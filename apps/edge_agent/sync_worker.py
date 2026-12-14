@@ -14,7 +14,7 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -206,13 +206,19 @@ class EdgeSyncWorker:
         self._armed_ba_active = False
         self._armed_session: dict[str, Any] | None = None
         self._active_ba_gate_id: str | None = None
+        self._active_ba_punch_direction: Literal["IN", "OUT", "BOTH"] | None = None
+        self._active_ba_device_serials: list[str] | None = None
+        self._active_ba_disconnect_grace_sec: int | None = None
         self._core_recent_punches: list[RecentFrtPunchItem] = []
         self._core_recent_punches_total: int = 0
         self._core_recent_punches_has_more: bool = False
         self._core_recent_punches_gate: str | None = None
+        self._core_recent_punches_direction: str | None = None
+        self._core_recent_punches_serials: tuple[str, ...] = ()
         self._last_adb_state_key: tuple[EdgeHardwareDeviceState, str | None] | None = None
         self._last_popup_key: tuple[str, str | None] | None = None
         self._last_synced_gate_on_device: str | None = None
+        self._last_synced_ba_sig_on_device: tuple[str, str, tuple[str, ...], int] | None = None
         self._xls_activity_handler: Callable[[str, str], Awaitable[None]] | None = None
         self._live_logcat_handler: Callable[[str, float, str], Awaitable[None]] | None = None
         self._logcat_task: asyncio.Task[None] | None = None
@@ -261,20 +267,73 @@ class EdgeSyncWorker:
             )
         return self._active_ba_gate_id
 
-    async def set_active_ba_gate_id(self, gate_id: str) -> str:
-        """Persist a new BA gate for this workstation and invalidate cached gate punches."""
-        normalized = await self._store.set_ba_gate_id(gate_id)
-        changed = self._active_ba_gate_id != normalized
-        self._active_ba_gate_id = normalized
-        if changed or self._core_recent_punches_gate != normalized:
+    async def get_ba_settings(
+        self,
+    ) -> tuple[str, Literal["IN", "OUT", "BOTH"], list[str], int]:
+        """Return (gate_id, punch_direction, device_serials, disconnect_grace_sec)."""
+        gate = await self.get_active_ba_gate_id()
+        if self._active_ba_punch_direction is None:
+            self._active_ba_punch_direction = await self._store.get_ba_punch_direction()
+        if self._active_ba_device_serials is None:
+            self._active_ba_device_serials = await self._store.get_ba_device_serials()
+        if self._active_ba_disconnect_grace_sec is None:
+            self._active_ba_disconnect_grace_sec = await self._store.get_ba_disconnect_grace_sec()
+        return (
+            gate,
+            self._active_ba_punch_direction,
+            list(self._active_ba_device_serials),
+            self._active_ba_disconnect_grace_sec,
+        )
+
+    async def set_ba_settings(
+        self,
+        *,
+        gate_id: str | None = None,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
+        disconnect_grace_sec: int | None = None,
+    ) -> tuple[str, Literal["IN", "OUT", "BOTH"], list[str], int]:
+        """Persist BA test settings and invalidate cached punch lists if filters changed."""
+        cur_gate, cur_dir, cur_serials, cur_grace = await self.get_ba_settings()
+        filters_changed = False
+        if gate_id is not None:
+            next_gate = await self._store.set_ba_gate_id(gate_id)
+            if next_gate != cur_gate:
+                filters_changed = True
+            self._active_ba_gate_id = next_gate
+        if punch_direction is not None:
+            next_dir = await self._store.set_ba_punch_direction(punch_direction)
+            if next_dir != cur_dir:
+                filters_changed = True
+            self._active_ba_punch_direction = next_dir
+        if device_serials is not None:
+            next_serials = await self._store.set_ba_device_serials(device_serials)
+            if next_serials != cur_serials:
+                filters_changed = True
+            self._active_ba_device_serials = next_serials
+        if disconnect_grace_sec is not None:
+            next_grace = await self._store.set_ba_disconnect_grace_sec(disconnect_grace_sec)
+            if next_grace != cur_grace:
+                self._last_synced_ba_sig_on_device = None
+            self._active_ba_disconnect_grace_sec = next_grace
+
+        if filters_changed:
             self._core_recent_punches = []
             self._core_recent_punches_total = 0
             self._core_recent_punches_has_more = False
             self._core_recent_punches_gate = None
+            self._core_recent_punches_direction = None
+            self._core_recent_punches_serials = ()
             self._last_popup_key = None
+            self._last_synced_ba_sig_on_device = None
             if self._adb_ba_adapter is not None:
                 self._adb_ba_adapter.invalidate_device_session_caches(None)
-        return normalized
+        return await self.get_ba_settings()
+
+    async def set_active_ba_gate_id(self, gate_id: str) -> str:
+        """Persist a new BA gate for this workstation and invalidate cached gate punches."""
+        gate, _, _, _ = await self.set_ba_settings(gate_id=gate_id)
+        return gate
 
     @staticmethod
     def _is_entry_punch(item: RecentFrtPunchItem) -> bool:
@@ -282,6 +341,22 @@ class EdgeSyncWorker:
             item.decision == PunchDecision.DUPLICATE_IGNORED
             and item.resulting_presence != PresenceState.OUTSIDE
         )
+
+    @classmethod
+    def _is_direction_match(cls, item: RecentFrtPunchItem, direction: str) -> bool:
+        norm_dir = direction.strip().upper()
+        if norm_dir == "IN":
+            return cls._is_entry_punch(item)
+        if norm_dir == "OUT":
+            return item.decision == PunchDecision.ACCEPTED_OUT or (
+                item.decision == PunchDecision.DUPLICATE_IGNORED
+                and item.resulting_presence == PresenceState.OUTSIDE
+            )
+        return item.decision in {
+            PunchDecision.ACCEPTED_IN,
+            PunchDecision.ACCEPTED_OUT,
+            PunchDecision.DUPLICATE_IGNORED,
+        }
 
     @staticmethod
     def _dedupe_sorted_punches(items: list[RecentFrtPunchItem]) -> list[RecentFrtPunchItem]:
@@ -303,6 +378,8 @@ class EdgeSyncWorker:
         offset: int = 0,
         gate_id: str | None = None,
         entry_only: bool = False,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
     ) -> list[RecentFrtPunchItem]:
         """Merge local Island punches with ML110 Core FRT punches sorted newest first."""
         page = await self.list_recent_punches_page(
@@ -310,6 +387,8 @@ class EdgeSyncWorker:
             offset=offset,
             gate_id=gate_id,
             entry_only=entry_only,
+            punch_direction=punch_direction,
+            device_serials=device_serials,
             refresh_from_core=False,
         )
         return list(page.items)
@@ -321,55 +400,89 @@ class EdgeSyncWorker:
         limit: int = 10,
         offset: int = 0,
         entry_only: bool = True,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
         refresh_from_core: bool = False,
     ) -> RecentFrtPunchesResponse:
-        """Return paginated, gate-filtered recent FRT punches across Core + local Island."""
-        active_ba_gate = await self.get_active_ba_gate_id()
-        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        """Return paginated, gate/direction/device-filtered FRT punches across Core + Edge."""
+        (
+            active_ba_gate,
+            active_dir,
+            active_serials,
+            _,
+        ) = await self.get_ba_settings()
+        raw_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else active_ba_gate
+        normalized_gate = None if raw_gate == "ALL" else raw_gate
+        raw_dir = (
+            punch_direction.strip().upper()
+            if punch_direction and punch_direction.strip()
+            else (active_dir if gate_id is None else ("IN" if entry_only else "BOTH"))
+        )
+        effective_dir: Literal["IN", "OUT", "BOTH"] = (
+            raw_dir if raw_dir in {"IN", "OUT", "BOTH"} else "IN"  # type: ignore[assignment]
+        )
+        raw_serials = device_serials if device_serials is not None else active_serials
+        cleaned_serials = [
+            s.strip() for s in raw_serials if s.strip() and s.strip().upper() != "ALL"
+        ]
+        serials_key = tuple(sorted(set(cleaned_serials)))
+
         local_items = await self._store.list_recent_local_punches(
             limit=max(offset + limit + 25, 50),
             offset=0,
-            gate_id=normalized_gate,
-            entry_only=entry_only,
+            gate_id=normalized_gate or "ALL",
+            entry_only=effective_dir == "IN",
+            punch_direction=effective_dir,
+            device_serials=cleaned_serials,
         )
 
-        effective_cache_gate = normalized_gate or active_ba_gate
-        cache_matches_gate = (
+        effective_cache_gate = normalized_gate or "ALL"
+        cache_matches = (
             self._core_recent_punches_gate == effective_cache_gate
+            and self._core_recent_punches_direction == effective_dir
+            and self._core_recent_punches_serials == serials_key
             and len(self._core_recent_punches) > 0
         )
-        core_items = list(self._core_recent_punches) if cache_matches_gate else []
-        core_total_hint = self._core_recent_punches_total if cache_matches_gate else 0
+        core_items = list(self._core_recent_punches) if cache_matches else []
+        core_total_hint = self._core_recent_punches_total if cache_matches else 0
         core_has_more_hint = False
 
         needs_core_fetch = (
             refresh_from_core
-            or not cache_matches_gate
+            or not cache_matches
             or ((offset + limit) > len(core_items) and self._core_recent_punches_has_more)
         )
 
         if needs_core_fetch:
             fetched = await self._fetch_core_recent_punches(
-                gate_id=normalized_gate,
+                gate_id=effective_cache_gate,
                 limit=min(max(offset + limit, 10), 500),
                 offset=0,
-                entry_only=entry_only,
+                punch_direction=effective_dir,
+                device_serials=cleaned_serials,
             )
             if fetched is not None:
                 core_items = list(fetched.items)
                 core_total_hint = fetched.total_count
                 core_has_more_hint = fetched.has_more
-                if normalized_gate in {None, active_ba_gate}:
+                if (
+                    effective_cache_gate == active_ba_gate
+                    and effective_dir == active_dir
+                    and serials_key == tuple(sorted(set(active_serials)))
+                ):
                     self._core_recent_punches = list(fetched.items)
                     self._core_recent_punches_total = fetched.total_count
                     self._core_recent_punches_has_more = fetched.has_more
                     self._core_recent_punches_gate = effective_cache_gate
+                    self._core_recent_punches_direction = effective_dir
+                    self._core_recent_punches_serials = serials_key
 
         filtered_core = [
             item
             for item in core_items
             if (normalized_gate is None or item.gate_id == normalized_gate)
-            and (not entry_only or self._is_entry_punch(item))
+            and (not serials_key or item.device_serial in serials_key)
+            and self._is_direction_match(item, effective_dir)
         ]
         deduped = self._dedupe_sorted_punches([*local_items, *filtered_core])
         total_count = max(len(deduped), core_total_hint)
@@ -378,7 +491,9 @@ class EdgeSyncWorker:
         return RecentFrtPunchesResponse(
             items=page_items,
             server_time_utc=datetime.now(UTC),
-            gate_id=normalized_gate,
+            gate_id=effective_cache_gate,
+            punch_direction=effective_dir,
+            device_serials=cleaned_serials,
             limit=limit,
             offset=offset,
             total_count=total_count,
@@ -391,7 +506,9 @@ class EdgeSyncWorker:
         gate_id: str | None,
         limit: int,
         offset: int = 0,
-        entry_only: bool = True,
+        entry_only: bool = False,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
     ) -> RecentFrtPunchesResponse | None:
         owns_client = self._http_client is None
         client = self._http_client or httpx.AsyncClient(
@@ -399,13 +516,21 @@ class EdgeSyncWorker:
             timeout=self._settings.HTTP_TIMEOUT_SEC,
         )
         try:
+            direction = (
+                punch_direction.strip().upper()
+                if punch_direction
+                else ("IN" if entry_only else "BOTH")
+            )
             params: dict[str, Any] = {
                 "limit": limit,
                 "offset": offset,
-                "entry_only": entry_only,
+                "entry_only": direction == "IN",
+                "punch_direction": direction,
             }
             if gate_id:
                 params["gate_id"] = gate_id
+            if device_serials:
+                params["device_serials"] = ",".join(device_serials)
             resp = await client.get(
                 "/api/v1/edge-sync/recent-punches",
                 headers=self._auth_headers(),
@@ -421,17 +546,21 @@ class EdgeSyncWorker:
         return None
 
     async def _pull_recent_punches(self, client: httpx.AsyncClient) -> None:
-        active_gate = await self.get_active_ba_gate_id()
+        active_gate, active_dir, active_serials, _ = await self.get_ba_settings()
+        params: dict[str, Any] = {
+            "limit": 50,
+            "offset": 0,
+            "gate_id": active_gate,
+            "entry_only": active_dir == "IN",
+            "punch_direction": active_dir,
+        }
+        if active_serials:
+            params["device_serials"] = ",".join(active_serials)
         with suppress(Exception):
             resp = await client.get(
                 "/api/v1/edge-sync/recent-punches",
                 headers=self._auth_headers(),
-                params={
-                    "limit": 50,
-                    "offset": 0,
-                    "gate_id": active_gate,
-                    "entry_only": True,
-                },
+                params=params,
             )
             if resp.status_code == 200:
                 parsed = RecentFrtPunchesResponse.model_validate(resp.json())
@@ -439,11 +568,16 @@ class EdgeSyncWorker:
                 self._core_recent_punches_total = parsed.total_count
                 self._core_recent_punches_has_more = parsed.has_more
                 self._core_recent_punches_gate = active_gate
+                self._core_recent_punches_direction = active_dir
+                self._core_recent_punches_serials = tuple(sorted(set(active_serials)))
 
     async def _publish_adb_status_if_changed(
         self,
         adb_health: AdbBreathalyzerStatusResponse | None,
         active_ba_gate: str,
+        active_dir: Literal["IN", "OUT", "BOTH"] = "IN",
+        active_serials: list[str] | None = None,
+        active_grace_sec: int = 60,
     ) -> bool:
         if adb_health is None:
             return False
@@ -459,6 +593,7 @@ class EdgeSyncWorker:
                 self._adb_ba_adapter._companion_checked_serials.clear()
                 self._last_popup_key = None
                 self._last_synced_gate_on_device = None
+                self._last_synced_ba_sig_on_device = None
                 self._stop_logcat_watcher()
             first_time_setup = (
                 await self._store.is_ba_device_first_time(adb_health.device_serial)
@@ -475,6 +610,9 @@ class EdgeSyncWorker:
                         emitted_at=datetime.now(UTC),
                         adb_ba_status=adb_health,
                         ba_gate_id=active_ba_gate,
+                        ba_punch_direction=active_dir,
+                        ba_device_serials=list(active_serials or []),
+                        ba_disconnect_grace_sec=active_grace_sec,
                         ba_first_time_setup_required=first_time_setup,
                         ba_armed_active=self._armed_ba_active,
                         ba_armed_name=(
@@ -491,8 +629,14 @@ class EdgeSyncWorker:
         adb_health: AdbBreathalyzerStatusResponse | None,
     ) -> None:
         async with self._adb_sync_lock:
-            active_gate = await self.get_active_ba_gate_id()
-            just_connected = await self._publish_adb_status_if_changed(adb_health, active_gate)
+            active_gate, active_dir, active_serials, active_grace = await self.get_ba_settings()
+            just_connected = await self._publish_adb_status_if_changed(
+                adb_health,
+                active_gate,
+                active_dir,
+                active_serials,
+                active_grace,
+            )
             if (
                 self._adb_ba_adapter is None
                 or adb_health is None
@@ -526,7 +670,9 @@ class EdgeSyncWorker:
                 gate_id=active_gate,
                 limit=10,
                 offset=0,
-                entry_only=True,
+                entry_only=active_dir == "IN",
+                punch_direction=active_dir,
+                device_serials=active_serials,
                 refresh_from_core=just_connected or self._core_recent_punches_gate != active_gate,
             )
             roster_items: list[dict[str, Any]] = []
@@ -541,8 +687,13 @@ class EdgeSyncWorker:
                         "display_pass_code": p.display_pass_code,
                         "identity_id": str(p.identity_id) if p.identity_id else None,
                         "gate_id": p.gate_id,
+                        "device_serial": p.device_serial,
+                        "device_display_name": p.device_display_name,
                         "rank_or_title": p.rank_or_title,
                         "decision": p.decision.value,
+                        "resulting_presence": (
+                            p.resulting_presence.value if p.resulting_presence else None
+                        ),
                         "tx_id": int(p.tx_id.int % 2_000_000_000) or 1,
                         "time_short": p.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
                         "event_time": p.event_time.isoformat(),
@@ -551,7 +702,9 @@ class EdgeSyncWorker:
 
             top_tx_key = str(page.items[0].tx_id) if page.items else None
             popup_key = (serial, top_tx_key)
+            current_sig = (active_gate, active_dir, tuple(sorted(active_serials)), active_grace)
             gate_changed = self._last_synced_gate_on_device != active_gate
+            settings_changed = self._last_synced_ba_sig_on_device != current_sig
             punch_arrived = (
                 self._last_popup_key is not None
                 and top_tx_key is not None
@@ -559,9 +712,16 @@ class EdgeSyncWorker:
             )
 
             await self._adb_ba_adapter.ensure_reverse_tunnel(serial)
-            if just_connected or gate_changed or punch_arrived or self._last_popup_key is None:
+            if (
+                just_connected
+                or gate_changed
+                or settings_changed
+                or punch_arrived
+                or self._last_popup_key is None
+            ):
                 self._last_popup_key = popup_key
                 self._last_synced_gate_on_device = active_gate
+                self._last_synced_ba_sig_on_device = current_sig
                 started_ok = await self._adb_ba_adapter.trigger_device_popup(
                     serial,
                     gate_id=active_gate,
@@ -570,6 +730,8 @@ class EdgeSyncWorker:
                     roster_count=len(roster_items),
                     armed_session=self._armed_session,
                     refresh_over_http=True,
+                    punch_direction=active_dir,
+                    disconnect_grace_sec=active_grace,
                 )
                 if not started_ok:
                     # APK may have been manually removed from handheld; re-provision once cleanly.
@@ -591,6 +753,8 @@ class EdgeSyncWorker:
                             roster_count=len(roster_items),
                             armed_session=self._armed_session,
                             refresh_over_http=True,
+                            punch_direction=active_dir,
+                            disconnect_grace_sec=active_grace,
                         )
 
             await self._adb_ba_adapter.sync_roster_to_device(
@@ -599,6 +763,9 @@ class EdgeSyncWorker:
                 has_armed_session=self._armed_ba_active,
                 armed_session=self._armed_session,
                 gate_id=active_gate,
+                punch_direction=active_dir,
+                device_serials=active_serials,
+                disconnect_grace_sec=active_grace,
                 workstation_code=self._settings.WORKSTATION_CODE,
                 has_more=page.has_more,
                 total_count=page.total_count,

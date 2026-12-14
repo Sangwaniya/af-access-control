@@ -1438,10 +1438,15 @@ export interface EdgeAnprCameraHealth {
   events_seen: number;
 }
 
+export type BaPunchDirection = "IN" | "OUT" | "BOTH";
+
 export interface EdgeHardwareCapabilitiesResponse {
   workstation_code: string;
   assigned_gate_id: string;
   ba_gate_id?: string | null;
+  ba_punch_direction?: BaPunchDirection;
+  ba_device_serials?: string[];
+  ba_disconnect_grace_sec?: number;
   operating_mode: EdgeOperatingMode;
   qr_reader_enabled: boolean;
   qr_serial_device_path: string | null;
@@ -1458,6 +1463,9 @@ export interface WorkstationBaConfigResponse {
   workstation_code: string;
   assigned_gate_id: string;
   ba_gate_id: string;
+  punch_direction?: BaPunchDirection;
+  device_serials?: string[];
+  disconnect_grace_sec?: number;
   ba_device_serial?: string | null;
   ba_first_time_setup_required?: boolean;
   armed_active: boolean;
@@ -1516,6 +1524,9 @@ export interface EdgeHardwareLiveEvent {
   ba_check_result: BreathalyzerCheckResponse | null;
   anpr_decision: AnprGateDecisionResponse | null;
   ba_gate_id?: string | null;
+  ba_punch_direction?: BaPunchDirection | null;
+  ba_device_serials?: string[] | null;
+  ba_disconnect_grace_sec?: number | null;
   ba_first_time_setup_required?: boolean | null;
   ba_armed_active?: boolean | null;
   ba_armed_name?: string | null;
@@ -1647,6 +1658,8 @@ export interface RecentFrtPunchesResponse {
   items: RecentFrtPunchItem[];
   server_time_utc: string;
   gate_id?: string | null;
+  punch_direction?: BaPunchDirection;
+  device_serials?: string[];
   limit?: number;
   offset?: number;
   total_count?: number;

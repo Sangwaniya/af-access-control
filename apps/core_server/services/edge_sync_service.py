@@ -7,7 +7,7 @@ import binascii
 import json
 from collections import defaultdict
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
@@ -1793,10 +1793,21 @@ class EdgeSyncService:
         offset: int = 0,
         gate_id: str | None = None,
         entry_only: bool = False,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
     ) -> RecentFrtPunchesResponse:
         """Return newest real FRT gate punches enriched with IdentityProfile metadata."""
         now_utc = datetime.now(UTC)
-        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        cleaned_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        normalized_gate = None if cleaned_gate in {None, "ALL"} else cleaned_gate
+        normalized_serials = [
+            s.strip() for s in (device_serials or []) if s.strip() and s.strip().upper() != "ALL"
+        ]
+        raw_dir = (punch_direction or ("IN" if entry_only else "BOTH")).strip().upper()
+        effective_dir: Literal["IN", "OUT", "BOTH"] = (
+            raw_dir if raw_dir in {"IN", "OUT", "BOTH"} else "BOTH"  # type: ignore[assignment]
+        )
+
         scan_limit = max((offset + limit) * 8, 400)
         stmt = (
             select(GateTransaction)
@@ -1806,10 +1817,28 @@ class EdgeSyncService:
         )
         if normalized_gate is not None:
             stmt = stmt.where(GateTransaction.gate_id == normalized_gate)
-        if entry_only:
+        if normalized_serials:
+            stmt = stmt.where(GateTransaction.device_serial.in_(normalized_serials))
+        if effective_dir == "IN":
             stmt = stmt.where(
                 GateTransaction.decision.in_(
                     [PunchDecision.ACCEPTED_IN, PunchDecision.DUPLICATE_IGNORED]
+                )
+            )
+        elif effective_dir == "OUT":
+            stmt = stmt.where(
+                GateTransaction.decision.in_(
+                    [PunchDecision.ACCEPTED_OUT, PunchDecision.DUPLICATE_IGNORED]
+                )
+            )
+        else:
+            stmt = stmt.where(
+                GateTransaction.decision.in_(
+                    [
+                        PunchDecision.ACCEPTED_IN,
+                        PunchDecision.ACCEPTED_OUT,
+                        PunchDecision.DUPLICATE_IGNORED,
+                    ]
                 )
             )
         tx_rows = (await session.execute(stmt)).scalars().all()
@@ -1834,9 +1863,15 @@ class EdgeSyncService:
             if tx.identity_id is None or tx.identity_id in seen_identities:
                 continue
             if (
-                entry_only
+                effective_dir == "IN"
                 and tx.decision == PunchDecision.DUPLICATE_IGNORED
                 and tx.resulting_presence == PresenceState.OUTSIDE
+            ):
+                continue
+            if (
+                effective_dir == "OUT"
+                and tx.decision == PunchDecision.DUPLICATE_IGNORED
+                and tx.resulting_presence != PresenceState.OUTSIDE
             ):
                 continue
             seen_identities.add(tx.identity_id)
@@ -1883,7 +1918,9 @@ class EdgeSyncService:
         return RecentFrtPunchesResponse(
             items=page_items,
             server_time_utc=now_utc,
-            gate_id=normalized_gate,
+            gate_id=normalized_gate or "ALL",
+            punch_direction=effective_dir,
+            device_serials=normalized_serials,
             limit=limit,
             offset=offset,
             total_count=total_count,

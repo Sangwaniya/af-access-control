@@ -61,6 +61,9 @@ public final class PunchPopupActivity extends Activity {
         final String identityId;
         final String gateId;
         final String timeShort;
+        final String decision;
+        final String resultingPresence;
+        final String deviceName;
         final String uniqueKey;
 
         PunchUser(
@@ -69,14 +72,28 @@ public final class PunchPopupActivity extends Activity {
                 String passCode,
                 String identityId,
                 String gateId,
-                String timeShort) {
+                String timeShort,
+                String decision,
+                String resultingPresence,
+                String deviceName) {
             this.employeeId = employeeId;
             this.employeeName = employeeName;
             this.passCode = passCode;
             this.identityId = identityId;
             this.gateId = gateId;
             this.timeShort = timeShort;
+            this.decision = decision;
+            this.resultingPresence = resultingPresence;
+            this.deviceName = deviceName;
             this.uniqueKey = !identityId.isEmpty() ? identityId : (!passCode.isEmpty() ? passCode : employeeId);
+        }
+
+        String directionTag() {
+            if ("ACCEPTED_OUT".equals(decision)
+                    || ("DUPLICATE_IGNORED".equals(decision) && "OUTSIDE".equals(resultingPresence))) {
+                return "OUT";
+            }
+            return "IN";
         }
     }
 
@@ -384,7 +401,7 @@ public final class PunchPopupActivity extends Activity {
             String query = EDGE_BASE_URL
                     + "/api/essl/recent_punches?limit=" + PAGE_SIZE
                     + "&offset=" + offset
-                    + "&entry_only=true&refresh=true";
+                    + "&refresh=true";
             conn = (HttpURLConnection) new URL(query).openConnection();
             conn.setRequestMethod("GET");
             conn.setConnectTimeout(2500);
@@ -471,7 +488,10 @@ public final class PunchPopupActivity extends Activity {
                         obj.optString("display_pass_code", ""),
                         obj.isNull("identity_id") ? "" : obj.optString("identity_id", ""),
                         obj.optString("gate_id", gateId),
-                        obj.optString("time_short", "")
+                        obj.optString("time_short", ""),
+                        obj.optString("decision", "ACCEPTED_IN"),
+                        obj.optString("resulting_presence", ""),
+                        obj.optString("device_display_name", "")
                 );
                 if (!seenKeys.contains(item.uniqueKey)) {
                     seenKeys.add(item.uniqueKey);
@@ -642,7 +662,11 @@ public final class PunchPopupActivity extends Activity {
             titleView.setText((position + 1) + ". " + user.employeeName);
             String passPart = user.passCode.isEmpty() ? user.employeeId : user.passCode;
             String timePart = user.timeShort.isEmpty() ? "--:--" : user.timeShort + " IST";
-            metaView.setText("Pass: " + passPart + "  ·  " + timePart + "  ·  Gate: " + user.gateId);
+            String devPart = user.deviceName.isEmpty() ? "" : "  ·  " + user.deviceName;
+            metaView.setText(
+                    "[" + user.directionTag() + "]  Pass: " + passPart
+                            + "  ·  " + timePart + "  ·  " + user.gateId + devPart
+            );
             return row;
         }
     }

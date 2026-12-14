@@ -153,7 +153,7 @@ export function getPermittedTabs(me: OperatorMeResponse): NavTabItem[] {
   if (canBaMachine) {
     tabs.push({
       id: "ba_machine",
-      label: "BA Machine & Breathalyzer",
+      label: "BA Machine",
       section: "OPERATIONS",
     });
   }
@@ -746,6 +746,10 @@ export function App() {
             globalEdgeHw.capabilities.ba_gate_id ||
             globalEdgeHw.capabilities.assigned_gate_id
           }
+          punchDirection={globalEdgeHw.capabilities.ba_punch_direction}
+          deviceSerials={globalEdgeHw.capabilities.ba_device_serials}
+          disconnectGraceSec={globalEdgeHw.capabilities.ba_disconnect_grace_sec}
+          stationDevices={devices}
           workstationCode={globalEdgeHw.capabilities.workstation_code}
           canRecordTests={canOperateBaWorkstation}
           onGateConfigured={(nextGate) => setGlobalBaGateId(nextGate)}

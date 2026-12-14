@@ -123,7 +123,7 @@ export function StationWelcomeBanner() {
                   style={{ width: 16, height: 16, objectFit: "contain" }}
                 />
                 <span className="iaf-hud-label">
-                  TRIDENT ACCESS MANAGEMENT • 43 WING
+                  TRIDENT ACCESS MANAGEMENT SYSTEM • 43 WING
                 </span>
               </div>
               <h2
@@ -136,7 +136,7 @@ export function StationWelcomeBanner() {
                   color: "var(--iaf-offwhite)",
                 }}
               >
-                Air Force Station Sulur — Trident Access Management
+                Air Force Station Sulur — Trident Access Management System
               </h2>
               <div
                 style={{
@@ -148,7 +148,7 @@ export function StationWelcomeBanner() {
                 <span className="iaf-motto" style={{ fontSize: "0.9rem", marginRight: "0.5rem" }}>
                   नभः स्पृशं दीप्तम्
                 </span>
-                • 43 Wing Operations • Sulur, Coimbatore
+                • 43 Wing • Sulur, Coimbatore
               </div>
             </div>
           </div>

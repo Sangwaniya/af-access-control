@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 import aiosqlite
@@ -1152,10 +1152,18 @@ class EdgeStore:
         offset: int = 0,
         gate_id: str | None = None,
         entry_only: bool = False,
+        punch_direction: str | None = None,
+        device_serials: list[str] | None = None,
     ) -> list[RecentFrtPunchItem]:
         """Return newest ADMS FRT punches from local outbox for offline BA selection."""
         await self._ensure_initialized()
-        normalized_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        raw_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        normalized_gate = None if raw_gate in {None, "ALL"} else raw_gate
+        allowed_serials = {
+            s.strip() for s in (device_serials or []) if s.strip() and s.strip().upper() != "ALL"
+        }
+        raw_dir = (punch_direction or ("IN" if entry_only else "BOTH")).strip().upper()
+        effective_dir = raw_dir if raw_dir in {"IN", "OUT", "BOTH"} else "BOTH"
         scan_limit = max((offset + limit) * 8, 200)
         async with self._lock:
             async with self._connect() as conn:
@@ -1198,13 +1206,21 @@ class EdgeStore:
                         aad_context=self.outbox_aad(event_id_str),
                     )
                     payload = OfflineAdmsPunchPayload.model_validate(json.loads(raw))
-                    if entry_only and not (
-                        payload.decision == PunchDecision.ACCEPTED_IN
-                        or (
-                            payload.decision == PunchDecision.DUPLICATE_IGNORED
-                            and payload.resulting_presence != PresenceState.OUTSIDE
-                        )
-                    ):
+                    if allowed_serials and payload.device_serial not in allowed_serials:
+                        continue
+                    is_in_punch = payload.decision == PunchDecision.ACCEPTED_IN or (
+                        payload.decision == PunchDecision.DUPLICATE_IGNORED
+                        and payload.resulting_presence != PresenceState.OUTSIDE
+                    )
+                    is_out_punch = payload.decision == PunchDecision.ACCEPTED_OUT or (
+                        payload.decision == PunchDecision.DUPLICATE_IGNORED
+                        and payload.resulting_presence == PresenceState.OUTSIDE
+                    )
+                    if effective_dir == "IN" and not is_in_punch:
+                        continue
+                    if effective_dir == "OUT" and not is_out_punch:
+                        continue
+                    if effective_dir == "BOTH" and not (is_in_punch or is_out_punch):
                         continue
                     id_key = str(payload.identity_id or payload.device_pin)
                     if id_key in seen_ids:
@@ -1694,6 +1710,92 @@ class EdgeStore:
             raise ValueError("gate_id must not be blank")
         await self.set_local_config("ba_gate_id", normalized)
         return normalized
+
+    async def get_ba_punch_direction(self) -> Literal["IN", "OUT", "BOTH"]:
+        """Return configured BA punch direction filter (IN, OUT, or BOTH)."""
+        raw = (await self.get_local_config("ba_punch_direction") or "").strip().upper()
+        if raw in {"IN", "OUT", "BOTH"}:
+            return raw  # type: ignore[return-value]
+        return "IN"
+
+    async def set_ba_punch_direction(self, direction: str) -> Literal["IN", "OUT", "BOTH"]:
+        """Persist configured BA punch direction filter."""
+        normalized = direction.strip().upper()
+        if normalized not in {"IN", "OUT", "BOTH"}:
+            raise ValueError("punch_direction must be IN, OUT, or BOTH")
+        await self.set_local_config("ba_punch_direction", normalized)
+        return normalized  # type: ignore[return-value]
+
+    async def get_ba_device_serials(self) -> list[str]:
+        """Return configured FRT device serial filter (empty list means all devices at gate)."""
+        raw = await self.get_local_config("ba_device_serials")
+        if not raw:
+            return []
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            return []
+        if not isinstance(parsed, list):
+            return []
+        return [str(item).strip() for item in parsed if str(item).strip()]
+
+    async def set_ba_device_serials(self, serials: list[str]) -> list[str]:
+        """Persist configured FRT device serial filter for the BA workstation."""
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for item in serials:
+            tok = str(item).strip()
+            if tok and tok.upper() != "ALL" and tok not in seen:
+                seen.add(tok)
+                cleaned.append(tok)
+        await self.set_local_config(
+            "ba_device_serials",
+            json.dumps(cleaned, separators=(",", ":"), ensure_ascii=True),
+        )
+        return cleaned
+
+    async def get_ba_disconnect_grace_sec(self, default_sec: int = 60) -> int:
+        """Return configured disconnect hold duration in seconds (0 = until removed manually)."""
+        raw = await self.get_local_config("ba_disconnect_grace_sec")
+        if raw is None:
+            return default_sec
+        try:
+            parsed = int(raw.strip())
+        except ValueError:
+            return default_sec
+        return max(0, min(3600, parsed))
+
+    async def set_ba_disconnect_grace_sec(self, grace_sec: int) -> int:
+        """Persist disconnect hold duration in seconds (0 = until removed manually)."""
+        clamped = max(0, min(3600, int(grace_sec)))
+        await self.set_local_config("ba_disconnect_grace_sec", str(clamped))
+        return clamped
+
+    async def list_cached_devices(self) -> list[dict[str, Any]]:
+        """Return locally cached ADMS FRT devices sorted by gate and display name."""
+        await self._ensure_initialized()
+        async with self._lock:
+            async with self._connect() as conn:
+                cur = await conn.execute(
+                    """
+                    SELECT serial_number, display_name, gate_id, lane_type,
+                           operational_mode, is_enabled
+                    FROM cached_devices
+                    ORDER BY gate_id ASC, display_name ASC
+                    """
+                )
+                rows = await cur.fetchall()
+                return [
+                    {
+                        "serial_number": str(r["serial_number"]),
+                        "display_name": str(r["display_name"]),
+                        "gate_id": str(r["gate_id"]),
+                        "lane_type": str(r["lane_type"]),
+                        "operational_mode": str(r["operational_mode"]),
+                        "is_enabled": bool(r["is_enabled"]),
+                    }
+                    for r in rows
+                ]
 
     async def get_known_ba_device_serials(self) -> list[str]:
         """Return BA analyzer USB serials whose workstation gate setup was already confirmed."""

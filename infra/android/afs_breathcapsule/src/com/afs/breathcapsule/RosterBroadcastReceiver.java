@@ -64,6 +64,12 @@ public final class RosterBroadcastReceiver extends BroadcastReceiver {
         if (src.hasExtra("event_note")) {
             dst.putExtra("event_note", src.getStringExtra("event_note"));
         }
+        if (src.hasExtra("punch_direction")) {
+            dst.putExtra("punch_direction", src.getStringExtra("punch_direction"));
+        }
+        if (src.hasExtra("disconnect_grace_sec")) {
+            dst.putExtra("disconnect_grace_sec", src.getIntExtra("disconnect_grace_sec", 60));
+        }
     }
 
     public static void startServiceCompat(Context context, Intent svc) {

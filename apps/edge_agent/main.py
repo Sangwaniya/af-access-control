@@ -7,7 +7,7 @@ from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Annotated, Any, cast
+from typing import Annotated, Any, Literal, cast
 from urllib.parse import urlsplit
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
@@ -245,19 +245,29 @@ def _format_punch_for_apk(item: RecentFrtPunchItem) -> dict[str, Any]:
         "display_pass_code": item.display_pass_code,
         "identity_id": str(item.identity_id) if item.identity_id else None,
         "gate_id": item.gate_id,
+        "device_serial": item.device_serial,
+        "device_display_name": item.device_display_name,
         "rank_or_title": item.rank_or_title,
         "decision": item.decision.value,
+        "resulting_presence": item.resulting_presence.value if item.resulting_presence else None,
         "tx_id": int(item.tx_id.int % 2_000_000_000) or 1,
         "time_short": item.event_time.astimezone(_IST_TZ).strftime("%H:%M"),
         "event_time": item.event_time.isoformat(),
     }
 
 
-def _resolve_ba_gate_id(armed_gate: str | None, default_gate: str) -> str:
+def _resolve_ba_gate_id(
+    armed_gate: str | None,
+    default_gate: str,
+    fallback_gate: str = "G2_MAIN",
+) -> str:
     cleaned = (armed_gate or "").strip().upper()
-    if cleaned and cleaned != "QRT_HANDHELD" and cleaned.startswith("G"):
+    if cleaned and cleaned not in {"ALL", "QRT_HANDHELD"} and cleaned.startswith("G"):
         return cleaned
-    return default_gate
+    cleaned_default = (default_gate or "").strip().upper()
+    if cleaned_default and cleaned_default != "ALL":
+        return cleaned_default
+    return fallback_gate
 
 
 async def _clear_armed_ba_session(
@@ -273,18 +283,20 @@ async def _clear_armed_ba_session(
 ) -> None:
     """Clear armed BA subject from RAM, sync worker, and attached SC806 device."""
     prev_armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
-    if mark_cleared and prev_armed is not None:
+    if prev_armed is not None:
         prev_uid = str(prev_armed.get("session_uid") or "").strip()
         if prev_uid:
-            cleared_uids = cast(set[str], ba_state.setdefault("cleared_session_uids", set()))
-            if len(cleared_uids) > 500:
-                cleared_uids.clear()
-            cleared_uids.add(prev_uid)
+            ba_state["last_resolved_session_uid"] = prev_uid
+            if mark_cleared:
+                cleared_uids = cast(set[str], ba_state.setdefault("cleared_session_uids", set()))
+                if len(cleared_uids) > 500:
+                    cleared_uids.clear()
+                cleared_uids.add(prev_uid)
     ba_state["armed_session"] = None
     sync_worker.set_armed_ba_session(False, None)
     if adb_dep is None or not adb_dep.enabled:
         return
-    active_gate = await sync_worker.get_active_ba_gate_id()
+    active_gate, active_dir, _, active_grace = await sync_worker.get_ba_settings()
     target_serial = device_serial
     if target_serial is None:
         health = await adb_dep.probe_device_health()
@@ -301,6 +313,8 @@ async def _clear_armed_ba_session(
             roster_count=0,
             armed_session=None,
             event_note=event_note,
+            punch_direction=active_dir,
+            disconnect_grace_sec=active_grace,
         )
 
 
@@ -482,7 +496,7 @@ async def _record_and_publish_ba_result(
         else BreathalyzerResult.FAIL_POSITIVE_BAC
     )
     ba_req = BreathalyzerCheckCreateRequest(
-        gate_id=_resolve_ba_gate_id(gate_hint, active_ba_gate),
+        gate_id=_resolve_ba_gate_id(gate_hint, active_ba_gate, cfg.ASSIGNED_GATE_ID),
         device_serial=cfg.WORKSTATION_CODE,
         analyzer_serial_no=analyzer_serial_no.upper(),
         subject_identity_id=target_identity_id,
@@ -530,6 +544,7 @@ async def _record_and_publish_ba_result(
         if len(completed) > 500:
             completed.clear()
         completed.add(used_uid)
+        ba_state["last_resolved_session_uid"] = used_uid
 
     result_tag = "PASS" if result is BreathalyzerResult.PASS_ZERO_BAC else "FAIL"
     clear_note = (
@@ -836,33 +851,7 @@ def create_edge_app(
                 if _consume_matching_live_capture(ba_bridge_state, rec.value, captured_at):
                     continue
                 if ba_bridge_state.get("armed_session") is None:
-                    active_gate = await sync_worker.get_active_ba_gate_id()
-                    warn_note = (
-                        f"Test ({rec.value:.2f} mg) taken without user selection. "
-                        "Select a user before taking the test."
-                    )
-                    await adb_ba_adapter.trigger_device_popup(
-                        serial,
-                        gate_id=active_gate,
-                        workstation_code=resolved_settings.WORKSTATION_CODE,
-                        auto_open=True,
-                        roster_count=0,
-                        armed_session=None,
-                        event_note=warn_note,
-                    )
-                    hardware_event_bus.publish(
-                        EdgeHardwareLiveEvent(
-                            event_id=uuid4(),
-                            event_kind=EdgeHardwareEventKind.ADB_BA_STATUS_CHANGED,
-                            workstation_code=resolved_settings.WORKSTATION_CODE,
-                            gate_id=active_gate,
-                            emitted_at=datetime.now(UTC),
-                            adb_ba_status=health,
-                            ba_gate_id=active_gate,
-                            ba_armed_active=False,
-                            ba_event_note=warn_note,
-                        )
-                    )
+                    # Ignore tests taken without a selected user to avoid popup noise.
                     continue
                 dedup_key = f"XLS:{serial}:{rec.serial_no}"
                 await _record_and_publish_ba_result(
@@ -937,20 +926,8 @@ def create_edge_app(
                     ),
                 )
             elif matched_name == "No User Selected":
-                active_gate = await sync_worker.get_active_ba_gate_id()
-                warn_note = (
-                    f"Test ({bac_val:.2f} mg) taken without user selection. "
-                    "Select a user before taking the test."
-                )
-                await adb_ba_adapter.trigger_device_popup(
-                    serial,
-                    gate_id=active_gate,
-                    workstation_code=resolved_settings.WORKSTATION_CODE,
-                    auto_open=True,
-                    roster_count=0,
-                    armed_session=None,
-                    event_note=warn_note,
-                )
+                # Ignore blows captured while no user is selected.
+                return
 
     sync_worker.set_xls_activity_handler(_on_sc806_xls_activity)
     sync_worker.set_live_logcat_handler(_on_sc806_live_logcat_blow)
@@ -1305,7 +1282,7 @@ def create_edge_app(
         del principal
         sync_state = await store_dep.get_sync_state()
         adb_health = await adb_dep.probe_device_health()
-        ba_gate_id = await sync_dep.get_active_ba_gate_id()
+        ba_gate_id, ba_punch_dir, ba_dev_serials, ba_grace_sec = await sync_dep.get_ba_settings()
         first_time_setup = (
             await store_dep.is_ba_device_first_time(adb_health.device_serial)
             if adb_health.state is EdgeHardwareDeviceState.CONNECTED_READY
@@ -1316,6 +1293,9 @@ def create_edge_app(
             workstation_code=cfg.WORKSTATION_CODE,
             assigned_gate_id=cfg.ASSIGNED_GATE_ID,
             ba_gate_id=ba_gate_id,
+            ba_punch_direction=ba_punch_dir,
+            ba_device_serials=ba_dev_serials,
+            ba_disconnect_grace_sec=ba_grace_sec,
             operating_mode=sync_state.operating_mode,
             qr_reader_enabled=qr_dep.enabled,
             qr_serial_device_path=cfg.QR_SERIAL_DEVICE_PATH,
@@ -1465,7 +1445,7 @@ def create_edge_app(
 
             active_ba_gate = await sync_dep.get_active_ba_gate_id()
             ba_req = BreathalyzerCheckCreateRequest(
-                gate_id=payload.gate_id or active_ba_gate,
+                gate_id=_resolve_ba_gate_id(payload.gate_id, active_ba_gate, cfg.ASSIGNED_GATE_ID),
                 device_serial=cfg.WORKSTATION_CODE,
                 analyzer_serial_no=reading.analyzer_serial_no,
                 subject_identity_id=payload.subject_identity_id,
@@ -1545,6 +1525,18 @@ def create_edge_app(
             )
             return response
 
+    @application.get("/api/v1/edge/hardware/ba/devices")
+    async def list_edge_ba_devices(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        store_dep: Annotated[EdgeStore, Depends(_get_store)],
+    ) -> list[dict[str, Any]]:
+        """Return locally cached ADMS FRT terminals for BA device filtering."""
+        del principal
+        return await store_dep.list_cached_devices()
+
     @application.get(
         "/api/v1/edge/hardware/ba/config",
         response_model=WorkstationBaConfigResponse,
@@ -1560,9 +1552,9 @@ def create_edge_app(
         adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
         ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
     ) -> WorkstationBaConfigResponse:
-        """Return workstation BA analyzer gate configuration and active armed subject."""
+        """Return workstation BA test configuration and active armed subject."""
         del principal
-        ba_gate_id = await sync_dep.get_active_ba_gate_id()
+        ba_gate_id, ba_dir, ba_serials, ba_grace = await sync_dep.get_ba_settings()
         armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
         health = await adb_dep.probe_device_health() if adb_dep.enabled else None
         dev_serial = (
@@ -1577,6 +1569,9 @@ def create_edge_app(
             workstation_code=cfg.WORKSTATION_CODE,
             assigned_gate_id=cfg.ASSIGNED_GATE_ID,
             ba_gate_id=ba_gate_id,
+            punch_direction=ba_dir,
+            device_serials=ba_serials,
+            disconnect_grace_sec=ba_grace,
             ba_device_serial=dev_serial,
             ba_first_time_setup_required=first_time_setup,
             armed_active=armed is not None,
@@ -1612,14 +1607,21 @@ def create_edge_app(
         hw_bus: Annotated[EdgeHardwareEventBus, Depends(_get_hw_bus)],
         ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
     ) -> WorkstationBaConfigResponse:
-        """Configure which gate the connected BA analyzer & workstation serve."""
+        """Configure gate, punch direction, FRT device filter, and disconnect hold for BA."""
         del principal
-        next_gate = await sync_dep.set_active_ba_gate_id(payload.gate_id)
+        next_gate, next_dir, next_serials, next_grace = await sync_dep.set_ba_settings(
+            gate_id=payload.gate_id,
+            punch_direction=payload.punch_direction,
+            device_serials=payload.device_serials,
+            disconnect_grace_sec=payload.disconnect_grace_sec,
+        )
         page = await sync_dep.list_recent_punches_page(
             gate_id=next_gate,
             limit=10,
             offset=0,
-            entry_only=True,
+            entry_only=next_dir == "IN",
+            punch_direction=next_dir,
+            device_serials=next_serials,
             refresh_from_core=True,
         )
         armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
@@ -1640,6 +1642,9 @@ def create_edge_app(
                 has_armed_session=armed is not None,
                 armed_session=armed,
                 gate_id=next_gate,
+                punch_direction=next_dir,
+                device_serials=next_serials,
+                disconnect_grace_sec=next_grace,
                 workstation_code=cfg.WORKSTATION_CODE,
                 has_more=page.has_more,
                 total_count=page.total_count,
@@ -1656,7 +1661,9 @@ def create_edge_app(
                 auto_open=False,
                 roster_count=len(roster_items),
                 armed_session=armed,
-                event_note=f"BA gate switched to {next_gate}",
+                event_note=f"BA settings synced ({next_gate} · {next_dir})",
+                punch_direction=next_dir,
+                disconnect_grace_sec=next_grace,
             )
         first_time_setup = (
             await store_dep.is_ba_device_first_time(dev_serial) if dev_serial else False
@@ -1670,16 +1677,22 @@ def create_edge_app(
                 emitted_at=datetime.now(UTC),
                 adb_ba_status=health,
                 ba_gate_id=next_gate,
+                ba_punch_direction=next_dir,
+                ba_device_serials=next_serials,
+                ba_disconnect_grace_sec=next_grace,
                 ba_first_time_setup_required=first_time_setup,
                 ba_armed_active=armed is not None,
                 ba_armed_name=str(armed.get("employee_name")) if armed else None,
-                ba_event_note=f"BA gate switched to {next_gate}",
+                ba_event_note=f"BA settings synced ({next_gate} · {next_dir})",
             )
         )
         return WorkstationBaConfigResponse(
             workstation_code=cfg.WORKSTATION_CODE,
             assigned_gate_id=cfg.ASSIGNED_GATE_ID,
             ba_gate_id=next_gate,
+            punch_direction=next_dir,
+            device_serials=next_serials,
+            disconnect_grace_sec=next_grace,
             ba_device_serial=dev_serial,
             ba_first_time_setup_required=first_time_setup,
             armed_active=armed is not None,
@@ -1853,19 +1866,37 @@ def create_edge_app(
         gate_id: str | None = None,
         limit: Annotated[int, Query(ge=1, le=50)] = 10,
         offset: Annotated[int, Query(ge=0, le=500)] = 0,
-        entry_only: bool = True,
+        entry_only: bool | None = None,
+        punch_direction: Literal["IN", "OUT", "BOTH"] | None = None,
+        device_serials: str | None = None,
         refresh: bool = False,
         push_to_device: bool = False,
     ) -> RecentFrtPunchesResponse:
-        """Return paginated recent punch-in users for this BA workstation's gate."""
+        """Return paginated filtered recent punches for this BA workstation."""
         del principal
-        active_gate = await sync_dep.get_active_ba_gate_id()
+        active_gate, active_dir, active_serials, active_grace = await sync_dep.get_ba_settings()
         target_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else active_gate
+        target_dir: str = (
+            punch_direction
+            if punch_direction is not None
+            else (active_dir if entry_only is None else ("IN" if entry_only else "BOTH"))
+        )
+        target_serials = (
+            [
+                s.strip()
+                for s in device_serials.split(",")
+                if s.strip() and s.strip().upper() != "ALL"
+            ]
+            if device_serials is not None
+            else active_serials
+        )
         page = await sync_dep.list_recent_punches_page(
             gate_id=target_gate,
             limit=limit,
             offset=offset,
-            entry_only=entry_only,
+            entry_only=target_dir == "IN",
+            punch_direction=target_dir,
+            device_serials=target_serials,
             refresh_from_core=refresh or offset > 0,
         )
         if push_to_device and adb_dep.enabled:
@@ -1879,6 +1910,9 @@ def create_edge_app(
                     has_armed_session=armed is not None,
                     armed_session=armed,
                     gate_id=target_gate,
+                    punch_direction=target_dir,
+                    device_serials=target_serials,
+                    disconnect_grace_sec=active_grace,
                     workstation_code=cfg.WORKSTATION_CODE,
                     has_more=page.has_more,
                     total_count=page.total_count,
@@ -1890,6 +1924,8 @@ def create_edge_app(
                     auto_open=True,
                     roster_count=len(roster_items),
                     armed_session=armed,
+                    punch_direction=target_dir,
+                    disconnect_grace_sec=active_grace,
                 )
         return page
 
@@ -1905,11 +1941,20 @@ def create_edge_app(
         ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
         payload: Annotated[dict[str, Any] | None, Body()] = None,
     ) -> dict[str, Any]:
-        """Push gate-filtered recent punch-in users onto the connected SC806 BA machine."""
+        """Push configured filtered recent punches onto the connected SC806 BA machine."""
         del principal
         body = payload or {}
-        active_gate = await sync_dep.get_active_ba_gate_id()
+        active_gate, active_dir, active_serials, active_grace = await sync_dep.get_ba_settings()
         target_gate = str(body.get("gate_id") or active_gate).strip().upper()
+        req_dir = str(body.get("punch_direction") or active_dir).strip().upper()
+        if req_dir not in {"IN", "OUT", "BOTH"}:
+            req_dir = "IN" if bool(body.get("entry_only", True)) else "BOTH"
+        raw_serials = body.get("device_serials")
+        req_serials = (
+            [str(s).strip() for s in raw_serials if str(s).strip()]
+            if isinstance(raw_serials, list)
+            else active_serials
+        )
         req_limit = max(1, min(int(body.get("limit", 10)), 50))
         req_offset = max(0, int(body.get("offset", 0)))
         open_popup = bool(body.get("open_popup", True))
@@ -1917,7 +1962,9 @@ def create_edge_app(
             gate_id=target_gate,
             limit=req_limit,
             offset=req_offset,
-            entry_only=bool(body.get("entry_only", True)),
+            entry_only=req_dir == "IN",
+            punch_direction=req_dir,
+            device_serials=req_serials,
             refresh_from_core=True,
         )
         health = await adb_dep.probe_device_health() if adb_dep.enabled else None
@@ -1935,6 +1982,9 @@ def create_edge_app(
                 has_armed_session=armed is not None,
                 armed_session=armed,
                 gate_id=target_gate,
+                punch_direction=req_dir,
+                device_serials=req_serials,
+                disconnect_grace_sec=active_grace,
                 workstation_code=cfg.WORKSTATION_CODE,
                 has_more=page.has_more,
                 total_count=page.total_count,
@@ -1946,11 +1996,16 @@ def create_edge_app(
                 auto_open=open_popup,
                 roster_count=len(roster_items),
                 armed_session=armed,
+                punch_direction=req_dir,
+                disconnect_grace_sec=active_grace,
             )
             pushed = True
         return {
             "pushed": pushed,
             "gate_id": target_gate,
+            "punch_direction": req_dir,
+            "device_serials": req_serials,
+            "disconnect_grace_sec": active_grace,
             "workstation_code": cfg.WORKSTATION_CODE,
             "device_serial": health.device_serial if health else None,
             "device_state": health.state.value if health else "DISABLED_ON_THIS_WORKSTATION",
@@ -1970,22 +2025,41 @@ def create_edge_app(
         limit: Annotated[int, Query(ge=1, le=50)] = 10,
         offset: Annotated[int, Query(ge=0, le=500)] = 0,
         gate_id: str | None = None,
-        entry_only: bool = True,
+        entry_only: bool | None = None,
+        punch_direction: str | None = None,
+        device_serials: str | None = None,
         refresh: bool = True,
     ) -> dict[str, Any]:
-        """Serve real recent FRT punches over USB adb-reverse for com.afs.breathcapsule."""
-        active_gate = await sync_dep.get_active_ba_gate_id()
+        """Serve configured filtered FRT punches over USB adb-reverse for SC806."""
+        active_gate, active_dir, active_serials, active_grace = await sync_dep.get_ba_settings()
         target_gate = gate_id.strip().upper() if gate_id and gate_id.strip() else active_gate
+        target_dir = (
+            punch_direction.strip().upper()
+            if punch_direction and punch_direction.strip()
+            else active_dir
+        )
+        if target_dir not in {"IN", "OUT", "BOTH"}:
+            target_dir = active_dir
+        target_serials = (
+            [s.strip() for s in device_serials.split(",") if s.strip()]
+            if device_serials is not None
+            else active_serials
+        )
         page = await sync_dep.list_recent_punches_page(
             gate_id=target_gate,
             limit=limit,
             offset=offset,
-            entry_only=entry_only,
+            entry_only=target_dir == "IN",
+            punch_direction=target_dir,
+            device_serials=target_serials,
             refresh_from_core=refresh or offset > 0,
         )
         return {
             "items": [_format_punch_for_apk(item) for item in page.items],
             "gate_id": page.gate_id or target_gate,
+            "punch_direction": target_dir,
+            "device_serials": target_serials,
+            "disconnect_grace_sec": active_grace,
             "workstation_code": cfg.WORKSTATION_CODE,
             "limit": page.limit,
             "offset": page.offset,
@@ -2009,6 +2083,17 @@ def create_edge_app(
     ) -> dict[str, Any]:
         """Arm a selected recently punched user when tapped in com.afs.breathcapsule."""
         active_gate = await sync_dep.get_active_ba_gate_id()
+        requested_uid = str(payload.get("session_uid") or "").strip()
+        completed_uids = cast(set[str], ba_state.get("completed_session_uids") or set())
+        cleared_uids = cast(set[str], ba_state.get("cleared_session_uids") or set())
+        if requested_uid and (requested_uid in completed_uids or requested_uid in cleared_uids):
+            return {
+                "session_uid": requested_uid,
+                "armed": False,
+                "already_resolved": True,
+                "armed_cleared": True,
+                "speech_text": "",
+            }
         identity_hint = str(payload.get("identity_id") or "").strip()
         emp_raw = str(payload.get("employee_id") or "").strip()
         pass_raw = str(payload.get("display_pass_code") or "").strip()
@@ -2018,8 +2103,10 @@ def create_edge_app(
             cached = await store_dep.get_identity_by_code_or_pin(emp_raw)
         punches = await sync_dep.get_merged_recent_punches(
             limit=100,
-            gate_id=active_gate,
-            entry_only=True,
+            gate_id="ALL",
+            entry_only=False,
+            punch_direction="BOTH",
+            device_serials=[],
         )
         punch_match = next(
             (
@@ -2069,7 +2156,11 @@ def create_edge_app(
             if cached is not None and cached.device_pin is not None
             else (emp_raw or resolved_pass)
         )
-        session_uid = f"BS-{int(datetime.now(UTC).timestamp() * 1000)}-{resolved_emp_id or 'SEL'}"
+        session_uid = (
+            requested_uid
+            if requested_uid.startswith("BS-")
+            else f"BS-{int(datetime.now(UTC).timestamp() * 1000)}-{resolved_emp_id or 'SEL'}"
+        )
         session_obj = {
             "session_uid": session_uid,
             "employee_id": resolved_emp_id,
@@ -2165,12 +2256,18 @@ def create_edge_app(
         sync_dep: Annotated[EdgeSyncWorker, Depends(_get_sync_worker)],
         ba_state: Annotated[dict[str, Any], Depends(_get_ba_bridge_state)],
     ) -> dict[str, Any]:
-        """Lightweight heartbeat endpoint so SC806 overlay auto-hides if USB disconnects."""
-        active_gate = await sync_dep.get_active_ba_gate_id()
+        """Lightweight heartbeat + bidirectional BA state sync over USB/bridge."""
+        active_gate, active_dir, active_serials, active_grace = await sync_dep.get_ba_settings()
+        armed = cast(dict[str, Any] | None, ba_state.get("armed_session"))
         return {
             "ok": True,
             "gate_id": active_gate,
-            "armed_active": ba_state.get("armed_session") is not None,
+            "punch_direction": active_dir,
+            "device_serials": active_serials,
+            "disconnect_grace_sec": active_grace,
+            "armed_active": armed is not None,
+            "armed_session": armed,
+            "last_resolved_session_uid": ba_state.get("last_resolved_session_uid"),
         }
 
     @application.get(
@@ -2319,22 +2416,15 @@ def create_edge_app(
                     else f"Cleared {matched_name}"
                 )
             elif matched_name == "No User Selected":
-                active_gate = await sync_dep.get_active_ba_gate_id()
-                warn_note = (
-                    f"Test ({bac_val:.2f} mg) taken without user selection. "
-                    "Select a user before taking the test."
-                )
-                if adb_dep.enabled and device_serial_hint:
-                    await adb_dep.trigger_device_popup(
-                        device_serial_hint,
-                        gate_id=active_gate,
-                        workstation_code=cfg.WORKSTATION_CODE,
-                        auto_open=True,
-                        roster_count=0,
-                        armed_session=None,
-                        event_note=warn_note,
-                    )
-                speech_prefix = "No user selected. Please select a person before taking the test."
+                return {
+                    "matched_employee_name": "No User Selected",
+                    "speak_text": "",
+                    "saved_to_db": False,
+                    "armed_cleared": False,
+                    "needs_selection": False,
+                    "ignored_unarmed": True,
+                    "bac_mg_per_100ml": bac_val,
+                }
             else:
                 speech_prefix = (
                     f"Alcohol detected {bac_val:.1f} mg for {matched_name}"
@@ -2346,7 +2436,7 @@ def create_edge_app(
                 "speak_text": speech_prefix,
                 "saved_to_db": saved,
                 "armed_cleared": saved,
-                "needs_selection": matched_name == "No User Selected",
+                "needs_selection": False,
                 "bac_mg_per_100ml": bac_val,
             }
 
@@ -2414,7 +2504,6 @@ def create_edge_app(
             new_records: list[dict[str, Any]] = []
             clock_off = health.clock_offset_sec or 0.0
             any_saved = False
-            needs_selection = False
             last_note: str | None = None
             for rec in target_recs:
                 captured_at = _parse_device_timestamp(rec.date, rec.time, clock_off)
@@ -2446,22 +2535,8 @@ def create_edge_app(
                         f"Saved {rec.value:.2f} mg ({res_tag}) for {matched_name} · "
                         "Selection cleared."
                     )
-                elif matched_name == "No User Selected" and last_sn is not None:
-                    needs_selection = True
-                    last_note = (
-                        f"Test ({rec.value:.2f} mg) taken without user selection! "
-                        "Select a user first."
-                    )
-                    active_gate = await sync_dep.get_active_ba_gate_id()
-                    await adb_dep.trigger_device_popup(
-                        health.device_serial,
-                        gate_id=active_gate,
-                        workstation_code=cfg.WORKSTATION_CODE,
-                        auto_open=True,
-                        roster_count=0,
-                        armed_session=None,
-                        event_note=last_note,
-                    )
+                elif matched_name == "No User Selected":
+                    continue
                 if saved or last_sn is not None:
                     new_records.append(
                         {
@@ -2476,7 +2551,7 @@ def create_edge_app(
                 "latest_serial_no": latest_sn,
                 "new_records": new_records,
                 "armed_cleared": any_saved,
-                "needs_selection": needs_selection,
+                "needs_selection": False,
                 "event_note": last_note,
             }
 

@@ -44,7 +44,7 @@ _CLK_RE = re.compile(r"CLK:(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})")
 _XLS_STAT_RE = re.compile(r"XLS_STAT:([^\r\n]+)")
 _APK_VERSION_RE = re.compile(r"versionCode=(\d+)")
 _SAFE_ADB_TOKEN_RE = re.compile(r"^[A-Za-z0-9._:-]{1,64}$")
-_COMPANION_APK_VERSION_CODE = 5
+_COMPANION_APK_VERSION_CODE = 6
 _BA_ACCESSIBILITY_COMPONENT = "com.afs.breathcapsule/com.afs.breathcapsule.BaAccessibilityService"
 
 
@@ -777,6 +777,14 @@ class WorkstationAdbBreathalyzerAdapter:
                 if rc != 0 or not out_b.strip():
                     self._cleaned_dummy_serials.add(norm_serial)
                     return
+                with suppress(ValueError, TypeError):
+                    parsed = json.loads(out_b.decode("utf-8", errors="ignore"))
+                    if isinstance(parsed, dict) and str(parsed.get("session_uid") or "").startswith(
+                        "BS-"
+                    ):
+                        # Keep legitimate live selections intact across USB cable reconnects.
+                        self._cleaned_dummy_serials.add(norm_serial)
+                        return
             except AdbCommandError:
                 return
         try:
@@ -803,6 +811,9 @@ class WorkstationAdbBreathalyzerAdapter:
         has_armed_session: bool = False,
         armed_session: dict[str, Any] | None = None,
         gate_id: str | None = None,
+        punch_direction: str = "IN",
+        device_serials: list[str] | None = None,
+        disconnect_grace_sec: int = 60,
         workstation_code: str | None = None,
         has_more: bool = False,
         total_count: int | None = None,
@@ -818,6 +829,9 @@ class WorkstationAdbBreathalyzerAdapter:
         body: dict[str, Any] = {
             "items": roster_items,
             "gate_id": gate_id,
+            "punch_direction": punch_direction,
+            "device_serials": list(device_serials or []),
+            "disconnect_grace_sec": max(0, min(3600, int(disconnect_grace_sec))),
             "workstation_code": workstation_code,
             "has_more": has_more,
             "total_count": total_count if total_count is not None else len(roster_items),
@@ -897,7 +911,12 @@ class WorkstationAdbBreathalyzerAdapter:
             "*) settings put secure enabled_accessibility_services "
             f'"$cur:{_BA_ACCESSIBILITY_COMPONENT}" 2>/dev/null || true ;; '
             "esac; "
-            "settings put secure accessibility_enabled 1 2>/dev/null || true"
+            "settings put secure accessibility_enabled 1 2>/dev/null || true; "
+            "cur_usb=$(getprop sys.usb.config 2>/dev/null); "
+            'case "$cur_usb" in *mtp*|*ptp*) '
+            'if [ "$(settings get global adb_enabled 2>/dev/null)" = "1" ]; then '
+            "svc usb setFunction none 2>/dev/null || true; "
+            "fi ;; esac"
         )
         with suppress(AdbCommandError):
             await self._runner.run(
@@ -1002,6 +1021,8 @@ class WorkstationAdbBreathalyzerAdapter:
         armed_session: dict[str, Any] | None = None,
         event_note: str | None = None,
         refresh_over_http: bool = False,
+        punch_direction: str | None = None,
+        disconnect_grace_sec: int | None = None,
     ) -> bool:
         """Invoke or update floating overlay service inside BR via a single ADB startservice."""
         if not self._enabled:
@@ -1050,6 +1071,12 @@ class WorkstationAdbBreathalyzerAdapter:
                 svc_args.extend(["--es", "armed_pass_code", pass_code[:40]])
         if event_note and event_note.strip():
             svc_args.extend(["--es", "event_note", event_note.strip()[:180]])
+        if punch_direction and punch_direction.strip().upper() in {"IN", "OUT", "BOTH"}:
+            svc_args.extend(["--es", "punch_direction", punch_direction.strip().upper()])
+        if disconnect_grace_sec is not None:
+            svc_args.extend(
+                ["--ei", "disconnect_grace_sec", str(max(0, min(3600, int(disconnect_grace_sec))))]
+            )
         arg_tail = " ".join(shlex.quote(arg) for arg in svc_args)
         svc_cmd = f"am startservice {arg_tail} 2>&1 || am start-foreground-service {arg_tail} 2>&1"
         with suppress(AdbCommandError):

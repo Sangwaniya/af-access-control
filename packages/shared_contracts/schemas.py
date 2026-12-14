@@ -4746,6 +4746,9 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     workstation_code: str
     assigned_gate_id: str
     ba_gate_id: str | None = None
+    ba_punch_direction: Literal["IN", "OUT", "BOTH"] = "IN"
+    ba_device_serials: list[str] = Field(default_factory=list)
+    ba_disconnect_grace_sec: int = Field(default=60, ge=0, le=3600)
     ba_first_time_setup_required: bool = False
     operating_mode: EdgeOperatingMode
     qr_reader_enabled: bool
@@ -4759,9 +4762,12 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
 
 
 class WorkstationBaConfigUpdateRequest(_ImmutableContract):
-    """Update the configured gate assigned to the connected workstation BA analyzer."""
+    """Update BA analyzer gate, punch filter, device filter, and disconnect hold settings."""
 
     gate_id: str = Field(min_length=2, max_length=64)
+    punch_direction: Literal["IN", "OUT", "BOTH"] | None = None
+    device_serials: list[str] | None = None
+    disconnect_grace_sec: int | None = Field(default=None, ge=0, le=3600)
     acknowledge_device: bool = True
 
     @field_validator("gate_id")
@@ -4772,13 +4778,34 @@ class WorkstationBaConfigUpdateRequest(_ImmutableContract):
             raise ValueError("gate_id must match ^[A-Z0-9_-]{2,64}$")
         return _assert_dpdp_safe_str(normalized, "gate_id")
 
+    @field_validator("device_serials")
+    @classmethod
+    def _validate_ba_device_serials(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in value:
+            tok = raw.strip()
+            if not tok or tok.upper() == "ALL":
+                continue
+            if not re.fullmatch(r"^[A-Za-z0-9._:-]{1,64}$", tok):
+                raise ValueError("device_serials items must match ^[A-Za-z0-9._:-]{1,64}$")
+            if tok not in seen:
+                seen.add(tok)
+                cleaned.append(tok)
+        return cleaned
+
 
 class WorkstationBaConfigResponse(_ResponseContract):
-    """Current workstation BA gate configuration and armed session summary."""
+    """Current workstation BA test configuration and armed session summary."""
 
     workstation_code: str
     assigned_gate_id: str
     ba_gate_id: str
+    punch_direction: Literal["IN", "OUT", "BOTH"] = "IN"
+    device_serials: list[str] = Field(default_factory=list)
+    disconnect_grace_sec: int = 60
     ba_device_serial: str | None = None
     ba_first_time_setup_required: bool = False
     armed_active: bool = False
@@ -4898,6 +4925,9 @@ class EdgeHardwareLiveEvent(_ImmutableContract):
     ba_check_result: BreathalyzerCheckResponse | None = None
     anpr_decision: AnprGateDecisionResponse | None = None
     ba_gate_id: str | None = None
+    ba_punch_direction: Literal["IN", "OUT", "BOTH"] | None = None
+    ba_device_serials: list[str] | None = None
+    ba_disconnect_grace_sec: int | None = None
     ba_first_time_setup_required: bool | None = None
     ba_armed_active: bool | None = None
     ba_armed_name: str | None = None
@@ -4930,6 +4960,8 @@ class RecentFrtPunchesResponse(_ResponseContract):
     items: list[RecentFrtPunchItem]
     server_time_utc: datetime
     gate_id: str | None = None
+    punch_direction: Literal["IN", "OUT", "BOTH"] = "IN"
+    device_serials: list[str] = Field(default_factory=list)
     limit: int = 10
     offset: int = 0
     total_count: int = 0

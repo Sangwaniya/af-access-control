@@ -40,6 +40,10 @@ export interface LabelMeta {
 }
 
 export const GATE_META: Record<string, LabelMeta> = {
+  ALL: {
+    label: "All Station Gates",
+    description: "Include recent punches across every station gate",
+  },
   G1_TRICHY: {
     label: "G1 · Trichy Gate (Highway Entry)",
     description: "Outer highway intake funneling vehicles & personnel into G2 Main Gate",

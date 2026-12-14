@@ -420,7 +420,7 @@ export function StationShell({
             resizable={{ defaultWidth: 268, minWidth: 220, maxWidth: 340 }}
             header={
               <SideNavHeading
-                heading="Trident Access"
+                heading="Trident Access Management System"
                 superheading="Air Force Station Sulur"
                 subheading="Unified Biometric & ANPR"
                 icon={

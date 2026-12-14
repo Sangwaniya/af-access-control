@@ -8,3 +8,9 @@ SUBSYSTEM=="hidraw", KERNEL=="hidraw[0-9]*", ATTRS{bInterfaceClass}=="03", MODE=
 # Android ADB Interface (ABA-2380A / SC806 Breathalyzer on Main & Tech Gate)
 SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{bInterfaceClass}=="ff", ATTRS{bInterfaceSubClass}=="42", ATTRS{bInterfaceProtocol}=="01", MODE="0660", GROUP="plugdev", TAG+="uaccess"
 SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="ff", ATTRS{bInterfaceSubClass}=="42", ATTRS{bInterfaceProtocol}=="01", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+
+# Prevent PC file-manager auto-open & MTP/PTP/virtual-CD mounting for Qualcomm/Android SC806 BA units
+SUBSYSTEM=="usb", ATTRS{idVendor}=="05c6", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0", ENV{ID_MTP_DEVICE}="", ENV{MTP_NO_PROBE}="1", ENV{GPHOTO2_DRIVER}="", ENV{ID_GPHOTO2}=""
+SUBSYSTEM=="usb", ATTRS{idVendor}=="18d1", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0", ENV{ID_MTP_DEVICE}="", ENV{MTP_NO_PROBE}="1", ENV{GPHOTO2_DRIVER}="", ENV{ID_GPHOTO2}=""
+SUBSYSTEM=="block", ATTRS{idVendor}=="05c6", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
+SUBSYSTEM=="block", ATTRS{idVendor}=="18d1", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"

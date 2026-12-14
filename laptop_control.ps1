@@ -537,6 +537,15 @@ rm -rf /opt/afs-sulur-edge/apps/core_server/ui_dist
 tar -xzf /tmp/afs-bundle.tar.gz -C /opt/afs-sulur-edge
 cp -f /opt/afs-sulur-edge/infra/mint_workstation/51-afs-workstation-hardware.rules /etc/udev/rules.d/ 2>/dev/null || true
 udevadm control --reload-rules && udevadm trigger || true
+if id -u ${WorkstationUser} >/dev/null 2>&1; then
+  WUID=`$(id -u ${WorkstationUser})
+  if [ -S "/run/user/`${WUID}/bus" ] && command -v gsettings >/dev/null 2>&1; then
+    sudo -u ${WorkstationUser} DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/`${WUID}/bus" gsettings set org.cinnamon.desktop.media-handling automount-open false 2>/dev/null || true
+    sudo -u ${WorkstationUser} DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/`${WUID}/bus" gsettings set org.cinnamon.desktop.media-handling automount false 2>/dev/null || true
+    sudo -u ${WorkstationUser} DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/`${WUID}/bus" gsettings set org.gnome.desktop.media-handling automount-open false 2>/dev/null || true
+    sudo -u ${WorkstationUser} DBUS_SESSION_BUS_ADDRESS="unix:path=/run/user/`${WUID}/bus" gsettings set org.gnome.desktop.media-handling automount false 2>/dev/null || true
+  fi
+fi
 
 if [ ! -d /opt/afs-sulur-edge/.venv ]; then
   python3 -m venv /opt/afs-sulur-edge/.venv

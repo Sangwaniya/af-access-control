@@ -184,7 +184,7 @@ export function LoginScreen({
                   नभः स्पृशं दीप्तम्
                 </div>
 
-                <Heading level={1}>Trident Access Management</Heading>
+                <Heading level={1}>Trident Access Management System</Heading>
                 <Text type="supporting" color="secondary">
                   <span style={{ color: "var(--iaf-offwhite)" }}>
                     Unified Biometric, ANPR &amp; Visitor Command Console
