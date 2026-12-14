@@ -805,8 +805,8 @@ h1, h2, h3, h4, h5, h6 {
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0.42;
-  filter: contrast(1.06) saturate(0.9);
+  opacity: 0.78;
+  filter: contrast(1.06) saturate(1.02);
 }
 
 .iaf-hero-scrim {
@@ -814,10 +814,44 @@ h1, h2, h3, h4, h5, h6 {
   inset: 0;
   background: linear-gradient(
     110deg,
-    rgba(10, 26, 51, 0.96) 0%,
-    rgba(10, 26, 51, 0.84) 48%,
-    rgba(0, 48, 143, 0.46) 100%
+    rgba(10, 26, 51, 0.72) 0%,
+    rgba(10, 26, 51, 0.42) 52%,
+    rgba(0, 48, 143, 0.2) 100%
   );
+}
+
+.iaf-hero-copy {
+  color: var(--iaf-offwhite);
+}
+
+.iaf-hero-copy h1,
+.iaf-hero-copy h2,
+.iaf-hero-copy h3 {
+  color: var(--iaf-offwhite) !important;
+  text-shadow: 0 2px 16px rgba(10, 26, 51, 0.8);
+}
+
+.iaf-hero-copy p,
+.iaf-hero-copy [class*="Text"] {
+  color: rgba(244, 241, 234, 0.92) !important;
+  text-shadow: 0 1px 10px rgba(10, 26, 51, 0.8);
+}
+
+.iaf-hero-copy .iaf-hud-label {
+  color: var(--iaf-offwhite) !important;
+  opacity: 0.92;
+  text-shadow: 0 1px 10px rgba(10, 26, 51, 0.85);
+}
+
+.iaf-hero-copy .iaf-motto {
+  color: var(--iaf-gold) !important;
+  text-shadow: 0 1px 12px rgba(10, 26, 51, 0.85);
+}
+
+.iaf-hero-copy button {
+  background: rgba(10, 26, 51, 0.68) !important;
+  border: 1px solid rgba(244, 241, 234, 0.3) !important;
+  color: var(--iaf-offwhite) !important;
 }
 
 /* Aircraft marquee strip */

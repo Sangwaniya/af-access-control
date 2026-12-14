@@ -68,7 +68,7 @@ export function StationWelcomeBanner() {
               src={current.src}
               alt={current.alt}
               initial={prefersReduced ? false : { opacity: 0, scale: 1.05 }}
-              animate={{ opacity: 0.38, scale: 1 }}
+              animate={{ opacity: 0.62, scale: 1 }}
               exit={prefersReduced ? undefined : { opacity: 0 }}
               transition={{ duration: 0.85, ease: IAF_EASE }}
               style={{
@@ -87,7 +87,7 @@ export function StationWelcomeBanner() {
               position: "absolute",
               inset: 0,
               background:
-                "linear-gradient(100deg, rgba(10,26,51,0.94) 0%, rgba(10,26,51,0.78) 55%, rgba(0,48,143,0.42) 100%)",
+                "linear-gradient(100deg, rgba(10,26,51,0.78) 0%, rgba(10,26,51,0.52) 55%, rgba(0,48,143,0.24) 100%)",
               pointerEvents: "none",
             }}
           />
