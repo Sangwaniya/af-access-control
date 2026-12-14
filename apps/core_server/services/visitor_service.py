@@ -20,7 +20,10 @@ from core_server.models.visitor_rfid import (
 )
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
+from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
 from core_server.services.audit_service import AuditService
+from core_server.services.biometric_vault_service import summarize_visitor_biometrics
+from core_server.services.dual_id_allocator import DualIdAllocator
 from core_server.services.form_template_service import (
     FormTemplateService,
     FormTemplateValidationError,
@@ -136,11 +139,13 @@ async def unlink_expired_visitor_rfid_cards_in_session(
     as_of_time: datetime | None = None,
     audit_service: AuditService | None = None,
     actor: OperatorPrincipal | None = None,
+    adms_orchestrator: AdmsSyncOrchestrator | None = None,
     commit: bool = False,
 ) -> RfidDailyResetResponse:
     """Return expired or completed visitor RFID cards to AVAILABLE while keeping pass history."""
     now_utc = _ensure_aware_utc(as_of_time) if as_of_time is not None else datetime.now(UTC)
     expired_closed = 0
+    expired_pins: list[int] = []
     active_expired_rows = (
         (
             await session.execute(
@@ -159,6 +164,16 @@ async def unlink_expired_visitor_rfid_cards_in_session(
         vp.status = VisitorPassStatus.EXPIRED
         vp.updated_at = now_utc
         expired_closed += 1
+        if vp.device_pin is not None:
+            expired_pins.append(vp.device_pin)
+
+    if adms_orchestrator is not None:
+        for exp_pin in expired_pins:
+            await adms_orchestrator.enqueue_delete_visitor_pin(
+                session,
+                device_pin=exp_pin,
+                now_utc=now_utc,
+            )
 
     issued_cards = (
         (
@@ -239,12 +254,16 @@ class VisitorService:
         tx_logger: TransactionLogger,
         policy_service: PolicyGovernanceService | None = None,
         form_service: FormTemplateService | None = None,
+        dual_id_allocator: DualIdAllocator | None = None,
+        adms_orchestrator: AdmsSyncOrchestrator | None = None,
     ) -> None:
         self._vault = vault
         self._audit_service = audit_service
         self._tx_logger = tx_logger
         self._policy_service = policy_service
         self._form_service = form_service
+        self._dual_id_allocator = dual_id_allocator or DualIdAllocator()
+        self._adms_orchestrator = adms_orchestrator
 
     async def _get_identity_or_404(
         self,
@@ -359,6 +378,18 @@ class VisitorService:
 
         valid_from_utc = _ensure_aware_utc(visitor_pass.valid_from)
         valid_until_utc = _ensure_aware_utc(visitor_pass.valid_until)
+        now_utc = datetime.now(UTC)
+        face_enrolled, finger_enrolled, _ = summarize_visitor_biometrics(self._vault, visitor_pass)
+        is_still_not_out = (
+            visitor_pass.checked_out_at is None
+            and visitor_pass.status
+            not in {VisitorPassStatus.CHECKED_OUT_CLOSED, VisitorPassStatus.REVOKED}
+            and (
+                valid_until_utc < now_utc
+                or visitor_pass.status
+                in {VisitorPassStatus.EXPIRED, VisitorPassStatus.OVERSTAY_ALERT}
+            )
+        )
         host_summary = (
             f"{resolved_host.rank_or_title + ' ' if resolved_host.rank_or_title else ''}"
             f"{resolved_host.full_name} ({resolved_host.display_pass_code})"
@@ -377,6 +408,10 @@ class VisitorService:
             visit_kind=visitor_pass.visit_kind,
             place_of_visit=visitor_pass.place_of_visit,
             has_visitor_photo=(visitor_pass.visitor_photo_encrypted is not None),
+            device_pin=visitor_pass.device_pin,
+            biometric_verified_in=bool(visitor_pass.biometric_verified_in),
+            biometric_face_enrolled=face_enrolled,
+            biometric_finger_enrolled=finger_enrolled,
             assigned_zone=visitor_pass.assigned_zone,
             granular_subzones=list(visitor_pass.granular_subzones),
             host_summary=host_summary,
@@ -449,6 +484,11 @@ class VisitorService:
             checked_out_at=_ensure_aware_utc_opt(visitor_pass.checked_out_at),
             checked_out_gate_id=visitor_pass.checked_out_gate_id,
             status=visitor_pass.status,
+            device_pin=visitor_pass.device_pin,
+            biometric_verified_in=bool(visitor_pass.biometric_verified_in),
+            biometric_face_enrolled=face_enrolled,
+            biometric_finger_enrolled=finger_enrolled,
+            is_still_not_out=is_still_not_out,
             approval_lineage=approval_lineage,
             printable_pass_summary=printable_summary,
             form_template_key=visitor_pass.form_template_key,
@@ -523,6 +563,7 @@ class VisitorService:
             as_of_time=as_of_time,
             audit_service=self._audit_service,
             actor=actor,
+            adms_orchestrator=self._adms_orchestrator,
             commit=commit,
         )
 
@@ -789,12 +830,15 @@ class VisitorService:
             if photo_b64 is not None
             else None
         )
+        device_pin = await self._dual_id_allocator.allocate_next_device_pin(session)
         pass_number = await self._allocate_pass_number(session, now_ist)
         stamp_dict = scrub_value(approver_stamp.model_dump(mode="json"))
 
         visitor_pass = VisitorPass(
             id=pass_id,
             pass_number=pass_number,
+            device_pin=device_pin,
+            biometric_verified_in=False,
             visitor_full_name=visitor_full_name,
             visitor_phone=payload.visitor_phone,
             locality_summary=locality_summary,
@@ -850,26 +894,36 @@ class VisitorService:
             sponsor_service_no=host.service_or_emp_no or host.display_pass_code,
             sponsor_full_name=host.full_name,
         )
+        visitor_verified_entry = assigned_card is not None
         await self._tx_logger.record_gate_transaction(
             session,
             event_time=now_utc,
             device_serial=approver_stamp.device_serial,
             device_display_name=approver_stamp.device_display_name,
             gate_id=payload.checked_in_gate_id,
-            device_pin=assigned_card.card_number if assigned_card is not None else 0,
+            device_pin=visitor_pass.device_pin or 0,
             verify_method=(
                 VerificationMethod.RFID_CARD
-                if assigned_card is not None
+                if visitor_verified_entry
                 else approver_stamp.verify_method
             ),
-            decision=PunchDecision.ACCEPTED_IN,
-            resulting_presence=PresenceState.INSIDE,
+            decision=(
+                PunchDecision.ACCEPTED_IN
+                if visitor_verified_entry
+                else PunchDecision.APPROVER_BIOMETRIC_STAMP
+            ),
+            resulting_presence=PresenceState.INSIDE if visitor_verified_entry else None,
             identity_id=None,
             service_no_snapshot=visitor_pass.pass_number,
             full_name_snapshot=visitor_pass.visitor_full_name,
             category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
             approver_lineage=lineage,
         )
+        if self._adms_orchestrator is not None:
+            await self._adms_orchestrator.sync_visitor_to_authorized_devices(
+                session,
+                visitor_pass.id,
+            )
 
         await self._audit_service.record_event(
             session,
@@ -963,9 +1017,9 @@ class VisitorService:
         ).scalar_one_or_none()
         if visitor_pass is None:
             raise VisitorNotFoundError(f"Visitor pass {pass_id} not found")
-        if visitor_pass.status not in {
-            VisitorPassStatus.CHECKED_IN_ACTIVE,
-            VisitorPassStatus.OVERSTAY_ALERT,
+        if visitor_pass.checked_out_at is not None or visitor_pass.status in {
+            VisitorPassStatus.CHECKED_OUT_CLOSED,
+            VisitorPassStatus.REVOKED,
         }:
             raise VisitorConflictError(
                 f"Visitor pass {visitor_pass.pass_number} is {visitor_pass.status.value} "
@@ -996,6 +1050,12 @@ class VisitorService:
                     updated_at=now_utc,
                 )
             )
+        if self._adms_orchestrator is not None:
+            await self._adms_orchestrator.enqueue_delete_visitor_pin(
+                session,
+                device_pin=visitor_pass.device_pin,
+                now_utc=now_utc,
+            )
 
         await self._tx_logger.record_gate_transaction(
             session,
@@ -1003,7 +1063,7 @@ class VisitorService:
             device_serial=device_serial,
             device_display_name=f"Sentry Checkout ({checkout_gate})",
             gate_id=checkout_gate,
-            device_pin=visitor_pass.rfid_card_number or 0,
+            device_pin=visitor_pass.device_pin or visitor_pass.rfid_card_number or 0,
             verify_method=(
                 VerificationMethod.RFID_CARD
                 if visitor_pass.rfid_card_number is not None
@@ -1126,6 +1186,12 @@ class VisitorService:
                 }:
                     visitor_pass.status = VisitorPassStatus.REVOKED
                     visitor_pass.updated_at = now_utc
+                    if self._adms_orchestrator is not None:
+                        await self._adms_orchestrator.enqueue_delete_visitor_pin(
+                            session,
+                            device_pin=visitor_pass.device_pin,
+                            now_utc=now_utc,
+                        )
                     if visitor_pass.rfid_card_number is not None:
                         await session.execute(
                             update(RfidCardInventory)

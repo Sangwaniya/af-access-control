@@ -18,10 +18,16 @@ from core_server.models.device import DeviceRecord
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
+from core_server.models.visitor_rfid import RfidCardInventory, VisitorPass
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
-from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.biometric_vault_service import (
+    BiometricVaultService,
+    build_visitor_adms_biometric_raw_commands,
+    summarize_visitor_biometrics,
+    visitor_zone_allowed_gates,
+)
 from shared_contracts.enums import (
     AdmsCommandVerb,
     BiometricCredentialKind,
@@ -29,6 +35,7 @@ from shared_contracts.enums import (
     DeviceOperationalMode,
     EdgeSyncAction,
     IdentityStatus,
+    VisitorPassStatus,
 )
 from shared_contracts.schemas import (
     ApproverStampRecord,
@@ -765,6 +772,235 @@ class AdmsSyncOrchestrator:
             if verb is AdmsCommandVerb.USERINFO_UPSERT
         }
 
+    async def _enqueue_visitor_upsert_for_device(
+        self,
+        session: AsyncSession,
+        *,
+        device_serial: str,
+        visitor_pass: VisitorPass,
+        card_hex: str = "",
+        bio_commands: Sequence[tuple[AdmsCommandVerb, str]] = (),
+        now_utc: datetime | None = None,
+    ) -> list[DeviceCommandQueue]:
+        if visitor_pass.device_pin is None or visitor_pass.device_pin < 1:
+            return []
+        safe_name = " ".join(visitor_pass.visitor_full_name.split())[:24]
+        valid_from_ist = _ensure_aware_utc(visitor_pass.valid_from).astimezone(_IST_TZ)
+        valid_until_ist = _ensure_aware_utc(visitor_pass.valid_until).astimezone(_IST_TZ)
+        userinfo_body = (
+            f"DATA UPDATE USERINFO\t"
+            f"PIN={visitor_pass.device_pin}\t"
+            f"Name={safe_name}\t"
+            f"Pri=0\t"
+            f"Passwd=\t"
+            f"Card={card_hex}\t"
+            f"Grp=1\t"
+            f"TZ=0000000100000000\t"
+            f"StartDatetime={valid_from_ist:%Y%m%d}\t"
+            f"EndDatetime={valid_until_ist:%Y%m%d}"
+        )
+        rows: list[DeviceCommandQueue] = [
+            await self.enqueue_command(
+                session,
+                device_serial=device_serial,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_UPSERT,
+                raw_body=userinfo_body,
+                now_utc=now_utc,
+            )
+        ]
+        for verb, raw_cmd in bio_commands:
+            rows.append(
+                await self.enqueue_command(
+                    session,
+                    device_serial=device_serial,
+                    identity_id=None,
+                    command_verb=verb,
+                    raw_body=raw_cmd,
+                    now_utc=now_utc,
+                )
+            )
+        return rows
+
+    async def enqueue_delete_visitor_pin(
+        self,
+        session: AsyncSession,
+        *,
+        device_pin: int | None,
+        now_utc: datetime | None = None,
+    ) -> int:
+        """Queue DATA DELETE USERINFO for an expired, checked-out, or revoked visitor PIN."""
+        if device_pin is None or device_pin < 1:
+            return 0
+        devices = (
+            (await session.execute(select(DeviceRecord).where(DeviceRecord.is_enabled.is_(True))))
+            .scalars()
+            .all()
+        )
+        queued = 0
+        delete_body = f"DATA DELETE USERINFO\tPIN={device_pin}"
+        for device in devices:
+            await self.enqueue_command(
+                session,
+                device_serial=device.serial_number,
+                identity_id=None,
+                command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                raw_body=delete_body,
+                now_utc=now_utc,
+            )
+            queued += 1
+        return queued
+
+    async def sync_visitor_to_authorized_devices(
+        self,
+        session: AsyncSession,
+        visitor_pass_id: UUID,
+    ) -> list[DeviceCommandQueue]:
+        """Fan out VisitorPass USERINFO + captured biometrics or USERINFO_DELETE across FRTs."""
+        visitor_pass = (
+            await session.execute(
+                select(VisitorPass).where(VisitorPass.id == visitor_pass_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if visitor_pass is None or visitor_pass.device_pin is None:
+            return []
+
+        devices = (
+            (
+                await session.execute(
+                    select(DeviceRecord)
+                    .where(
+                        DeviceRecord.is_enabled.is_(True),
+                        DeviceRecord.operational_mode != DeviceOperationalMode.DORMANT_STANDBY,
+                    )
+                    .order_by(DeviceRecord.gate_id.asc(), DeviceRecord.serial_number.asc())
+                )
+            )
+            .scalars()
+            .all()
+        )
+        if not devices:
+            return []
+
+        now_utc = datetime.now(UTC)
+        is_live_active = (
+            visitor_pass.status
+            in {VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT}
+            and _ensure_aware_utc(visitor_pass.valid_until) >= now_utc
+        )
+        delete_body = f"DATA DELETE USERINFO\tPIN={visitor_pass.device_pin}"
+        if not is_live_active:
+            enqueued: list[DeviceCommandQueue] = []
+            for device in devices:
+                enqueued.append(
+                    await self.enqueue_command(
+                        session,
+                        device_serial=device.serial_number,
+                        identity_id=None,
+                        command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                        raw_body=delete_body,
+                        now_utc=now_utc,
+                    )
+                )
+            return enqueued
+
+        card_hex = ""
+        if visitor_pass.rfid_card_number is not None:
+            card_row = (
+                await session.execute(
+                    select(RfidCardInventory.hardware_rfid_uid)
+                    .where(RfidCardInventory.card_number == visitor_pass.rfid_card_number)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if card_row:
+                card_hex = str(card_row)
+
+        raw_bio_strs = build_visitor_adms_biometric_raw_commands(self._vault, visitor_pass)
+        bio_commands = [(_classify_command_verb(cmd), cmd) for cmd in raw_bio_strs]
+        allowed_gates = visitor_zone_allowed_gates(
+            visitor_pass.assigned_zone,
+            checked_in_gate_id=visitor_pass.checked_in_gate_id,
+        )
+        enqueued = []
+        for device in devices:
+            is_permitted = device.gate_id in allowed_gates or device.operational_mode in {
+                DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                DeviceOperationalMode.ENROLLMENT_DESK,
+                DeviceOperationalMode.HANDHELD_ROAMING,
+            }
+            if is_permitted:
+                enqueued.extend(
+                    await self._enqueue_visitor_upsert_for_device(
+                        session,
+                        device_serial=device.serial_number,
+                        visitor_pass=visitor_pass,
+                        card_hex=card_hex,
+                        bio_commands=bio_commands,
+                        now_utc=now_utc,
+                    )
+                )
+            else:
+                enqueued.append(
+                    await self.enqueue_command(
+                        session,
+                        device_serial=device.serial_number,
+                        identity_id=None,
+                        command_verb=AdmsCommandVerb.USERINFO_DELETE,
+                        raw_body=delete_body,
+                        now_utc=now_utc,
+                    )
+                )
+        return enqueued
+
+    async def _enqueue_active_visitors_for_device(
+        self,
+        session: AsyncSession,
+        device: DeviceRecord,
+        *,
+        now_utc: datetime,
+    ) -> int:
+        if device.operational_mode is DeviceOperationalMode.DORMANT_STANDBY:
+            return 0
+        active_visitors = (
+            (
+                await session.execute(
+                    select(VisitorPass).where(
+                        VisitorPass.device_pin.is_not(None),
+                        VisitorPass.status.in_(
+                            [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
+                        ),
+                        VisitorPass.valid_until >= now_utc,
+                    )
+                )
+            )
+            .scalars()
+            .all()
+        )
+        queued = 0
+        for vp in active_visitors:
+            allowed_gates = visitor_zone_allowed_gates(
+                vp.assigned_zone,
+                checked_in_gate_id=vp.checked_in_gate_id,
+            )
+            if device.gate_id not in allowed_gates and device.operational_mode not in {
+                DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                DeviceOperationalMode.ENROLLMENT_DESK,
+                DeviceOperationalMode.HANDHELD_ROAMING,
+            }:
+                continue
+            raw_bio_strs = build_visitor_adms_biometric_raw_commands(self._vault, vp)
+            bio_commands = [(_classify_command_verb(cmd), cmd) for cmd in raw_bio_strs]
+            rows = await self._enqueue_visitor_upsert_for_device(
+                session,
+                device_serial=device.serial_number,
+                visitor_pass=vp,
+                bio_commands=bio_commands,
+                now_utc=now_utc,
+            )
+            queued += len(rows)
+        return queued
+
     async def sync_identity_to_authorized_devices(
         self,
         session: AsyncSession,
@@ -1144,12 +1380,17 @@ class AdmsSyncOrchestrator:
             identities,
             now_utc=now_utc,
         )
+        visitor_queued = await self._enqueue_active_visitors_for_device(
+            session,
+            device,
+            now_utc=now_utc,
+        )
         option_queued = await self.enqueue_duplicate_interval_options(
             session,
             device,
             now_utc=now_utc,
         )
-        queued_count = identity_queued + option_queued
+        queued_count = identity_queued + visitor_queued + option_queued
         device.sync_updated_at = now_utc
         if identity_queued == 0 and device.sync_pending_gate_purge:
             device.sync_pending_gate_purge = False
@@ -1580,22 +1821,93 @@ class AdmsSyncOrchestrator:
                 f"{device.serial_number} is {device.operational_mode.value}"
             )
 
-        identity = (
-            await session.execute(
-                select(IdentityProfile).where(IdentityProfile.id == request.identity_id).limit(1)
+        subject_id: UUID
+        subject_pin: int
+        subject_audit_label: str
+        visitor_pass_target_id: UUID | None = None
+        queue_identity_id: UUID | None = None
+        userinfo_body: str
+        audit_after: dict[str, object]
+
+        if request.identity_id is not None:
+            identity = (
+                await session.execute(
+                    select(IdentityProfile)
+                    .where(IdentityProfile.id == request.identity_id)
+                    .limit(1)
+                )
+            ).scalar_one_or_none()
+            if identity is None:
+                raise AdmsIdentityNotFoundError(f"Identity {request.identity_id} not found")
+            if identity.device_pin is None:
+                raise AdmsValidationError(
+                    f"Identity {identity.display_pass_code} is dormant without "
+                    "an allocated device_pin"
+                )
+            if identity.status in {IdentityStatus.POSTED_OUT, IdentityStatus.SOFT_DELETED}:
+                raise AdmsConflictError(
+                    f"Cannot trigger enrollment for {identity.status.value} identity "
+                    f"{identity.display_pass_code}"
+                )
+            subject_id = identity.id
+            subject_pin = identity.device_pin
+            subject_audit_label = identity.display_pass_code
+            queue_identity_id = identity.id
+            userinfo_body = _strip_cmd_prefix(identity.to_adms_userinfo_command(1))
+            audit_after = {
+                "identity_id": str(identity.id),
+                "display_pass_code": identity.display_pass_code,
+                "device_pin": identity.device_pin,
+                "bio_type": request.bio_type,
+                "slot_no": request.slot_no,
+            }
+        else:
+            visitor_pass = (
+                await session.execute(
+                    select(VisitorPass).where(VisitorPass.id == request.visitor_pass_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if visitor_pass is None:
+                raise AdmsIdentityNotFoundError(f"Visitor pass {request.visitor_pass_id} not found")
+            if visitor_pass.device_pin is None:
+                raise AdmsValidationError(
+                    f"Visitor pass {visitor_pass.pass_number} has no allocated device_pin"
+                )
+            if visitor_pass.status in {
+                VisitorPassStatus.CHECKED_OUT_CLOSED,
+                VisitorPassStatus.REVOKED,
+                VisitorPassStatus.EXPIRED,
+            }:
+                raise AdmsConflictError(
+                    f"Cannot trigger biometric capture for {visitor_pass.status.value} pass "
+                    f"{visitor_pass.pass_number}"
+                )
+            subject_id = visitor_pass.id
+            visitor_pass_target_id = visitor_pass.id
+            subject_pin = visitor_pass.device_pin
+            subject_audit_label = visitor_pass.pass_number
+            valid_from_ist = _ensure_aware_utc(visitor_pass.valid_from).astimezone(_IST_TZ)
+            valid_until_ist = _ensure_aware_utc(visitor_pass.valid_until).astimezone(_IST_TZ)
+            safe_name = " ".join(visitor_pass.visitor_full_name.split())[:24]
+            userinfo_body = (
+                f"DATA UPDATE USERINFO\t"
+                f"PIN={visitor_pass.device_pin}\t"
+                f"Name={safe_name}\t"
+                f"Pri=0\t"
+                f"Passwd=\t"
+                f"Card=\t"
+                f"Grp=1\t"
+                f"TZ=0000000100000000\t"
+                f"StartDatetime={valid_from_ist:%Y%m%d}\t"
+                f"EndDatetime={valid_until_ist:%Y%m%d}"
             )
-        ).scalar_one_or_none()
-        if identity is None:
-            raise AdmsIdentityNotFoundError(f"Identity {request.identity_id} not found")
-        if identity.device_pin is None:
-            raise AdmsValidationError(
-                f"Identity {identity.display_pass_code} is dormant without an allocated device_pin"
-            )
-        if identity.status in {IdentityStatus.POSTED_OUT, IdentityStatus.SOFT_DELETED}:
-            raise AdmsConflictError(
-                f"Cannot trigger enrollment for {identity.status.value} identity "
-                f"{identity.display_pass_code}"
-            )
+            audit_after = {
+                "visitor_pass_id": str(visitor_pass.id),
+                "pass_number": visitor_pass.pass_number,
+                "device_pin": visitor_pass.device_pin,
+                "bio_type": request.bio_type,
+                "slot_no": request.slot_no,
+            }
 
         await self._supersede_pending_enroll_commands(
             session,
@@ -1604,15 +1916,15 @@ class AdmsSyncOrchestrator:
         userinfo_row = await self.enqueue_command(
             session,
             device_serial=device.serial_number,
-            identity_id=identity.id,
+            identity_id=queue_identity_id,
             command_verb=AdmsCommandVerb.USERINFO_UPSERT,
-            raw_body=_strip_cmd_prefix(identity.to_adms_userinfo_command(1)),
+            raw_body=userinfo_body,
         )
         enroll_body = (
             f"ENROLL_BIO\t"
             f"TYPE={request.bio_type}\t"
             f"NO={request.slot_no}\t"
-            f"PIN={identity.device_pin}\t"
+            f"PIN={subject_pin}\t"
             f"RETRY=3\t"
             f"OVERWRITE={int(request.overwrite)}\t"
             "MODE=1"
@@ -1620,7 +1932,7 @@ class AdmsSyncOrchestrator:
         enroll_row = await self.enqueue_command(
             session,
             device_serial=device.serial_number,
-            identity_id=identity.id,
+            identity_id=queue_identity_id,
             command_verb=AdmsCommandVerb.ENROLL_BIO,
             raw_body=enroll_body,
             max_attempts=1,
@@ -1631,15 +1943,16 @@ class AdmsSyncOrchestrator:
             actor_id=actor.id,
             actor_service_no=actor.service_no,
             actor_role=actor.role.value,
-            action_type="ADMS_REMOTE_ENROLL_TRIGGERED",
+            action_type=(
+                "VISITOR_REMOTE_ENROLL_TRIGGERED"
+                if visitor_pass_target_id is not None
+                else "ADMS_REMOTE_ENROLL_TRIGGERED"
+            ),
             target_type="devices",
             target_id=device.serial_number,
             after_state={
-                "identity_id": str(identity.id),
-                "display_pass_code": identity.display_pass_code,
-                "device_pin": identity.device_pin,
-                "bio_type": request.bio_type,
-                "slot_no": request.slot_no,
+                **audit_after,
+                "subject": subject_audit_label,
                 "cmd_ids": [userinfo_row.cmd_id, enroll_row.cmd_id],
             },
         )
@@ -1647,8 +1960,9 @@ class AdmsSyncOrchestrator:
 
         return TriggerRemoteEnrollResponse(
             serial_number=device.serial_number,
-            identity_id=identity.id,
-            device_pin=identity.device_pin,
+            identity_id=subject_id,
+            visitor_pass_id=visitor_pass_target_id,
+            device_pin=subject_pin,
             bio_type=request.bio_type,
             slot_no=request.slot_no,
             queued_commands=2,
@@ -1835,6 +2149,30 @@ class AdmsSyncOrchestrator:
             )
             res = await session.execute(upd_stmt)
             cancelled_rows = int(getattr(res, "rowcount", 0) or 0)
+        elif request.visitor_pass_id is not None:
+            visitor_pass = (
+                await session.execute(
+                    select(VisitorPass).where(VisitorPass.id == request.visitor_pass_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if visitor_pass is None:
+                raise AdmsIdentityNotFoundError(f"Visitor pass {request.visitor_pass_id} not found")
+            target_pin = visitor_pass.device_pin
+            target_label = visitor_pass.pass_number
+            upd_stmt = (
+                update(DeviceCommandQueue)
+                .where(
+                    DeviceCommandQueue.device_serial == device.serial_number,
+                    DeviceCommandQueue.identity_id.is_(None),
+                    DeviceCommandQueue.command_verb == AdmsCommandVerb.ENROLL_BIO,
+                    DeviceCommandQueue.status.in_(
+                        [DeviceCommandStatus.PENDING, DeviceCommandStatus.SENT]
+                    ),
+                )
+                .values(status=DeviceCommandStatus.SUPERSEDED)
+            )
+            res = await session.execute(upd_stmt)
+            cancelled_rows = int(getattr(res, "rowcount", 0) or 0)
         else:
             operator = (
                 await session.execute(
@@ -1902,6 +2240,7 @@ class AdmsSyncOrchestrator:
         *,
         identity_id: UUID | None = None,
         operator_id: UUID | None = None,
+        visitor_pass_id: UUID | None = None,
         since: datetime | None = None,
     ) -> RemoteEnrollStatusResponse:
         """Poll captured Face/Finger credentials and queue progress during timed capture."""
@@ -1913,15 +2252,21 @@ class AdmsSyncOrchestrator:
         ).scalar_one_or_none()
         if device is None:
             raise AdmsDeviceNotFoundError(f"Device {norm_serial} not found")
-        if (identity_id is None) == (operator_id is None):
-            raise AdmsValidationError("Specify exactly one of identity_id or operator_id")
+        provided_targets = sum(
+            item is not None for item in (identity_id, operator_id, visitor_pass_id)
+        )
+        if provided_targets != 1:
+            raise AdmsValidationError(
+                "Specify exactly one of identity_id, operator_id, or visitor_pass_id"
+            )
 
         since_utc = _ensure_aware_utc(since) if since is not None else None
         creds: list[BiometricCredentialSummary] = []
-        subject_kind: Literal["IDENTITY", "OPERATOR"] = "IDENTITY"
+        subject_kind: Literal["IDENTITY", "OPERATOR", "VISITOR"] = "IDENTITY"
         subject_id: UUID
         device_pin: int | None
         q_identity_filter: UUID | None = None
+        visitor_target_id: UUID | None = None
 
         if identity_id is not None:
             identity = (
@@ -1946,6 +2291,19 @@ class AdmsSyncOrchestrator:
                 .all()
             )
             creds = [BiometricCredentialSummary.model_validate(row) for row in rows]
+        elif visitor_pass_id is not None:
+            subject_kind = "VISITOR"
+            visitor_pass = (
+                await session.execute(
+                    select(VisitorPass).where(VisitorPass.id == visitor_pass_id).limit(1)
+                )
+            ).scalar_one_or_none()
+            if visitor_pass is None:
+                raise AdmsIdentityNotFoundError(f"Visitor pass {visitor_pass_id} not found")
+            subject_id = visitor_pass.id
+            visitor_target_id = visitor_pass.id
+            device_pin = visitor_pass.device_pin
+            _, _, creds = summarize_visitor_biometrics(self._vault, visitor_pass)
         else:
             subject_kind = "OPERATOR"
             if operator_id is None:
@@ -2052,6 +2410,7 @@ class AdmsSyncOrchestrator:
             serial_number=device.serial_number,
             subject_id=subject_id,
             subject_kind=subject_kind,
+            visitor_pass_id=visitor_target_id,
             device_pin=device_pin,
             face_enrolled=face_enrolled,
             fingerprint_enrolled=fingerprint_enrolled,

@@ -848,16 +848,16 @@ export function PolicyAndRuleStudioTab({
                     1-Click Tarang Shakti Emergency Gate
                   </Heading>
                   <Text type="supporting" color="secondary">
-                    Activates G7 Tarang Surge Gate from Dormant Standby across all associated FRT terminals
+                    Normal Technical Area direct highway gate at Level 3; Surge Scramble opens G7 to all active station personnel
                   </Text>
                 </VStack>
                 <Badge
                   label={
                     tarangActive
                       ? "ACTIVE SURGE SCRAMBLE"
-                      : "STANDBY / DORMANT"
+                      : "NORMAL TECH DIRECT (G7)"
                   }
-                  variant={tarangActive ? "red" : "neutral"}
+                  variant={tarangActive ? "red" : "green"}
                 />
               </HStack>
 
@@ -884,7 +884,7 @@ export function PolicyAndRuleStudioTab({
                       status="warning"
                       title={
                         tarangActive
-                          ? "Confirm Return to Dormant Standby (Step 2/2)"
+                          ? "Confirm Return to Normal Gate Posture (Step 2/2)"
                           : "Confirm Emergency Surge Activation (Step 2/2)"
                       }
                       description={`Proceeding requires Master Admin Biometric Stamp to switch G7_TARANG (${tarangReason}).`}

@@ -347,6 +347,7 @@ async def get_remote_biometric_enroll_status(
     orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_orchestrator)],
     identity_id: UUID | None = None,
     operator_id: UUID | None = None,
+    visitor_pass_id: UUID | None = None,
     since: datetime | None = None,
 ) -> RemoteEnrollStatusResponse:
     """Poll captured Face/Finger templates and queue progress for a timed FRT popup."""
@@ -357,6 +358,7 @@ async def get_remote_biometric_enroll_status(
             serial_number,
             identity_id=identity_id,
             operator_id=operator_id,
+            visitor_pass_id=visitor_pass_id,
             since=since,
         )
     except (AdmsDeviceNotFoundError, AdmsIdentityNotFoundError, AdmsValidationError) as exc:

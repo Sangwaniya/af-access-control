@@ -130,6 +130,8 @@ def create_app(
         tx_logger=tx_logger,
         policy_service=policy_governance_service,
         form_service=form_template_service,
+        dual_id_allocator=dual_id_allocator,
+        adms_orchestrator=adms_sync_orchestrator,
     )
     adms_ingestion_service = AdmsIngestionService(
         vault=vault,

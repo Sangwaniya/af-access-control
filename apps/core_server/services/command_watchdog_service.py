@@ -243,6 +243,7 @@ class CommandWatchdogService:
         living_in_total = 0
         living_in_inside = 0
         living_in_outside = 0
+        living_in_book_out = 0
         living_in_overdue_outside = 0
         living_in_on_leave_outside = 0
 
@@ -257,10 +258,12 @@ class CommandWatchdogService:
                     living_in_outside += 1
                     if _is_living_in_on_leave(row, now_utc=now_utc):
                         living_in_on_leave_outside += 1
-                    elif _is_living_in_overdue(
-                        row, now_utc=now_utc, cutoff_time_ist=cutoff_time_ist
-                    ):
-                        living_in_overdue_outside += 1
+                    else:
+                        living_in_book_out += 1
+                        if _is_living_in_overdue(
+                            row, now_utc=now_utc, cutoff_time_ist=cutoff_time_ist
+                        ):
+                            living_in_overdue_outside += 1
             if row.presence_state is PresenceState.INSIDE:
                 by_category[row.category.value] = by_category.get(row.category.value, 0) + 1
                 by_residency_inside[res_key] = by_residency_inside.get(res_key, 0) + 1
@@ -328,7 +331,7 @@ class CommandWatchdogService:
         zone_defs = (
             ("ZONE_A_DOMESTIC", "Zone A · Domestic & Pass Section", "success"),
             ("SCHOOL_AMBER", "School Enclave · G4 KV / AF School", "warning"),
-            ("ZONE_BC_TECHNICAL", "Zone B / C · Technical & Flight Line", "danger"),
+            ("ZONE_BC_TECHNICAL", "Zone B / C · Technical Area", "danger"),
         )
         zone_acc: dict[str, dict[str, int]] = {
             zid: {"people": 0, "visitors": 0, "vehicles": 0, "overstays": 0}
@@ -447,6 +450,11 @@ class CommandWatchdogService:
             for gid, vals in gate_acc.items()
         }
 
+        tech_still_not_out = await self._collect_tech_area_still_not_out(
+            session,
+            now_utc=now_utc,
+        )
+
         return LivePresenceSummaryResponse(
             as_of_utc=now_utc,
             total_identities_inside=len(inside_identities),
@@ -455,6 +463,7 @@ class CommandWatchdogService:
             living_in_total=living_in_total,
             living_in_inside=living_in_inside,
             living_in_outside=living_in_outside,
+            living_in_book_out=living_in_book_out,
             living_in_overdue_outside=living_in_overdue_outside,
             living_in_on_leave_outside=living_in_on_leave_outside,
             living_in_cutoff_time_ist=cutoff_time_ist,
@@ -466,9 +475,189 @@ class CommandWatchdogService:
             vehicles_inside=int(vehicles_inside_count),
             open_watchdog_alerts=int(open_alerts_count),
             critical_watchdog_alerts=int(critical_alerts_count),
+            tech_area_still_not_out_count=len(tech_still_not_out),
             zone_occupancy=zone_occupancy,
             gate_occupancy=gate_occupancy,
         )
+
+    async def _collect_tech_area_still_not_out(
+        self,
+        session: AsyncSession,
+        *,
+        now_utc: datetime,
+        residency_type: str | None = None,
+        unit_or_org: str | None = None,
+    ) -> list[EnteredNotExitedItem]:
+        """List expired-shift/pass Technical Area outsiders (excludes active 24h passes)."""
+        now_ist = now_utc.astimezone(_IST_TZ)
+        today_ist = now_ist.date()
+        now_hm = now_ist.time().replace(second=0, microsecond=0)
+        unit_filter = unit_or_org.strip().lower() if unit_or_org and unit_or_org.strip() else None
+        res_filter = (
+            residency_type.strip().upper() if residency_type and residency_type.strip() else None
+        )
+
+        def _is_24h(t_start: time | None, t_end: time | None) -> bool:
+            s = t_start or time(0, 0)
+            e = t_end or time(23, 59)
+            return s <= time(0, 5) and e >= time(23, 55)
+
+        out: list[EnteredNotExitedItem] = []
+
+        id_stmt = select(IdentityProfile).where(
+            IdentityProfile.presence_state == PresenceState.INSIDE,
+            IdentityProfile.status != IdentityStatus.SOFT_DELETED,
+            IdentityProfile.last_gate_id.in_(["G5_TECH", "G7_TARANG"]),
+            IdentityProfile.residency_type != ResidencyType.INSIDE_QUARTER.value,
+        )
+        tech_identities = (await session.execute(id_stmt)).scalars().all()
+        if tech_identities:
+            id_list = [p.id for p in tech_identities]
+            perms = (
+                (
+                    await session.execute(
+                        select(IdentityGatePermission).where(
+                            IdentityGatePermission.identity_id.in_(id_list),
+                            IdentityGatePermission.gate_id.in_(["G5_TECH", "G7_TARANG"]),
+                            IdentityGatePermission.is_allowed.is_(True),
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            win_codes = [p.window_code for p in perms if p.window_code]
+            win_map: dict[str, GateAccessWindow] = {}
+            if win_codes:
+                w_rows = (
+                    (
+                        await session.execute(
+                            select(GateAccessWindow).where(
+                                GateAccessWindow.window_code.in_(win_codes)
+                            )
+                        )
+                    )
+                    .scalars()
+                    .all()
+                )
+                win_map = {w.window_code: w for w in w_rows}
+            perm_by_pair: dict[tuple[UUID, str], GateAccessWindow | None] = {}
+            for p in perms:
+                win = win_map.get(p.window_code) if p.window_code else None
+                perm_by_pair[(p.identity_id, p.gate_id)] = win
+
+            for person in tech_identities:
+                if res_filter and str(person.residency_type).upper() != res_filter:
+                    continue
+                if unit_filter and unit_filter not in (person.unit_or_org or "").lower():
+                    continue
+                p_from = getattr(person, "valid_from_time", None) or time(0, 0)
+                p_until = getattr(person, "valid_until_time", None) or time(23, 59)
+                gate_id = person.last_gate_id or "G5_TECH"
+                win = perm_by_pair.get((person.id, gate_id))
+
+                is_24h_pass = _is_24h(p_from, p_until) and (
+                    win is None or _is_24h(win.start_time_ist, win.end_time_ist)
+                )
+                if (
+                    person.status is IdentityStatus.ACTIVE
+                    and person.valid_until >= today_ist
+                    and is_24h_pass
+                ):
+                    continue
+
+                date_expired = (
+                    person.status is IdentityStatus.EXPIRED
+                    or person.valid_until < today_ist
+                    or (person.valid_until == today_ist and now_hm > p_until)
+                )
+                daily_time_expired = (not _is_24h(p_from, p_until)) and now_hm > p_until
+                window_expired = False
+                if win is not None and not _is_24h(win.start_time_ist, win.end_time_ist):
+                    allowed_days = win.allowed_weekdays or []
+                    window_expired = (today_ist.weekday() not in allowed_days) or (
+                        now_hm > win.end_time_ist
+                    )
+                if not (date_expired or daily_time_expired or window_expired):
+                    continue
+
+                entered_at = _ensure_aware_utc_opt(person.last_accepted_punch_at) or now_utc
+                duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
+                out.append(
+                    EnteredNotExitedItem(
+                        subject_kind=ManualCheckoutSubjectKind.IDENTITY,
+                        subject_id=person.id,
+                        identifier_code=person.display_pass_code,
+                        display_name=person.full_name,
+                        category_or_zone=person.category.value,
+                        unit_or_host=person.unit_or_org,
+                        residency_type=str(person.residency_type),
+                        phone=person.phone,
+                        quarter_or_address=person.quarter_or_address,
+                        entered_at=entered_at,
+                        gate_id=gate_id,
+                        duration_inside_minutes=duration_min,
+                        is_overstay=True,
+                        is_still_not_out=True,
+                        approved_by_summary=_format_approver_summary(person.created_approver_stamp),
+                    )
+                )
+
+        if res_filter is None:
+            vp_stmt = select(VisitorPass).where(
+                VisitorPass.checked_out_at.is_(None),
+                VisitorPass.status.in_(
+                    [
+                        VisitorPassStatus.CHECKED_IN_ACTIVE,
+                        VisitorPassStatus.OVERSTAY_ALERT,
+                        VisitorPassStatus.EXPIRED,
+                    ]
+                ),
+            )
+            for vp in (await session.execute(vp_stmt)).scalars().all():
+                if (
+                    vp.assigned_zone is not SecurityZone.TECHNICAL_RED
+                    and vp.checked_in_gate_id not in {"G5_TECH", "G7_TARANG"}
+                ):
+                    continue
+                if unit_filter and unit_filter not in vp.host_quarter_or_unit.lower():
+                    continue
+                vp_from = getattr(vp, "valid_from_time", None) or time(0, 0)
+                vp_until = getattr(vp, "valid_until_time", None) or time(23, 59)
+                vp_until_utc = _ensure_aware_utc(vp.valid_until)
+                if _is_24h(vp_from, vp_until) and vp_until_utc >= now_utc:
+                    continue
+                expired_now = (
+                    vp.status in {VisitorPassStatus.EXPIRED, VisitorPassStatus.OVERSTAY_ALERT}
+                    or vp_until_utc < now_utc
+                    or ((not _is_24h(vp_from, vp_until)) and now_hm > vp_until)
+                )
+                if not expired_now:
+                    continue
+                entered_at = _ensure_aware_utc(vp.valid_from)
+                duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
+                out.append(
+                    EnteredNotExitedItem(
+                        subject_kind=ManualCheckoutSubjectKind.VISITOR_PASS,
+                        subject_id=vp.id,
+                        identifier_code=vp.pass_number,
+                        display_name=vp.visitor_full_name,
+                        category_or_zone=vp.assigned_zone.value,
+                        unit_or_host=vp.host_quarter_or_unit,
+                        residency_type=None,
+                        phone=vp.visitor_phone,
+                        quarter_or_address=vp.place_of_visit or vp.locality_summary,
+                        entered_at=entered_at,
+                        gate_id=vp.checked_in_gate_id,
+                        duration_inside_minutes=duration_min,
+                        is_overstay=True,
+                        is_still_not_out=True,
+                        approved_by_summary=_format_approver_summary(vp.created_approver_stamp),
+                    )
+                )
+
+        out.sort(key=lambda item: (-item.duration_inside_minutes, item.display_name))
+        return out
 
     async def list_entered_not_exited(
         self,
@@ -555,9 +744,14 @@ class CommandWatchdogService:
 
         if category is None and res_filter is None:
             vp_stmt = select(VisitorPass).where(
+                VisitorPass.checked_out_at.is_(None),
                 VisitorPass.status.in_(
-                    [VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT]
-                )
+                    [
+                        VisitorPassStatus.CHECKED_IN_ACTIVE,
+                        VisitorPassStatus.OVERSTAY_ALERT,
+                        VisitorPassStatus.EXPIRED,
+                    ]
+                ),
             )
             if gate_filter is not None:
                 vp_stmt = vp_stmt.where(VisitorPass.checked_in_gate_id == gate_filter)
@@ -567,10 +761,13 @@ class CommandWatchdogService:
                     continue
                 entered_at = _ensure_aware_utc(vp.valid_from)
                 duration_min = max(0, int((now_utc - entered_at).total_seconds() // 60))
-                is_overstay = (
-                    vp.status is VisitorPassStatus.OVERSTAY_ALERT
-                    or (ManualCheckoutSubjectKind.VISITOR_PASS, vp.id) in alert_subjects
+                still_not_out = (
+                    vp.status in {VisitorPassStatus.OVERSTAY_ALERT, VisitorPassStatus.EXPIRED}
                     or _ensure_aware_utc(vp.valid_until) < now_utc
+                )
+                is_overstay = (
+                    still_not_out
+                    or (ManualCheckoutSubjectKind.VISITOR_PASS, vp.id) in alert_subjects
                 )
                 items.append(
                     EnteredNotExitedItem(
@@ -587,6 +784,7 @@ class CommandWatchdogService:
                         gate_id=vp.checked_in_gate_id,
                         duration_inside_minutes=duration_min,
                         is_overstay=is_overstay,
+                        is_still_not_out=still_not_out,
                         approved_by_summary=_format_approver_summary(vp.created_approver_stamp),
                     )
                 )
@@ -1699,6 +1897,7 @@ class CommandWatchdogService:
         )
         inside_count = 0
         outside_count = 0
+        book_out_count = 0
         overdue_count = 0
         on_leave_count = 0
         items: list[LivingInPersonItem] = []
@@ -1716,8 +1915,10 @@ class CommandWatchdogService:
                 outside_count += 1
                 if on_leave:
                     on_leave_count += 1
-                elif overdue:
-                    overdue_count += 1
+                else:
+                    book_out_count += 1
+                    if overdue:
+                        overdue_count += 1
             if presence_filter is not None and person.presence_state is not presence_filter:
                 continue
             if overdue_only and not overdue:
@@ -1762,6 +1963,7 @@ class CommandWatchdogService:
             total_living_in=inside_count + outside_count,
             inside_count=inside_count,
             outside_count=outside_count,
+            book_out_count=book_out_count,
             overdue_outside_count=overdue_count,
             on_leave_outside_count=on_leave_count,
             items=items,
@@ -2010,10 +2212,16 @@ class CommandWatchdogService:
     ) -> CommandKpiDrilldownResponse:
         """Return contactable roster popup items for any Station Live Command KPI card."""
         normalized_box = box_key.strip().upper()
-        if normalized_box in {"LIVING_IN", "LIVING_IN_OUTSIDE", "LIVING_IN_OVERDUE"}:
+        if normalized_box in {
+            "LIVING_IN",
+            "LIVING_IN_OUTSIDE",
+            "LIVING_IN_BOOK_OUT",
+            "LIVING_IN_OVERDUE",
+        }:
             presence_f = (
                 PresenceState.OUTSIDE
-                if normalized_box in {"LIVING_IN_OUTSIDE", "LIVING_IN_OVERDUE"}
+                if normalized_box
+                in {"LIVING_IN_OUTSIDE", "LIVING_IN_BOOK_OUT", "LIVING_IN_OVERDUE"}
                 else None
             )
             tracker = await self.get_living_in_tracker(
@@ -2022,11 +2230,34 @@ class CommandWatchdogService:
                 overdue_only=(normalized_box == "LIVING_IN_OVERDUE"),
                 unit_or_org=unit_or_org,
             )
+            filtered_living_items = (
+                [item for item in tracker.items if not item.is_on_leave_ignored]
+                if normalized_box == "LIVING_IN_BOOK_OUT"
+                else tracker.items
+            )
+            title = (
+                f"Living In Book Out (Excl. Leave) — Cutoff {tracker.cutoff_time_ist} IST"
+                if normalized_box == "LIVING_IN_BOOK_OUT"
+                else f"Living In (Cpl & Below) — Cutoff {tracker.cutoff_time_ist} IST"
+            )
             return CommandKpiDrilldownResponse(
                 box_key=normalized_box,
-                title=f"Living In (Cpl & Below) — Cutoff {tracker.cutoff_time_ist} IST",
-                total_count=len(tracker.items),
-                living_in_items=tracker.items,
+                title=title,
+                total_count=len(filtered_living_items),
+                living_in_items=filtered_living_items,
+            )
+        if normalized_box == "TECH_AREA_STILL_NOT_OUT":
+            tech_items = await self._collect_tech_area_still_not_out(
+                session,
+                now_utc=datetime.now(UTC),
+                residency_type=residency_type,
+                unit_or_org=unit_or_org,
+            )
+            return CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Technical Area — Still Not Out (Shift / Pass Expired)",
+                total_count=len(tech_items),
+                items=tech_items,
             )
         if normalized_box == "OPEN_ALERTS":
             alerts = await self.list_watchdog_alerts(session, limit=200)

@@ -77,10 +77,10 @@ def test_afs_sulur_38_topology_counts_serials_macs_and_modes() -> None:
         spec
         for spec in specs
         if spec.gate_id == "G7_TARANG"
-        and spec.operational_mode is DeviceOperationalMode.DORMANT_STANDBY
+        and spec.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
     )
     assert g7_spec.lane_type is LaneType.FOUR_WHEELER
-    assert g7_spec.operational_mode is DeviceOperationalMode.DORMANT_STANDBY
+    assert g7_spec.operational_mode is DeviceOperationalMode.BIDIRECTIONAL_GATE
 
     qrt_specs = [
         spec for spec in specs if spec.operational_mode is DeviceOperationalMode.HANDHELD_ROAMING

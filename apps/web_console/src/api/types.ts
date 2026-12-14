@@ -637,6 +637,11 @@ export interface VisitorPrintableSummary {
   valid_until_time?: string | null;
   visit_kind?: string | null;
   place_of_visit?: string | null;
+  has_visitor_photo?: boolean;
+  device_pin?: number | null;
+  biometric_verified_in?: boolean;
+  biometric_face_enrolled?: boolean;
+  biometric_finger_enrolled?: boolean;
   permanent_address?: string | null;
   remarks?: string | null;
   id_redaction_status: string;
@@ -685,6 +690,11 @@ export interface VisitorPassResponse {
   checked_out_at: string | null;
   checked_out_gate_id: string | null;
   status: VisitorPassStatus;
+  device_pin?: number | null;
+  biometric_verified_in?: boolean;
+  biometric_face_enrolled?: boolean;
+  biometric_finger_enrolled?: boolean;
+  is_still_not_out?: boolean;
   approval_lineage: ApprovalLineageSummary;
   printable_pass_summary: VisitorPrintableSummary;
   form_template_key?: string | null;
@@ -946,9 +956,11 @@ export interface LivePresenceSummaryResponse {
   living_in_total?: number;
   living_in_inside?: number;
   living_in_outside?: number;
+  living_in_book_out?: number;
   living_in_overdue_outside?: number;
   living_in_on_leave_outside?: number;
   living_in_cutoff_time_ist?: string;
+  tech_area_still_not_out_count?: number;
   by_category_inside: Record<string, number>;
   by_residency_inside?: Record<string, number>;
   by_residency_total?: Record<string, number>;
@@ -979,6 +991,7 @@ export interface EnteredNotExitedItem {
   gate_id: string;
   duration_inside_minutes: number;
   is_overstay: boolean;
+  is_still_not_out?: boolean;
   approved_by_summary: string;
 }
 
@@ -1298,7 +1311,8 @@ export interface CancelRemoteEnrollResponse {
 export interface RemoteEnrollStatusResponse {
   serial_number: string;
   subject_id: string;
-  subject_kind: "IDENTITY" | "OPERATOR";
+  subject_kind: "IDENTITY" | "OPERATOR" | "VISITOR";
+  visitor_pass_id?: string | null;
   device_pin: number | null;
   face_enrolled: boolean;
   fingerprint_enrolled: boolean;
@@ -2070,6 +2084,7 @@ export interface LivingInTrackerResponse {
   total_living_in: number;
   inside_count: number;
   outside_count: number;
+  book_out_count?: number;
   overdue_outside_count: number;
   on_leave_outside_count: number;
   items: LivingInPersonItem[];
@@ -2098,8 +2113,10 @@ export type CommandKpiBoxKey =
   | "OUTSIDE_WORKERS_INSIDE"
   | "LIVING_IN_ALL"
   | "LIVING_IN_OUTSIDE"
+  | "LIVING_IN_BOOK_OUT"
   | "ACTIVE_VISITORS_INSIDE"
   | "VEHICLES_INSIDE"
+  | "TECH_AREA_STILL_NOT_OUT"
   | "OPEN_ALERTS";
 
 export interface CommandKpiDrilldownResponse {

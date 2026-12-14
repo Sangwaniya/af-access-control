@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import ipaddress
 import re
 from collections.abc import Mapping, Sequence
@@ -26,6 +27,7 @@ from core_server.models.device import (
 from core_server.models.identity import IdentityGatePermission, IdentityProfile
 from core_server.models.operator import SystemOperator
 from core_server.models.transaction import GateTransaction
+from core_server.models.visitor_rfid import RfidCardInventory, VisitorPass
 from core_server.models.watchdog_alert import SecurityWatchdogAlert
 from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import OperatorPrincipal
@@ -36,7 +38,11 @@ from core_server.services.adms_sync_orchestrator import (
     compute_device_duplicate_interval_minutes,
 )
 from core_server.services.audit_service import AuditService
-from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.biometric_vault_service import (
+    BiometricVaultService,
+    save_visitor_biometric_entry,
+    visitor_zone_allowed_gates,
+)
 from core_server.services.identity_service import IdentityConflictError, IdentityValidationError
 from core_server.services.live_event_bus import LiveEventBus
 from core_server.services.network_probe import lookup_kernel_arp_mac
@@ -62,10 +68,12 @@ from shared_contracts.enums import (
     PresenceState,
     PunchDecision,
     ResidencyType,
+    RfidCardStatus,
     RuleTargetScope,
     StationCategory,
     SystemRole,
     VerificationMethod,
+    VisitorPassStatus,
     WallEventKind,
     WatchdogAlertKind,
     parse_adms_verify_mode,
@@ -1304,6 +1312,19 @@ class AdmsIngestionService:
                 )
             ).scalar_one_or_none()
             if pass_identity is None:
+                if await self._process_visitor_attlog_punch(
+                    session,
+                    device=device,
+                    pin=pin,
+                    verify_method=verify_method,
+                    punch_time_utc=punch_time_utc,
+                    now_utc=now_utc,
+                    raw_line=raw_line,
+                    gate_profile=None,
+                    pending_events=pending_events,
+                    is_pass_desk=True,
+                ):
+                    return True
                 if await self._is_active_standby_operator_pin(session, pin, punch_ist.date()):
                     return True
                 await self._queue_terminal_delete_pin(
@@ -1440,6 +1461,20 @@ class AdmsIngestionService:
 
         # Rule D — Live Gate & Roaming Handheld Validation
         if identity is None:
+            if await self._process_visitor_attlog_punch(
+                session,
+                device=device,
+                pin=pin,
+                verify_method=verify_method,
+                punch_time_utc=punch_time_utc,
+                now_utc=now_utc,
+                raw_line=raw_line,
+                gate_profile=gate_profile,
+                pending_events=pending_events,
+                is_pass_desk=False,
+                tv_broadcast_ok=tv_broadcast_ok,
+            ):
+                return True
             if await self._is_active_standby_operator_pin(session, pin, punch_ist.date()):
                 return True
             await self._queue_terminal_delete_pin(
@@ -1785,7 +1820,110 @@ class AdmsIngestionService:
                 )
             ).scalar_one_or_none()
             if operator is None:
-                return None
+                visitor_pass = (
+                    await session.execute(
+                        select(VisitorPass).where(VisitorPass.device_pin == pin).limit(1)
+                    )
+                ).scalar_one_or_none()
+                if visitor_pass is None or visitor_pass.status in {
+                    VisitorPassStatus.CHECKED_OUT_CLOSED,
+                    VisitorPassStatus.REVOKED,
+                }:
+                    return None
+                try:
+                    raw_bytes = base64.b64decode(template_b64.encode("ascii"), validate=True)
+                    save_visitor_biometric_entry(
+                        self._vault,
+                        visitor_pass,
+                        credential_kind=credential_kind,
+                        slot_no=slot_no,
+                        bio_type_code=bio_type_code,
+                        major_ver=major_ver,
+                        minor_ver=minor_ver,
+                        is_duress=is_duress,
+                        byte_size=len(raw_bytes),
+                        template_b64=template_b64,
+                        captured_by_device_serial=device.serial_number,
+                        captured_at=now_utc,
+                    )
+                    if (
+                        credential_kind
+                        in {
+                            BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                            BiometricCredentialKind.USER_REFERENCE_PIC,
+                        }
+                        and len(raw_bytes) > 0
+                        and visitor_pass.visitor_photo_encrypted is None
+                    ):
+                        visitor_pass.visitor_photo_encrypted = self._vault.encrypt_str(
+                            template_b64,
+                            aad_context=f"visitor_photo:{visitor_pass.id}",
+                        )
+                    if (
+                        credential_kind
+                        in {
+                            BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+                            BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                            BiometricCredentialKind.FINGERPRINT_TMP,
+                        }
+                        and visitor_pass.status
+                        in {VisitorPassStatus.CHECKED_IN_ACTIVE, VisitorPassStatus.OVERSTAY_ALERT}
+                        and not visitor_pass.biometric_verified_in
+                    ):
+                        visitor_pass.biometric_verified_in = True
+                        visitor_pass.updated_at = now_utc
+                        bio_verify_method = (
+                            VerificationMethod.FACE
+                            if credential_kind
+                            in {
+                                BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+                                BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+                            }
+                            else VerificationMethod.FINGERPRINT
+                        )
+                        v_lineage = (
+                            ApprovalLineageSummary(
+                                created_approval=ApproverStampRecord.model_validate(
+                                    visitor_pass.created_approver_stamp
+                                )
+                            )
+                            if visitor_pass.created_approver_stamp
+                            else None
+                        )
+                        await self._tx_logger.record_gate_transaction(
+                            session,
+                            event_time=now_utc,
+                            device_serial=device.serial_number,
+                            device_display_name=device.display_name,
+                            gate_id=device.gate_id,
+                            device_pin=pin,
+                            verify_method=bio_verify_method,
+                            decision=PunchDecision.ACCEPTED_IN,
+                            resulting_presence=PresenceState.INSIDE,
+                            identity_id=None,
+                            service_no_snapshot=visitor_pass.pass_number,
+                            full_name_snapshot=visitor_pass.visitor_full_name,
+                            category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
+                            approver_lineage=v_lineage,
+                            raw_payload=f"VISITOR_BIOMETRIC_CAPTURE:{credential_kind.value}",
+                        )
+                    else:
+                        visitor_pass.updated_at = now_utc
+                    await session.flush()
+                except Exception as exc:
+                    _logger.warning(
+                        "adms_visitor_biometric_capture_skipped",
+                        **scrub_value(
+                            {
+                                "serial_number": device.serial_number,
+                                "device_pin": pin,
+                                "credential_kind": credential_kind.value,
+                                "reason": str(exc),
+                            }
+                        ),
+                    )
+                    return None
+                return visitor_pass.id
             op_principal = OperatorPrincipal(
                 id=operator.id,
                 service_no=operator.service_no,
@@ -2184,10 +2322,185 @@ class AdmsIngestionService:
             )
 
         for captured_id in captured_ids:
-            await self._sync_orchestrator.sync_identity_to_authorized_devices(
+            enqueued_rows = await self._sync_orchestrator.sync_identity_to_authorized_devices(
                 session,
                 captured_id,
             )
+            if not enqueued_rows:
+                await self._sync_orchestrator.sync_visitor_to_authorized_devices(
+                    session,
+                    captured_id,
+                )
 
         await session.commit()
         return f"OK: {len(lines)}"
+
+    async def _process_visitor_attlog_punch(
+        self,
+        session: AsyncSession,
+        *,
+        device: DeviceRecord,
+        pin: int,
+        verify_method: VerificationMethod,
+        punch_time_utc: datetime,
+        now_utc: datetime,
+        raw_line: str,
+        gate_profile: GateCapabilityProfileResponse | None,
+        pending_events: list[GateWallLiveEvent],
+        is_pass_desk: bool,
+        tv_broadcast_ok: bool = True,
+    ) -> bool:
+        """Handle Pass Desk / Perimeter Gate ATTLOG punches for VisitorPass PINs."""
+        visitor_pass = (
+            await session.execute(select(VisitorPass).where(VisitorPass.device_pin == pin).limit(1))
+        ).scalar_one_or_none()
+        if visitor_pass is None:
+            return False
+
+        valid_from_utc = _ensure_aware_utc(visitor_pass.valid_from)
+        valid_until_utc = _ensure_aware_utc(visitor_pass.valid_until)
+        resulting_state: PresenceState | None = (
+            PresenceState.INSIDE
+            if visitor_pass.biometric_verified_in and visitor_pass.checked_out_at is None
+            else PresenceState.OUTSIDE
+        )
+
+        if visitor_pass.status is VisitorPassStatus.EXPIRED or punch_time_utc > valid_until_utc:
+            decision = PunchDecision.DENIED_EXPIRED
+            await self._sync_orchestrator.enqueue_delete_visitor_pin(
+                session,
+                device_pin=visitor_pass.device_pin,
+                now_utc=now_utc,
+            )
+        elif visitor_pass.status in {
+            VisitorPassStatus.REVOKED,
+            VisitorPassStatus.CHECKED_OUT_CLOSED,
+        }:
+            decision = PunchDecision.DENIED_SUSPENDED
+            resulting_state = PresenceState.OUTSIDE
+            await self._sync_orchestrator.enqueue_delete_visitor_pin(
+                session,
+                device_pin=visitor_pass.device_pin,
+                now_utc=now_utc,
+            )
+        elif punch_time_utc < valid_from_utc:
+            decision = PunchDecision.DENIED_TIME_WINDOW
+        else:
+            allowed_gates = visitor_zone_allowed_gates(
+                visitor_pass.assigned_zone,
+                checked_in_gate_id=visitor_pass.checked_in_gate_id,
+            )
+            scramble_bypass = (
+                device.gate_id == "G7_TARANG"
+                and gate_profile is not None
+                and gate_profile.posture_level is GatePostureLevel.LEVEL_1_EMERGENCY_SCRAMBLE
+            )
+            if not is_pass_desk and not scramble_bypass and device.gate_id not in allowed_gates:
+                decision = PunchDecision.DENIED_GATE_UNAUTHORIZED
+            else:
+                recent_tx = (
+                    await session.execute(
+                        select(GateTransaction)
+                        .where(
+                            GateTransaction.service_no_snapshot == visitor_pass.pass_number,
+                            GateTransaction.gate_id == device.gate_id,
+                            GateTransaction.decision.in_(
+                                [PunchDecision.ACCEPTED_IN, PunchDecision.ACCEPTED_OUT]
+                            ),
+                        )
+                        .order_by(GateTransaction.event_time.desc())
+                        .limit(1)
+                    )
+                ).scalar_one_or_none()
+                cooldown_sec = max(0, int(device.duplicate_cooldown_sec or 0))
+                is_dup = (
+                    recent_tx is not None
+                    and (punch_time_utc - _ensure_aware_utc(recent_tx.event_time)).total_seconds()
+                    < cooldown_sec
+                )
+                if is_dup:
+                    decision = PunchDecision.DUPLICATE_IGNORED
+                elif is_pass_desk:
+                    if visitor_pass.biometric_verified_in:
+                        decision = PunchDecision.DUPLICATE_IGNORED
+                    else:
+                        visitor_pass.biometric_verified_in = True
+                        visitor_pass.updated_at = now_utc
+                        decision = PunchDecision.ACCEPTED_IN
+                        resulting_state = PresenceState.INSIDE
+                elif not visitor_pass.biometric_verified_in or device.gate_id == "G5_TECH":
+                    visitor_pass.biometric_verified_in = True
+                    visitor_pass.updated_at = now_utc
+                    decision = PunchDecision.ACCEPTED_IN
+                    resulting_state = PresenceState.INSIDE
+                else:
+                    visitor_pass.status = VisitorPassStatus.CHECKED_OUT_CLOSED
+                    visitor_pass.checked_out_at = punch_time_utc
+                    visitor_pass.checked_out_gate_id = device.gate_id
+                    visitor_pass.updated_at = now_utc
+                    if visitor_pass.rfid_card_number is not None:
+                        await session.execute(
+                            update(RfidCardInventory)
+                            .where(
+                                RfidCardInventory.card_number == visitor_pass.rfid_card_number,
+                                RfidCardInventory.status == RfidCardStatus.ISSUED,
+                                RfidCardInventory.current_visitor_pass_id == visitor_pass.id,
+                            )
+                            .values(
+                                status=RfidCardStatus.AVAILABLE,
+                                current_visitor_pass_id=None,
+                                updated_at=now_utc,
+                            )
+                        )
+                    await self._sync_orchestrator.enqueue_delete_visitor_pin(
+                        session,
+                        device_pin=visitor_pass.device_pin,
+                        now_utc=now_utc,
+                    )
+                    decision = PunchDecision.ACCEPTED_OUT
+                    resulting_state = PresenceState.OUTSIDE
+
+        await session.flush()
+        v_lineage = (
+            ApprovalLineageSummary(
+                created_approval=ApproverStampRecord.model_validate(
+                    visitor_pass.created_approver_stamp
+                )
+            )
+            if visitor_pass.created_approver_stamp
+            else None
+        )
+        if decision is not PunchDecision.DUPLICATE_IGNORED:
+            await self._tx_logger.record_gate_transaction(
+                session,
+                event_time=punch_time_utc,
+                device_serial=device.serial_number,
+                device_display_name=device.display_name,
+                gate_id=device.gate_id,
+                device_pin=pin,
+                verify_method=verify_method,
+                decision=decision,
+                resulting_presence=resulting_state,
+                identity_id=None,
+                service_no_snapshot=visitor_pass.pass_number,
+                full_name_snapshot=visitor_pass.visitor_full_name,
+                category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
+                approver_lineage=v_lineage,
+                raw_payload=raw_line,
+            )
+        if tv_broadcast_ok:
+            pending_events.append(
+                _build_personnel_wall_event(
+                    device=device,
+                    display_pass_code=visitor_pass.pass_number,
+                    full_name=visitor_pass.visitor_full_name,
+                    rank_or_title="VISITOR",
+                    category=f"VISITOR_{visitor_pass.assigned_zone.value}",
+                    unit_or_org=visitor_pass.host_quarter_or_unit,
+                    decision=decision,
+                    resulting_presence=resulting_state,
+                    event_time=punch_time_utc,
+                    emitted_at=now_utc,
+                )
+            )
+        return True

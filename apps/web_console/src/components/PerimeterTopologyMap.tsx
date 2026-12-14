@@ -99,7 +99,7 @@ const NODE_META: Record<MapNodeId, StaticGateMeta> = {
     id: "G5_TECH",
     code: "G5",
     name: "Technical Area Gate",
-    zoneLabel: "Zone B / C · Technical & Flight Line",
+    zoneLabel: "Zone B / C · Technical Area",
     frts: 8,
     anpr: 2,
     statusLabel: "RESTRICTED RED",
@@ -122,13 +122,13 @@ const NODE_META: Record<MapNodeId, StaticGateMeta> = {
   G7_TARANG: {
     id: "G7_TARANG",
     code: "G7",
-    name: "Tarang Shakti Emergency Gate",
-    zoneLabel: "Direct Highway -> Tech Standby",
+    name: "Tarang Shakti Gate (Tech Direct)",
+    zoneLabel: "Zone B / C · Technical Area",
     frts: 1,
     anpr: 0,
-    statusLabel: "STANDBY / SCRAMBLE",
-    statusVariant: "neutral",
-    note: "Dormant emergency crash/surge corridor toggled under Master Admin emergency scramble.",
+    statusLabel: "TECH DIRECT (HIGHWAY)",
+    statusVariant: "red",
+    note: "Normal bidirectional gate opening directly from Highway into Technical Area (entry/exit counts both Tech Area & Station Base).",
     isPerimeterGate: true,
   },
 };
@@ -298,7 +298,7 @@ export function PerimeterTopologyMap({
                 fontWeight="800"
                 fill="#ef4444"
               >
-                ZONE B / C: TECHNICAL &amp; FLIGHT LINE
+                ZONE B / C: TECHNICAL AREA
               </text>
               <text
                 x="490"
@@ -487,7 +487,7 @@ export function PerimeterTopologyMap({
                   cx="592"
                   cy="154"
                   r="17"
-                  fill="#475569"
+                  fill="#dc2626"
                   stroke={selectedNode === "G7_TARANG" ? "#38bdf8" : "#ffffff"}
                   strokeWidth={selectedNode === "G7_TARANG" ? 3 : 2}
                 />
@@ -504,8 +504,8 @@ export function PerimeterTopologyMap({
           <HStack gap={3} wrap="wrap">
             <Badge variant="green" label="Zone A · Domestic & Pass Desk" />
             <Badge variant="yellow" label="School Enclave (G4)" />
-            <Badge variant="red" label="Zone B/C · Technical (G5–G6)" />
-            <Badge variant="neutral" label="G7 Standby Emergency" />
+            <Badge variant="red" label="Zone B/C · Technical (G5–G7 Highway)" />
+            <Badge variant="blue" label="G7 Tech Direct (Highway)" />
           </HStack>
         </VStack>
       </Card>

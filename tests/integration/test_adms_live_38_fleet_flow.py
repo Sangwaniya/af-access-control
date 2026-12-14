@@ -440,7 +440,7 @@ async def test_adms_live_38_fleet_wire_flow(
     ).json()
     assert after_offshift["presence_state"] == PresenceState.INSIDE.value
 
-    # Dormant Tarang Shakti scan -> DENIED_GATE_UNAUTHORIZED, stays INSIDE
+    # Unauthorized Tarang Shakti scan (lacks G7 permission) -> DENIED_GATE_UNAUTHORIZED
     tarang_term.users[contractor_pin] = {"name": "SUPERVISOR RAMESH"}
     await tarang_term.simulate_scan(contractor_pin, 15, mon_0930 + timedelta(minutes=5))
     after_tarang = (

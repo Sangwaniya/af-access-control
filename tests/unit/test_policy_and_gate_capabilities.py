@@ -1005,7 +1005,7 @@ async def test_gate_self_upgrade_degrade_auto_restore_and_tarang_shakti(
     after_t = (await client.get(f"/api/v1/identities/{staff['id']}", headers=admin_hdrs)).json()
     assert after_t["last_gate_id"] == "G7_TARANG"
 
-    # Toggle back OFF -> DORMANT_STANDBY + queues USERINFO_DELETE
+    # Toggle back OFF -> returns to normal BIDIRECTIONAL_GATE (LEVEL_3_STANDARD) & purges surge
     t_ts_off = await _mint_ticket(client, admin_hdrs, action=APPROVER_ACTION_POLICY_GOVERNANCE)
     r_ts_off = await client.post(
         "/api/v1/policies/tarang-shakti/toggle",
@@ -1015,7 +1015,7 @@ async def test_gate_self_upgrade_degrade_auto_restore_and_tarang_shakti(
     assert r_ts_off.status_code == 200, r_ts_off.text
     ts_off = r_ts_off.json()
     assert ts_off["activated"] is False
-    assert ts_off["operational_mode"] == DeviceOperationalMode.DORMANT_STANDBY.value
+    assert ts_off["operational_mode"] == DeviceOperationalMode.BIDIRECTIONAL_GATE.value
     assert ts_off["posture_level"] == GatePostureLevel.LEVEL_3_STANDARD.value
     assert ts_off["queued_commands"] >= 1
 

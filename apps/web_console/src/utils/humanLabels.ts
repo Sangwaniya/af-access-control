@@ -77,8 +77,9 @@ export const GATE_META: Record<string, LabelMeta> = {
     description: "ECHS polyclinic & veteran fast-track access lane",
   },
   G7_TARANG: {
-    label: "Tarang Shakti Surge Gate (G7)",
-    description: "Emergency surge gate (dormant until station scramble)",
+    label: "Tarang Shakti Gate — Tech Direct (G7)",
+    description:
+      "Normal highway-to-Technical Area gate (entry/exit updates both Tech Area & Base)",
   },
 };
 

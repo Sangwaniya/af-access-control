@@ -2399,6 +2399,10 @@ class VisitorPrintableSummary(_ImmutableContract):
     visit_kind: str | None = None
     place_of_visit: str | None = None
     has_visitor_photo: bool = False
+    device_pin: int | None = None
+    biometric_verified_in: bool = False
+    biometric_face_enrolled: bool = False
+    biometric_finger_enrolled: bool = False
     assigned_zone: SecurityZone
     granular_subzones: list[str]
     host_summary: str
@@ -2461,6 +2465,11 @@ class VisitorPassResponse(_ResponseContract):
     checked_out_at: datetime | None
     checked_out_gate_id: str | None
     status: VisitorPassStatus
+    device_pin: int | None = None
+    biometric_verified_in: bool = False
+    biometric_face_enrolled: bool = False
+    biometric_finger_enrolled: bool = False
+    is_still_not_out: bool = False
     approval_lineage: ApprovalLineageSummary
     printable_pass_summary: VisitorPrintableSummary
     form_template_key: str | None = None
@@ -2861,10 +2870,17 @@ class AnprGateDecisionResponse(_ImmutableContract):
 class TriggerRemoteEnrollRequest(_ImmutableContract):
     """Queue USERINFO + ENROLL_BIO remote camera/sensor capture on a Pass Gate or Desk FRT."""
 
-    identity_id: UUID
+    identity_id: UUID | None = None
+    visitor_pass_id: UUID | None = None
     bio_type: Literal[1, 9] = 9
     slot_no: int = Field(default=0, ge=0, le=9)
     overwrite: bool = True
+
+    @model_validator(mode="after")
+    def _validate_target_subject(self) -> "TriggerRemoteEnrollRequest":
+        if (self.identity_id is None) == (self.visitor_pass_id is None):
+            raise ValueError("Provide exactly one of identity_id or visitor_pass_id")
+        return self
 
 
 class TriggerRemoteEnrollResponse(_ImmutableContract):
@@ -2872,6 +2888,7 @@ class TriggerRemoteEnrollResponse(_ImmutableContract):
 
     serial_number: str
     identity_id: UUID
+    visitor_pass_id: UUID | None = None
     device_pin: int
     bio_type: Literal[1, 9]
     slot_no: int
@@ -3011,6 +3028,8 @@ class LivePresenceSummaryResponse(_ImmutableContract):
     living_in_total: int = 0
     living_in_inside: int = 0
     living_in_outside: int = 0
+    living_in_book_out: int = 0
+    tech_area_still_not_out_count: int = 0
     living_in_overdue_outside: int = 0
     living_in_on_leave_outside: int = 0
     living_in_cutoff_time_ist: str = "20:00"
@@ -3045,6 +3064,7 @@ class EnteredNotExitedItem(_ImmutableContract):
     gate_id: str
     duration_inside_minutes: int
     is_overstay: bool
+    is_still_not_out: bool = False
     approved_by_summary: str
 
 
@@ -4475,12 +4495,16 @@ class CancelRemoteEnrollRequest(_ImmutableContract):
 
     identity_id: UUID | None = None
     operator_id: UUID | None = None
+    visitor_pass_id: UUID | None = None
     reason: str = "OPERATOR_CANCELLED"
 
     @model_validator(mode="after")
     def _validate_target(self) -> "CancelRemoteEnrollRequest":
-        if (self.identity_id is None) == (self.operator_id is None):
-            raise ValueError("Specify exactly one of identity_id or operator_id")
+        provided = sum(
+            item is not None for item in (self.identity_id, self.operator_id, self.visitor_pass_id)
+        )
+        if provided != 1:
+            raise ValueError("Specify exactly one of identity_id, operator_id, or visitor_pass_id")
         return self
 
 
@@ -4498,7 +4522,8 @@ class RemoteEnrollStatusResponse(_ImmutableContract):
 
     serial_number: str
     subject_id: UUID
-    subject_kind: Literal["IDENTITY", "OPERATOR"]
+    subject_kind: Literal["IDENTITY", "OPERATOR", "VISITOR"]
+    visitor_pass_id: UUID | None = None
     device_pin: int | None
     face_enrolled: bool
     fingerprint_enrolled: bool
@@ -5792,6 +5817,7 @@ class LivingInTrackerResponse(_ImmutableContract):
     total_living_in: int
     inside_count: int
     outside_count: int
+    book_out_count: int = 0
     overdue_outside_count: int
     on_leave_outside_count: int
     items: list[LivingInPersonItem] = Field(default_factory=list)

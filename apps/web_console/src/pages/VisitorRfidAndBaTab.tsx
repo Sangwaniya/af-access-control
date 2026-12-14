@@ -50,7 +50,6 @@ import {
   type EdgeHardwareDeviceState,
   type EdgeHardwareLiveEvent,
   type FormTemplateResponse,
-  type LocalQrDecodeResponse,
   type OperatorMeResponse,
   type ParsedOfflineVisitorDemographics,
   type RecentFrtPunchesResponse,
@@ -73,6 +72,7 @@ import type { InspectedEntity } from "../components/EntityInspectorDrawer";
 import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import {
+  CameraIcon,
   PrinterIcon,
   QrCodeIcon,
   RefreshIcon,
@@ -80,6 +80,9 @@ import {
   VisitorPassIcon,
 } from "../components/Icons";
 import { IdentityPickerField } from "../components/IdentityPickerField";
+import { OfflineQrFetchDialog } from "../components/OfflineQrFetchDialog";
+import { TimedFrtCaptureDialog } from "../components/TimedFrtCaptureDialog";
+import { WebcamPhotoCaptureDialog } from "../components/WebcamPhotoCaptureDialog";
 import {
   BA_RESULT_LABELS,
   humanGateLabel,
@@ -195,10 +198,13 @@ export function VisitorRfidAndBaTab({
   const [placeOfVisit, setPlaceOfVisit] = useState("");
   const [rcDlVerified, setRcDlVerified] = useState(false);
   const [nationality, setNationality] = useState("Indian");
-  const [remarks, setRemarks] = useState("");
   const [validFromTime, setValidFromTime] = useState("08:00");
   const [validUntilTime, setValidUntilTime] = useState("18:00");
   const [uploadedPhotoB64, setUploadedPhotoB64] = useState<string | null>(null);
+  const [qrScanDialogOpen, setQrScanDialogOpen] = useState(false);
+  const [photoCameraOpen, setPhotoCameraOpen] = useState(false);
+  const [frtCaptureTarget, setFrtCaptureTarget] =
+    useState<VisitorPassResponse | null>(null);
   const [assignedZone, setAssignedZone] =
     useState<SecurityZone>("DOMESTIC_GREEN");
   const [selectedSubzones, setSelectedSubzones] = useState<string[]>(["COM"]);
@@ -444,68 +450,6 @@ export function VisitorRfidAndBaTab({
     });
   }, [rfidCards, rfidFilter, assignedZone]);
 
-  async function handleParseOfflineQr() {
-    if (!offlineQrPayload.trim()) {
-      setErrorMsg("Scan or paste an offline e-Aadhaar / Secure QR string first.");
-      return;
-    }
-    setErrorMsg(null);
-    setStatusMsg(null);
-    try {
-      let parsed: ParsedOfflineVisitorDemographics | null = null;
-      let decodedLocation = "Core RAM";
-
-      if (edgeHw?.capabilities.qr_reader_enabled) {
-        const localResp = await edgeHardwareRequest<LocalQrDecodeResponse>(
-          edgeHw.baseUrl,
-          "/api/v1/edge/hardware/qr/decode",
-          {
-            method: "POST",
-            token,
-            body: {
-              raw_qr_payload: offlineQrPayload.trim(),
-              strict_mode: false,
-            },
-          }
-        );
-        if (localResp.qr_kind === "STATION_STICKY_SLIP") {
-          setStatusMsg(
-            `Station Sticky-Slip Verified Locally: ${
-              localResp.sticky_slip_display_pass_code ?? "PASS"
-            } (${localResp.id_redaction_marker})`
-          );
-          return;
-        }
-        parsed = localResp.demographics;
-        decodedLocation = `Workstation ${edgeHw.capabilities.workstation_code} RAM`;
-      } else {
-        parsed = await apiRequest<ParsedOfflineVisitorDemographics>(
-          "/api/v1/visitors/parse-offline-qr",
-          {
-            method: "POST",
-            token,
-            body: { raw_qr_payload: offlineQrPayload.trim() },
-          }
-        );
-      }
-
-      if (!parsed) {
-        setErrorMsg("Unable to extract visitor demographics from QR payload.");
-        return;
-      }
-      setParsedQr(parsed);
-      setVisitorFullName(parsed.full_name);
-      if (parsed.locality_city_state) {
-        setLocalitySummary(parsed.locality_city_state);
-      }
-      setStatusMsg(
-        `Offline QR decoded in ${decodedLocation}: ${parsed.full_name} (${parsed.id_redaction_marker})`
-      );
-    } catch (err) {
-      setErrorMsg(formatOperatorError(err, "Unable to parse offline QR payload"));
-    }
-  }
-
   async function handleSeedRfidPool() {
     setErrorMsg(null);
     setStatusMsg(null);
@@ -653,7 +597,7 @@ export function VisitorRfidAndBaTab({
               place_of_visit: placeOfVisit.trim() || null,
               rc_dl_verified: rcDlVerified,
               nationality: nationality.trim() || "Indian",
-              remarks: remarks.trim() || null,
+              remarks: null,
               valid_from_time: validFromTime || "08:00",
               valid_until_time: validUntilTime || "18:00",
               id_verification_source: parsedQr ? "OFFLINE_QR_SCAN" : "MANUAL_GOVT_ID",
@@ -1043,22 +987,24 @@ export function VisitorRfidAndBaTab({
                     </HStack>
                   </HStack>
 
-                  <HStack gap={2} vAlign="end" wrap="wrap">
-                    <div style={{ flex: "1 1 280px" }}>
-                      <TextInput
-                        label="Offline Govt QR / Secure QR Payload"
-                        value={offlineQrPayload}
-                        onChange={setOfflineQrPayload}
-                        placeholder="Scan XML / Secure QR or skip to manual name entry..."
-                        hasClear
-                      />
-                    </div>
+                  <HStack gap={2} vAlign="center" wrap="wrap">
                     <Button
                       variant="secondary"
                       icon={<QrCodeIcon width={14} height={14} />}
-                      label="Decode QR in RAM"
-                      onClick={() => void handleParseOfflineQr()}
+                      label="Scan Aadhaar / QR"
+                      onClick={() => setQrScanDialogOpen(true)}
                     />
+                    {parsedQr && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        label="Clear QR Data"
+                        onClick={() => {
+                          setOfflineQrPayload("");
+                          setParsedQr(null);
+                        }}
+                      />
+                    )}
                   </HStack>
 
                   {parsedQr && (
@@ -1167,12 +1113,6 @@ export function VisitorRfidAndBaTab({
                       value={validUntilTime}
                       onChange={(v) => setValidUntilTime(v ? v.slice(0, 5) : "18:00")}
                     />
-                    <TextInput
-                      label="Remarks / Escort Note"
-                      value={remarks}
-                      onChange={setRemarks}
-                      isOptional
-                    />
                   </Grid>
                   <HStack gap={3} wrap="wrap" vAlign="center">
                     <CheckboxInput
@@ -1180,23 +1120,52 @@ export function VisitorRfidAndBaTab({
                       value={rcDlVerified}
                       onChange={setRcDlVerified}
                     />
-                    <label>
-                      <Text size="sm" weight="semibold">
-                        Upload / Capture Visitor Photo (Optional)
-                      </Text>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        onChange={(e) => {
-                          const f = e.target.files?.[0];
-                          if (!f) {
-                            setUploadedPhotoB64(null);
-                            return;
-                          }
-                          void fileToBase64(f).then(setUploadedPhotoB64);
-                        }}
+                    <HStack gap={2} vAlign="center" wrap="wrap">
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<CameraIcon width={14} height={14} />}
+                        label="Capture Photo (Camera)"
+                        onClick={() => setPhotoCameraOpen(true)}
                       />
-                    </label>
+                      <label>
+                        <Text size="sm" weight="semibold">
+                          Or Upload Photo File
+                        </Text>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          onChange={(e) => {
+                            const f = e.target.files?.[0];
+                            if (!f) {
+                              setUploadedPhotoB64(null);
+                              return;
+                            }
+                            void fileToBase64(f).then(setUploadedPhotoB64);
+                          }}
+                        />
+                      </label>
+                      {uploadedPhotoB64 && (
+                        <>
+                          <img
+                            src={`data:image/jpeg;base64,${uploadedPhotoB64}`}
+                            alt="Captured visitor preview"
+                            style={{
+                              width: 44,
+                              height: 52,
+                              objectFit: "cover",
+                              borderRadius: 6,
+                            }}
+                          />
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            label="Clear Photo"
+                            onClick={() => setUploadedPhotoB64(null)}
+                          />
+                        </>
+                      )}
+                    </HStack>
                   </HStack>
                 </VStack>
               </Card>
@@ -1275,7 +1244,7 @@ export function VisitorRfidAndBaTab({
                     label={getBuiltinFieldLabel(
                       activeSchema,
                       "host_identity_id",
-                      "Host Identity UUID"
+                      "Station Host (Search by Name / Service No / Pass)"
                     )}
                     value={hostIdentityId}
                     onChange={(idVal, picked) => {
@@ -1289,6 +1258,8 @@ export function VisitorRfidAndBaTab({
                       }
                     }}
                     token={token}
+                    searchFirstMode
+                    allowManualUuid={false}
                     isRequired
                   />
 
@@ -1338,16 +1309,18 @@ export function VisitorRfidAndBaTab({
                     <IdentityPickerField
                       label={
                         requiresEscort
-                          ? "Mandatory Authorised Escort Identity UUID"
+                          ? "Mandatory Authorised Escort (Search by Name / Service No / Pass)"
                           : getBuiltinFieldLabel(
                               activeSchema,
                               "escort_identity_id",
-                              "Escort Identity UUID"
+                              "Authorised Escort Identity"
                             )
                       }
                       value={escortIdentityId}
                       onChange={(idVal) => setEscortIdentityId(idVal)}
                       token={token}
+                      searchFirstMode
+                      allowManualUuid={false}
                       isRequired={
                         requiresEscort ||
                         isBuiltinFieldRequired(activeSchema, "escort_identity_id", false)
@@ -1547,15 +1520,28 @@ export function VisitorRfidAndBaTab({
               {printablePass && (
                 <Card padding={4}>
                   <VStack gap={3}>
-                    <HStack hAlign="between" vAlign="center">
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                       <Heading level={3}>Printable Visitor Gate Pass</Heading>
-                      <Button
-                        size="sm"
-                        variant="primary"
-                        icon={<PrinterIcon width={14} height={14} />}
-                        label="Print Visitor Pass"
-                        onClick={() => window.print()}
-                      />
+                      <HStack gap={1.5} wrap="wrap">
+                        {!printablePass.checked_out_at &&
+                          printablePass.status !== "REVOKED" &&
+                          printablePass.status !== "EXPIRED" && (
+                            <Button
+                              size="sm"
+                              variant="secondary"
+                              icon={<CameraIcon width={14} height={14} />}
+                              label="Capture Visitor FRT Bio"
+                              onClick={() => setFrtCaptureTarget(printablePass)}
+                            />
+                          )}
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          icon={<PrinterIcon width={14} height={14} />}
+                          label="Print Visitor Pass"
+                          onClick={() => window.print()}
+                        />
+                      </HStack>
                     </HStack>
 
                     <div
@@ -1718,25 +1704,43 @@ export function VisitorRfidAndBaTab({
                         </TableCell>
                         <TableCell>{formatIstTimestamp(vp.valid_until)}</TableCell>
                         <TableCell>
-                          <Badge
-                            label={VISITOR_STATUS_LABELS[vp.status]}
-                            variant={
-                              vp.status === "CHECKED_IN_ACTIVE"
-                                ? "green"
-                                : vp.status === "OVERSTAY_ALERT"
-                                ? "red"
-                                : "neutral"
-                            }
-                          />
+                          <HStack gap={1} wrap="wrap">
+                            <Badge
+                              label={VISITOR_STATUS_LABELS[vp.status]}
+                              variant={
+                                vp.status === "CHECKED_IN_ACTIVE"
+                                  ? "green"
+                                  : vp.status === "OVERSTAY_ALERT"
+                                  ? "red"
+                                  : "neutral"
+                              }
+                            />
+                            {vp.is_still_not_out && (
+                              <Badge label="Still Not Out" variant="red" />
+                            )}
+                            {vp.biometric_verified_in && (
+                              <Badge label="Bio IN" variant="green" />
+                            )}
+                          </HStack>
                         </TableCell>
                         <TableCell>
-                          <HStack gap={1}>
+                          <HStack gap={1} wrap="wrap">
                             <Button
                               size="sm"
                               variant="ghost"
                               label="Slip"
                               onClick={() => setPrintablePass(vp)}
                             />
+                            {!vp.checked_out_at &&
+                              vp.status !== "REVOKED" &&
+                              vp.status !== "EXPIRED" && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  label="FRT Bio"
+                                  onClick={() => setFrtCaptureTarget(vp)}
+                                />
+                              )}
                             {onInspectEntity && (
                               <Button
                                 size="sm"
@@ -1748,7 +1752,8 @@ export function VisitorRfidAndBaTab({
                               />
                             )}
                             {(vp.status === "CHECKED_IN_ACTIVE" ||
-                              vp.status === "OVERSTAY_ALERT") && (
+                              vp.status === "OVERSTAY_ALERT" ||
+                              Boolean(vp.is_still_not_out)) && (
                               <Button
                                 size="sm"
                                 variant="primary"
@@ -2073,6 +2078,61 @@ export function VisitorRfidAndBaTab({
         onConfirm={handleConfirmBiometric}
         onCancel={() => setPendingBioKind(null)}
       />
+
+      <OfflineQrFetchDialog
+        isOpen={qrScanDialogOpen}
+        onClose={() => setQrScanDialogOpen(false)}
+        token={token}
+        onApplyDetails={(details) => {
+          setOfflineQrPayload(details.rawQrPayload ?? "");
+          setParsedQr({
+            verified_offline_qr: Boolean(details.rawQrPayload),
+            full_name: details.fullName,
+            gender: details.gender,
+            year_of_birth: details.yearOfBirth,
+            locality_city_state: details.permanentAddress,
+            id_redaction_marker: "[Aadhaar Redacted]",
+            embedded_photo_b64: details.photoB64 ?? null,
+          });
+          setVisitorFullName(details.fullName);
+          if (details.permanentAddress) {
+            setLocalitySummary(details.permanentAddress);
+            setPermanentAddress(details.permanentAddress);
+          }
+          if (details.gender) {
+            setVisitorGender(details.gender);
+          }
+          if (details.photoB64) {
+            setUploadedPhotoB64(details.photoB64);
+          }
+          setStatusMsg(
+            `${details.redactionMarker} Loaded verified details for "${details.fullName}".`
+          );
+        }}
+      />
+
+      <WebcamPhotoCaptureDialog
+        isOpen={photoCameraOpen}
+        onClose={() => setPhotoCameraOpen(false)}
+        onCapturePhoto={(b64) => {
+          setUploadedPhotoB64(b64);
+          setStatusMsg("Captured visitor photo from local desk camera.");
+        }}
+      />
+
+      {frtCaptureTarget && (
+        <TimedFrtCaptureDialog
+          isOpen={frtCaptureTarget !== null}
+          token={token}
+          subjectKind="VISITOR"
+          subjectId={frtCaptureTarget.id}
+          subjectLabel={`${frtCaptureTarget.pass_number} · ${frtCaptureTarget.visitor_full_name}`}
+          subjectPin={frtCaptureTarget.device_pin ?? null}
+          devices={devices}
+          onClose={() => setFrtCaptureTarget(null)}
+          onCredentialsChanged={loadAll}
+        />
+      )}
     </VStack>
   );
 }

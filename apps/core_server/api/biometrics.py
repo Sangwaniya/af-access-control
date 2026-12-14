@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.db import get_db_session
+from core_server.models.visitor_rfid import VisitorPass
 from core_server.security.approver_stamp import (
     ApproverBiometricError,
     ApproverTicketManager,
@@ -19,7 +20,10 @@ from core_server.security.auth_rbac import (
     require_roles,
 )
 from core_server.services.adms_sync_orchestrator import AdmsSyncOrchestrator
-from core_server.services.biometric_vault_service import BiometricVaultService
+from core_server.services.biometric_vault_service import (
+    BiometricVaultService,
+    summarize_visitor_biometrics,
+)
 from core_server.services.identity_service import (
     IdentityConflictError,
     IdentityNotFoundError,
@@ -234,6 +238,81 @@ async def delete_biometric_credentials(
     await session.commit()
     return BiometricClearResponse(
         subject_id=identity_id,
+        device_pin=device_pin,
+        cleared_count=len(cleared_pairs),
+        cleared_kinds=[k for k, _ in cleared_pairs],
+        queued_delete_commands=queued_delete_commands,
+    )
+
+
+@router.get(
+    "/visitors/{visitor_pass_id}/credentials",
+    response_model=list[BiometricCredentialSummary],
+)
+async def list_visitor_biometric_credentials(
+    visitor_pass_id: UUID,
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    vault_service: Annotated[BiometricVaultService, Depends(_get_biometric_vault_service)],
+) -> list[BiometricCredentialSummary]:
+    """Return safe biometric credential summaries captured on a VisitorPass."""
+    del principal
+    from sqlalchemy import select
+
+    visitor_pass = (
+        await session.execute(select(VisitorPass).where(VisitorPass.id == visitor_pass_id).limit(1))
+    ).scalar_one_or_none()
+    if visitor_pass is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Visitor pass {visitor_pass_id} not found",
+        )
+    _, _, summaries = summarize_visitor_biometrics(vault_service._vault, visitor_pass)
+    return summaries
+
+
+@router.delete(
+    "/visitors/{visitor_pass_id}/credentials",
+    response_model=BiometricClearResponse,
+)
+async def delete_visitor_biometric_credentials(
+    visitor_pass_id: UUID,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.DATA_FEEDER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    vault_service: Annotated[BiometricVaultService, Depends(_get_biometric_vault_service)],
+    adms_orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_adms_orchestrator)],
+    factor: Annotated[Literal["face", "fingerprint", "photo", "all"], Query()] = "all",
+) -> BiometricClearResponse:
+    """Clear stored Face/Finger templates on a VisitorPass so they can be re-captured."""
+    try:
+        device_pin, cleared_pairs = await vault_service.delete_visitor_credentials(
+            session,
+            visitor_pass_id=visitor_pass_id,
+            principal=principal,
+            factor=factor,
+        )
+    except (IdentityNotFoundError, IdentityValidationError) as exc:
+        raise _translate_biometric_error(exc) from exc
+
+    queued_delete_commands = await adms_orchestrator.enqueue_clear_biometric_commands(
+        session,
+        identity_id=None,
+        device_pin=device_pin,
+        cleared_pairs=cleared_pairs,
+        desk_only=False,
+    )
+    await session.commit()
+    return BiometricClearResponse(
+        subject_id=visitor_pass_id,
         device_pin=device_pin,
         cleared_count=len(cleared_pairs),
         cleared_kinds=[k for k, _ in cleared_pairs],

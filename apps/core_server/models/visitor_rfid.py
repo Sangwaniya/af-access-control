@@ -88,6 +88,14 @@ class VisitorPass(Base):
         nullable=False,
     )
     visitor_photo_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
+    device_pin: Mapped[int | None] = mapped_column(Integer, unique=True, index=True, nullable=True)
+    biometric_verified_in: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default="false",
+        nullable=False,
+    )
+    biometrics_encrypted: Mapped[str | None] = mapped_column(Text, nullable=True)
     visit_kind: Mapped[str] = mapped_column(
         String(32),
         default="PERSONAL",

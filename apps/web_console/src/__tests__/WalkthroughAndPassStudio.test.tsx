@@ -345,8 +345,12 @@ describe("WalkthroughAndPassStudio", () => {
 
     expect(await screen.findByText("LIVING IN (CPL & BELOW)")).toBeTruthy();
 
-    // Open Living-In Tracker popup & trigger cutoff update
-    fireEvent.click(screen.getByRole("button", { name: "Track / Leave" }));
+    // Click Living-In KPI box directly to open tracker popup & trigger cutoff update
+    fireEvent.click(
+      screen.getByRole("button", {
+        name: /Living In Cpl and Below tracker and book out details/i,
+      })
+    );
     expect(
       await screen.findByText(
         "Living In (Cpl & Below) — Out-of-Station & Holiday Tracker"
@@ -374,11 +378,12 @@ describe("WalkthroughAndPassStudio", () => {
       expect(manCall).toBeDefined();
     });
 
-    // Close Living-In dialog & open Total Inside Base KPI drilldown popup
+    // Close Living-In dialog & click Total Inside Base KPI box directly
     const closeBtns = screen.getAllByRole("button", { name: "Close" });
     fireEvent.click(closeBtns[closeBtns.length - 1]!);
-    const detailBtns = await screen.findAllByRole("button", { name: "Details" });
-    fireEvent.click(detailBtns[0]!);
+    fireEvent.click(
+      await screen.findByRole("button", { name: /Total Inside Base details/i })
+    );
     expect(await screen.findByText("All Personnel Inside Base (1)")).toBeTruthy();
   });
 

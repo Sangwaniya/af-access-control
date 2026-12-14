@@ -131,10 +131,10 @@ async def walkthrough_env(
                 DeviceRecord(
                     serial_number="ESSL-SULUR-026",
                     mac_address="02:43:53:00:01:26",
-                    display_name="Tarang Shakti Gate",
+                    display_name="Tarang Shakti Gate (Tech Direct)",
                     gate_id="G7_TARANG",
                     lane_type=LaneType.FOUR_WHEELER,
-                    operational_mode=DeviceOperationalMode.DORMANT_STANDBY,
+                    operational_mode=DeviceOperationalMode.BIDIRECTIONAL_GATE,
                     last_known_ip="10.43.10.26",
                     is_enabled=True,
                 ),
@@ -386,6 +386,15 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
     assert leave_resp.json()["is_on_leave_ignored"] is True
     assert leave_resp.json()["is_overdue_outside"] is False
 
+    # Leave-ignored personnel must be excluded from Book Out ONLY, keeping living_in_outside=1
+    pres_leave = (await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)).json()
+    assert pres_leave["living_in_outside"] == 1
+    assert pres_leave["living_in_book_out"] == 0
+    assert pres_leave["living_in_on_leave_outside"] == 1
+    tr_leave = (await client.get("/api/v1/command/living-in", headers=admin_hdrs)).json()
+    assert tr_leave["outside_count"] == 1
+    assert tr_leave["book_out_count"] == 0
+
     clr_leave = await client.delete(
         f"/api/v1/command/living-in/{living_in_person['id']}/leave",
         headers=sentry_hdrs,
@@ -401,6 +410,8 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
         "VEHICLES_INSIDE",
         "LIVING_IN_ALL",
         "LIVING_IN_OUTSIDE",
+        "LIVING_IN_BOOK_OUT",
+        "TECH_AREA_STILL_NOT_OUT",
         "OPEN_ALERTS",
     ):
         dd_resp = await client.get(
@@ -410,7 +421,131 @@ async def test_walkthrough_living_in_kpi_drilldown_exports_and_rfid_daily_reset(
         )
         assert dd_resp.status_code == 200, f"{box_key}: {dd_resp.text}"
 
-    # Manual Living-In check-in
+    # Verify Living-In INSIDE marked on leave remains counted in Total Inside Base
+    man_in = await client.post(
+        f"/api/v1/command/living-in/{living_in_person['id']}/manual-presence",
+        headers=sentry_hdrs,
+        json={"target_presence": PresenceState.INSIDE.value, "gate_id": "PASS_SECTION"},
+    )
+    assert man_in.status_code == 200
+    await client.post(
+        f"/api/v1/command/living-in/{living_in_person['id']}/leave",
+        headers=sentry_hdrs,
+        json={
+            "leave_from": (now_utc - timedelta(hours=1)).isoformat(),
+            "leave_until": (now_utc + timedelta(days=2)).isoformat(),
+            "reason": "Weekend permission while on station",
+        },
+    )
+    pres_inside_leave = (
+        await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)
+    ).json()
+    assert pres_inside_leave["living_in_inside"] == 1
+    assert pres_inside_leave["total_identities_inside"] >= 1
+    assert pres_inside_leave["living_in_book_out"] == 0
+    await client.delete(
+        f"/api/v1/command/living-in/{living_in_person['id']}/leave",
+        headers=sentry_hdrs,
+    )
+
+    # Verify G7_TARANG acts as a normal Highway <-> Technical Area bidirectional gate
+    today_d = datetime.now(_IST_TZ).date()
+    g7_ticket = await _mint_ticket(client, admin_hdrs)
+    r_g7_user = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": g7_ticket},
+        json={
+            "enrollment_module": EnrollmentModule.CONTRACTOR_INSTITUTIONAL.value,
+            "category": StationCategory.MES_WORKER.value,
+            "org_prefix": "MES-TECH",
+            "service_or_emp_no": "707",
+            "full_name": "Tech Direct Engineer",
+            "phone": "9811100222",
+            "residency_type": ResidencyType.OUTSIDE_CIVIL.value,
+            "unit_or_org": "Tech Contractor",
+            "pv_status": PoliceVerificationStatus.VERIFIED.value,
+            "pv_reference_no": "PV-2026-707",
+            "pv_reference_date": (today_d - timedelta(days=5)).isoformat(),
+            "valid_from": (today_d - timedelta(days=1)).isoformat(),
+            "valid_until": (today_d + timedelta(days=5)).isoformat(),
+            "valid_from_time": "00:00",
+            "valid_until_time": "23:59",
+            "gate_permissions": [{"gate_id": "G7_TARANG", "is_allowed": True}],
+        },
+    )
+    assert r_g7_user.status_code == 201, r_g7_user.text
+    g7_user = r_g7_user.json()
+    # Reset pass-desk auto-IN so we simulate arrival from external Highway into G7_TARANG
+    async with infra.session_factory() as session:
+        g7_init = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == UUID(g7_user["id"]))
+            )
+        ).scalar_one()
+        g7_init.presence_state = PresenceState.OUTSIDE
+        g7_init.last_accepted_punch_at = None
+        g7_init.last_gate_id = None
+        await session.commit()
+    pres_before_g7 = (
+        await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)
+    ).json()
+    t_g7_punch = datetime.now(_IST_TZ).replace(microsecond=0) + timedelta(minutes=1)
+    r_g7_in = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-026", "table": "ATTLOG", "Stamp": "201"},
+        content=f"{g7_user['device_pin']}\t{t_g7_punch:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert r_g7_in.status_code == 200
+    pres_g7_in = (await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)).json()
+    zone_bc = pres_g7_in["zone_occupancy"]["ZONE_BC_TECHNICAL"]
+    assert zone_bc["label"] == "Zone B / C · Technical Area"
+    assert zone_bc["total_inside"] == 1
+    assert pres_g7_in["total_identities_inside"] == pres_before_g7["total_identities_inside"] + 1
+    assert pres_g7_in["tech_area_still_not_out_count"] == 0
+
+    # Punch OUT on G7_TARANG -> exits BOTH Tech Area and Station Base
+    t_g7_out = t_g7_punch + timedelta(minutes=2)
+    r_g7_out = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-026", "table": "ATTLOG", "Stamp": "202"},
+        content=f"{g7_user['device_pin']}\t{t_g7_out:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    assert r_g7_out.status_code == 200
+    pres_g7_out = (await client.get("/api/v1/command/presence-summary", headers=admin_hdrs)).json()
+    assert pres_g7_out["zone_occupancy"]["ZONE_BC_TECHNICAL"]["total_inside"] == 0
+    assert pres_g7_out["total_identities_inside"] == pres_before_g7["total_identities_inside"]
+
+    # Simulate expired external contractor INSIDE Tech Area -> flagged TECH_AREA_STILL_NOT_OUT
+    async with infra.session_factory() as session:
+        tech_row = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == UUID(g7_user["id"]))
+            )
+        ).scalar_one()
+        tech_row.presence_state = PresenceState.INSIDE
+        tech_row.last_gate_id = "G7_TARANG"
+        tech_row.valid_until = today_d - timedelta(days=1)
+        await session.commit()
+    tech_dd = (
+        await client.get(
+            "/api/v1/command/kpi-drilldown",
+            headers=admin_hdrs,
+            params={"box_key": "TECH_AREA_STILL_NOT_OUT"},
+        )
+    ).json()
+    assert tech_dd["total_count"] == 1
+    assert tech_dd["items"][0]["identifier_code"] == g7_user["display_pass_code"]
+    # Clean up test contractor before original living-in assertions
+    async with infra.session_factory() as session:
+        tech_row = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == UUID(g7_user["id"]))
+            )
+        ).scalar_one()
+        tech_row.presence_state = PresenceState.OUTSIDE
+        await session.commit()
+
+    # Manual Living-In check-in assertion check
     man_in = await client.post(
         f"/api/v1/command/living-in/{living_in_person['id']}/manual-presence",
         headers=sentry_hdrs,
@@ -696,7 +831,7 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
     )
     assert r_8th.status_code == 409
 
-    # Verify Pri=14 USERINFO queued for ESSL-SULUR-003 (gate), NOT dormant ESSL-SULUR-026
+    # Verify Pri=14 USERINFO queued for gates ESSL-SULUR-003 & ESSL-SULUR-026 (normal G7_TARANG)
     async with infra.session_factory() as session:
         gate_cmds = (
             await session.scalars(
@@ -705,7 +840,7 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
                 )
             )
         ).all()
-        dormant_cmds = (
+        g7_cmds = (
             await session.scalars(
                 select(DeviceCommandQueue).where(
                     DeviceCommandQueue.device_serial == "ESSL-SULUR-026"
@@ -713,7 +848,7 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
             )
         ).all()
         assert len(gate_cmds) >= 7
-        assert dormant_cmds == []
+        assert len(g7_cmds) >= 7
 
     # Standby Super Admin punch at Main Gate does NOT queue DELETE USERINFO, and enqueues CLEAR LOG
     stby_pin = standby_ops[0]["device_pin"]
@@ -761,8 +896,8 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
         assert len(del_cmds) >= 1
 
 
-def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
-    """Verify Alembic 0001..0016 upgrade, Base.metadata schema parity & clean 0016 downgrade."""
+def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
+    """Verify Alembic 0001..0017 upgrade, Base.metadata schema parity & clean 0017 downgrade."""
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
@@ -784,6 +919,7 @@ def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path
         "0014_dynamic_form_templates_and_attachments.py",
         "0015_validity_24h_times.py",
         "0016_walkthrough_features_and_pass_studio.py",
+        "0017_visitor_biometrics_and_tarang.py",
     )
     modules: list[Any] = []
     for idx, fname in enumerate(filenames, start=1):
@@ -793,7 +929,7 @@ def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path
         spec.loader.exec_module(mod)
         modules.append(mod)
 
-    engine = create_engine(f"sqlite:///{(tmp_path / 'alembic_0016.db').as_posix()}")
+    engine = create_engine(f"sqlite:///{(tmp_path / 'alembic_0017.db').as_posix()}")
     try:
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
@@ -811,21 +947,24 @@ def test_alembic_0001_to_0016_upgrade_downgrade_and_schema_parity(tmp_path: Path
         assert {"is_device_super_admin", "linked_identity_id", "device_admin_valid_until"}.issubset(
             {c["name"] for c in insp.get_columns("system_operators")}
         )
+        assert {"device_pin", "biometric_verified_in", "biometrics_encrypted"}.issubset(
+            {c["name"] for c in insp.get_columns("visitor_passes")}
+        )
 
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 modules[-1].downgrade()
-        tables_down = set(inspect(engine).get_table_names())
-        assert "pass_card_templates" not in tables_down
-        assert "station_unit_catalog" not in tables_down
+        vp_cols_down = {c["name"] for c in inspect(engine).get_columns("visitor_passes")}
+        assert "device_pin" not in vp_cols_down
+        assert "biometrics_encrypted" not in vp_cols_down
 
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 modules[-1].upgrade()
-        assert {"pass_card_templates", "station_unit_catalog"}.issubset(
-            set(inspect(engine).get_table_names())
+        assert {"device_pin", "biometric_verified_in", "biometrics_encrypted"}.issubset(
+            {c["name"] for c in inspect(engine).get_columns("visitor_passes")}
         )
     finally:
         engine.dispose()

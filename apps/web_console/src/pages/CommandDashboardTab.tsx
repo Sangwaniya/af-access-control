@@ -41,8 +41,6 @@ import {
 import {
   STATION_GATES,
   type ApproverStampRecord,
-  type BreathalyzerCheckLogItem,
-  type BreathalyzerRegisterResponse,
   type CommandKpiBoxKey,
   type CommandKpiDrilldownResponse,
   type CommandLogSearchItem,
@@ -74,7 +72,6 @@ import {
   VisitorPassIcon,
 } from "../components/Icons";
 import {
-  BA_RESULT_LABELS,
   humanCategoryLabel,
   humanGateLabel,
   humanResidencyLabel,
@@ -176,9 +173,6 @@ export function CommandDashboardTab({
   const [liveWsStatus, setLiveWsStatus] = useState<"connecting" | "connected" | "polling">(
     "connecting"
   );
-  const [recentBaChecks, setRecentBaChecks] = useState<BreathalyzerCheckLogItem[]>(
-    []
-  );
 
   const canWatchdog =
     me.effective_capabilities.includes("RUN_WATCHDOG_AND_ACK_ALERTS") &&
@@ -273,35 +267,11 @@ export function CommandDashboardTab({
     void loadCommandData();
   }, [loadCommandData, refreshSignal]);
 
-  const loadRecentBaChecks = useCallback(async () => {
-    try {
-      const baReg = await apiRequest<BreathalyzerRegisterResponse>(
-        "/api/v1/visitors/ba-checks",
-        {
-          token,
-          params: { limit: 10 },
-        }
-      );
-      setRecentBaChecks(baReg.items ?? []);
-    } catch {
-      // Non-fatal if Core BA register temporarily unreachable
-    }
-  }, [token]);
-
-  useEffect(() => {
-    void loadRecentBaChecks();
-  }, [loadRecentBaChecks, refreshSignal]);
-
   const loadCommandDataRef = useRef(loadCommandData);
-  const loadRecentBaChecksRef = useRef(loadRecentBaChecks);
 
   useEffect(() => {
     loadCommandDataRef.current = loadCommandData;
   }, [loadCommandData]);
-
-  useEffect(() => {
-    loadRecentBaChecksRef.current = loadRecentBaChecks;
-  }, [loadRecentBaChecks]);
 
   useEffect(() => {
     let cancelled = false;
@@ -317,7 +287,6 @@ export function CommandDashboardTab({
         debounceTimer = null;
         if (!cancelled) {
           void loadCommandDataRef.current();
-          void loadRecentBaChecksRef.current();
         }
       }, 250);
     };
@@ -378,14 +347,12 @@ export function CommandDashboardTab({
     const fallbackPollTimer = window.setInterval(() => {
       if (!cancelled && document.visibilityState !== "hidden") {
         void loadCommandDataRef.current();
-        void loadRecentBaChecksRef.current();
       }
     }, 15000);
 
     const handleVisibilityChange = () => {
       if (!cancelled && document.visibilityState === "visible") {
         void loadCommandDataRef.current();
-        void loadRecentBaChecksRef.current();
       }
     };
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -860,19 +827,25 @@ export function CommandDashboardTab({
         <Card padding={4}>
           <VStack gap={3}>
             <Grid columns={{ minWidth: 200 }} gap={3}>
-              <Card padding={3} variant="muted">
+              <Card
+                padding={3}
+                variant="muted"
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="Total Inside Base details"
+                onClick={() => void handleOpenKpiPopup("TOTAL_IDENTITIES_INSIDE")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenKpiPopup("TOTAL_IDENTITIES_INSIDE");
+                  }
+                }}
+              >
                 <VStack gap={1}>
-                  <HStack hAlign="between" vAlign="center">
-                    <Text type="supporting" weight="bold">
-                      TOTAL INSIDE BASE
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Details"
-                      onClick={() => void handleOpenKpiPopup("TOTAL_IDENTITIES_INSIDE")}
-                    />
-                  </HStack>
+                  <Text type="supporting" weight="bold">
+                    TOTAL INSIDE BASE
+                  </Text>
                   <Heading level={2}>{summary.total_identities_inside}</Heading>
                   <Text type="supporting" color="secondary">
                     {summary.quarter_residents_inside} Quarter Residents ·{" "}
@@ -888,22 +861,30 @@ export function CommandDashboardTab({
                     ? "yellow"
                     : "muted"
                 }
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="Living In Cpl and Below tracker and book out details"
+                onClick={() => void handleOpenLivingInTracker()}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenLivingInTracker();
+                  }
+                }}
               >
                 <VStack gap={1}>
-                  <HStack hAlign="between" vAlign="center">
-                    <Text type="supporting" weight="bold">
-                      LIVING IN (CPL &amp; BELOW)
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Track / Leave"
-                      onClick={() => void handleOpenLivingInTracker()}
-                    />
-                  </HStack>
+                  <Text type="supporting" weight="bold">
+                    LIVING IN (CPL &amp; BELOW)
+                  </Text>
                   <Heading level={2}>
-                    {summary.living_in_outside ?? 0} Out /{" "}
-                    {summary.living_in_total ?? 0} Total
+                    {summary.living_in_book_out ??
+                      Math.max(
+                        0,
+                        (summary.living_in_outside ?? 0) -
+                          (summary.living_in_on_leave_outside ?? 0)
+                      )}{" "}
+                    Book Out / {summary.living_in_total ?? 0} Total
                   </Heading>
                   <HStack gap={1} wrap="wrap">
                     <Badge
@@ -912,7 +893,7 @@ export function CommandDashboardTab({
                     />
                     <Badge
                       variant="blue"
-                      label={`Leave: ${summary.living_in_on_leave_outside ?? 0}`}
+                      label={`Leave (Excl.): ${summary.living_in_on_leave_outside ?? 0}`}
                     />
                     <Badge
                       variant={
@@ -926,19 +907,25 @@ export function CommandDashboardTab({
                 </VStack>
               </Card>
 
-              <Card padding={3} variant="muted">
+              <Card
+                padding={3}
+                variant="muted"
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="External Workers and Staff inside details"
+                onClick={() => void handleOpenKpiPopup("OUTSIDE_WORKERS_INSIDE")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenKpiPopup("OUTSIDE_WORKERS_INSIDE");
+                  }
+                }}
+              >
                 <VStack gap={1}>
-                  <HStack hAlign="between" vAlign="center">
-                    <Text type="supporting" weight="bold">
-                      EXTERNAL WORKERS &amp; STAFF
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Details"
-                      onClick={() => void handleOpenKpiPopup("OUTSIDE_WORKERS_INSIDE")}
-                    />
-                  </HStack>
+                  <Text type="supporting" weight="bold">
+                    EXTERNAL WORKERS &amp; STAFF
+                  </Text>
                   <Heading level={2}>{summary.outside_workers_inside}</Heading>
                   <Text type="supporting" color="secondary">
                     Contractors, Domestic &amp; Civil Enclave Inside
@@ -946,19 +933,25 @@ export function CommandDashboardTab({
                 </VStack>
               </Card>
 
-              <Card padding={3} variant="muted">
+              <Card
+                padding={3}
+                variant="muted"
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="Active Visitors by Zone details"
+                onClick={() => void handleOpenKpiPopup("ACTIVE_VISITORS_INSIDE")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenKpiPopup("ACTIVE_VISITORS_INSIDE");
+                  }
+                }}
+              >
                 <VStack gap={1}>
-                  <HStack hAlign="between" vAlign="center">
-                    <Text type="supporting" weight="bold">
-                      ACTIVE VISITORS BY ZONE
-                    </Text>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Details"
-                      onClick={() => void handleOpenKpiPopup("ACTIVE_VISITORS_INSIDE")}
-                    />
-                  </HStack>
+                  <Text type="supporting" weight="bold">
+                    ACTIVE VISITORS BY ZONE
+                  </Text>
                   <Heading level={2}>{summary.active_visitors_inside}</Heading>
                   <HStack gap={1} wrap="wrap">
                     <Badge
@@ -980,47 +973,87 @@ export function CommandDashboardTab({
               <Card
                 padding={3}
                 variant={summary.critical_watchdog_alerts > 0 ? "red" : "muted"}
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="Vehicles and Watchdog Alerts details"
+                onClick={() =>
+                  void handleOpenKpiPopup(
+                    summary.open_watchdog_alerts > 0 ? "OPEN_ALERTS" : "VEHICLES_INSIDE"
+                  )
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenKpiPopup(
+                      summary.open_watchdog_alerts > 0 ? "OPEN_ALERTS" : "VEHICLES_INSIDE"
+                    );
+                  }
+                }}
               >
                 <VStack gap={1}>
                   <HStack hAlign="between" vAlign="center">
                     <Text type="supporting" weight="bold">
                       VEHICLES &amp; WATCHDOG ALERTS
                     </Text>
-                    <HStack gap={1} vAlign="center">
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Vehicles"
-                        onClick={() => void handleOpenKpiPopup("VEHICLES_INSIDE")}
-                      />
-                      <StatusDot
-                        variant={
-                          summary.critical_watchdog_alerts > 0
-                            ? "error"
-                            : summary.open_watchdog_alerts > 0
-                              ? "warning"
-                              : "success"
-                        }
-                        isPulsing={summary.critical_watchdog_alerts > 0}
-                        label="Watchdog status"
-                      />
-                    </HStack>
+                    <StatusDot
+                      variant={
+                        summary.critical_watchdog_alerts > 0
+                          ? "error"
+                          : summary.open_watchdog_alerts > 0
+                            ? "warning"
+                            : "success"
+                      }
+                      isPulsing={summary.critical_watchdog_alerts > 0}
+                      label="Watchdog status"
+                    />
                   </HStack>
                   <Heading level={2}>
                     {summary.vehicles_inside} Vehicles ·{" "}
                     {summary.open_watchdog_alerts} Alerts
                   </Heading>
-                  <HStack hAlign="between" vAlign="center">
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={1}>
                     <Text type="supporting" color="secondary">
                       {summary.critical_watchdog_alerts} Critical Overstays
                     </Text>
                     <Button
                       size="sm"
                       variant="ghost"
-                      label="Open Alerts"
-                      onClick={() => void handleOpenKpiPopup("OPEN_ALERTS")}
+                      label="Vehicles"
+                      onClick={(e) => {
+                        e?.stopPropagation?.();
+                        void handleOpenKpiPopup("VEHICLES_INSIDE");
+                      }}
                     />
                   </HStack>
+                </VStack>
+              </Card>
+
+              <Card
+                padding={3}
+                variant={(summary.tech_area_still_not_out_count ?? 0) > 0 ? "red" : "muted"}
+                className="afs-kpi-clickable"
+                role="button"
+                tabIndex={0}
+                aria-label="Technical Area Still Not Out details"
+                onClick={() => void handleOpenKpiPopup("TECH_AREA_STILL_NOT_OUT")}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    void handleOpenKpiPopup("TECH_AREA_STILL_NOT_OUT");
+                  }
+                }}
+              >
+                <VStack gap={1}>
+                  <Text type="supporting" weight="bold">
+                    TECHNICAL AREA — STILL NOT OUT
+                  </Text>
+                  <Heading level={2}>
+                    {summary.tech_area_still_not_out_count ?? 0}
+                  </Heading>
+                  <Text type="supporting" color="secondary">
+                    Shift / pass expired in Tech Area without exit (excl. 24h)
+                  </Text>
                 </VStack>
               </Card>
             </Grid>
@@ -1150,121 +1183,6 @@ export function CommandDashboardTab({
         selectedGateFilter={gateRosterFilter}
         onSelectGateFilter={(gid) => setGateRosterFilter(gid)}
       />
-
-      {/* Recent Breathalyzer (BA) Test Logs */}
-      <Card padding={4}>
-        <VStack gap={3}>
-          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-            <VStack gap={0.5}>
-              <Heading level={3}>
-                Recent Breathalyzer (BA) Tests ({recentBaChecks.length})
-              </Heading>
-              <Text type="supporting" color="secondary">
-                Live SC806 Active &amp; Passive breathalyzer captures with armed subject Name and Pass ID
-              </Text>
-            </VStack>
-            <HStack gap={2} wrap="wrap">
-              <Button
-                size="sm"
-                variant="secondary"
-                label="Refresh BA Logs"
-                onClick={() => void loadRecentBaChecks()}
-              />
-              {onNavigateTab && (
-                <Button
-                  size="sm"
-                  variant="primary"
-                  label="Open BA Machine Tab"
-                  onClick={() => onNavigateTab("ba_machine")}
-                />
-              )}
-            </HStack>
-          </HStack>
-
-          <Table density="compact" hasHover>
-            <TableHeader>
-              <TableRow>
-                <TableHeaderCell>Subject Name &amp; ID</TableHeaderCell>
-                <TableHeaderCell>Gate</TableHeaderCell>
-                <TableHeaderCell>Analyzer / Mode</TableHeaderCell>
-                <TableHeaderCell>BAC (mg/100mL)</TableHeaderCell>
-                <TableHeaderCell>Result</TableHeaderCell>
-                <TableHeaderCell>Checked At (IST)</TableHeaderCell>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {recentBaChecks.length === 0 ? (
-                <TableRow>
-                  <TableCell>
-                    <Text color="secondary">
-                      No recent breathalyzer tests recorded yet.
-                    </Text>
-                  </TableCell>
-                  <TableCell />
-                  <TableCell />
-                  <TableCell />
-                  <TableCell />
-                  <TableCell />
-                </TableRow>
-              ) : (
-                recentBaChecks.slice(0, 10).map((chk) => {
-                  const fullLabel = chk.subject_rank_or_title
-                    ? `${chk.subject_rank_or_title} ${chk.subject_name}`.trim()
-                    : chk.subject_name;
-                  const resultVariant: "green" | "yellow" | "red" =
-                    chk.result === "PASS_ZERO_BAC"
-                      ? "green"
-                      : chk.result === "FAIL_POSITIVE_BAC"
-                        ? "red"
-                        : "yellow";
-                  return (
-                    <TableRow key={chk.id}>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text weight="semibold">{fullLabel}</Text>
-                          <HStack gap={1} vAlign="center">
-                            <Badge variant="neutral" label={chk.subject_code} />
-                            <Text type="supporting" color="secondary">
-                              {chk.subject_category_or_zone}
-                            </Text>
-                          </HStack>
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <Badge variant="info" label={humanGateLabel(chk.gate_id)} />
-                      </TableCell>
-                      <TableCell>
-                        <VStack gap={0.5}>
-                          <Text size="sm">{chk.analyzer_serial_no}</Text>
-                          {chk.notes && (
-                            <Text type="supporting" color="secondary">
-                              {chk.notes}
-                            </Text>
-                          )}
-                        </VStack>
-                      </TableCell>
-                      <TableCell>
-                        <Text weight="semibold">
-                          {chk.bac_mg_per_100ml.toFixed(2)}
-                        </Text>
-                      </TableCell>
-                      <TableCell>
-                        <Badge
-                          variant={resultVariant}
-                          label={BA_RESULT_LABELS[chk.result] ?? chk.result}
-                        />
-                      </TableCell>
-                      <TableCell>
-                        <Text size="sm">{formatIstTimestamp(chk.checked_at)}</Text>
-                      </TableCell>
-                    </TableRow>
-                  );
-                })
-              )}
-            </TableBody>
-          </Table>
-        </VStack>
-      </Card>
 
       {/* Entered But Not Exited */}
       <Card padding={4}>
@@ -1954,15 +1872,28 @@ export function CommandDashboardTab({
                           <TableCell>{item.phone ?? "—"}</TableCell>
                           <TableCell>{humanGateLabel(item.gate_id)}</TableCell>
                           <TableCell>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              label="Inspect"
-                              onClick={() => {
-                                setKpiPopup(null);
-                                void openRowInspector(item);
-                              }}
-                            />
+                            <HStack gap={1}>
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                label="Inspect"
+                                onClick={() => {
+                                  setKpiPopup(null);
+                                  void openRowInspector(item);
+                                }}
+                              />
+                              {canManualCheckout && (
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  label="Check Out"
+                                  onClick={() => {
+                                    setKpiPopup(null);
+                                    setCheckoutTarget(item);
+                                  }}
+                                />
+                              )}
+                            </HStack>
                           </TableCell>
                         </TableRow>
                       ))}
@@ -2089,7 +2020,7 @@ export function CommandDashboardTab({
                         <Button
                           size="sm"
                           variant="primary"
-                          label="Save Holiday Exemption"
+                          label="Save Holiday Exemption (Ignore for this time range)"
                           isDisabled={livingInLoading}
                           onClick={() => void handleSaveLivingInLeave()}
                         />
@@ -2146,7 +2077,7 @@ export function CommandDashboardTab({
                             {item.is_on_leave_ignored && (
                               <Badge
                                 variant="blue"
-                                label={`On Leave until ${item.leave_ignored_until ?? ""}`}
+                                label={`Leave (Ignore for this time range) until ${item.leave_ignored_until ?? ""}`}
                               />
                             )}
                             {item.is_overdue_outside && (

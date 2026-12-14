@@ -1033,3 +1033,51 @@ main .astryx-heading[data-level="2"] {
     scroll-behavior: auto !important;
   }
 }
+
+/* ---------- Distinct Lighter Non-Selectable Placeholders ---------- */
+input::placeholder,
+textarea::placeholder,
+input::-webkit-input-placeholder,
+textarea::-webkit-input-placeholder {
+  color: rgba(203, 213, 225, 0.36) !important;
+  opacity: 1 !important;
+  font-weight: 400 !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  pointer-events: none;
+}
+
+[data-theme="light"] input::placeholder,
+[data-theme="light"] textarea::placeholder,
+[data-astryx-scheme="light"] input::placeholder,
+[data-astryx-scheme="light"] textarea::placeholder,
+[data-theme="light"] input::-webkit-input-placeholder,
+[data-theme="light"] textarea::-webkit-input-placeholder,
+[data-astryx-scheme="light"] input::-webkit-input-placeholder,
+[data-astryx-scheme="light"] textarea::-webkit-input-placeholder {
+  color: rgba(71, 85, 105, 0.42) !important;
+  opacity: 1 !important;
+  font-weight: 400 !important;
+  user-select: none !important;
+  -webkit-user-select: none !important;
+  pointer-events: none;
+}
+
+/* ---------- Clickable Command KPI Summary Cards ---------- */
+.afs-kpi-clickable {
+  cursor: pointer;
+  transition: transform 120ms ease, border-color 140ms ease, box-shadow 140ms ease;
+}
+
+@media (hover: hover) {
+  .afs-kpi-clickable:hover {
+    transform: translateY(-1px);
+    border-color: var(--color-accent, #38bdf8) !important;
+    box-shadow: 0 4px 14px rgba(56, 189, 248, 0.16);
+  }
+}
+
+.afs-kpi-clickable:focus-visible {
+  outline: 2px solid var(--color-accent, #38bdf8);
+  outline-offset: 2px;
+}

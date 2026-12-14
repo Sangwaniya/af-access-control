@@ -42,6 +42,8 @@ export interface FetchedCardOrQrDetails {
   yearOfBirth: number | null;
   gender: string | null;
   redactionMarker: string;
+  rawQrPayload?: string | null;
+  photoB64?: string | null;
 }
 
 interface OfflineQrFetchDialogProps {
@@ -65,6 +67,7 @@ export function OfflineQrFetchDialog({
   const [cameraActive, setCameraActive] = useState(false);
   const [cameraNotice, setCameraNotice] = useState<string | null>(null);
   const [statusNote, setStatusNote] = useState<string | null>(null);
+  const [lastRawQrPayload, setLastRawQrPayload] = useState<string | null>(null);
   const [parsed, setParsed] = useState<ParsedOfflineVisitorDemographics | null>(
     null
   );
@@ -107,7 +110,9 @@ export function OfflineQrFetchDialog({
           );
           if (localResp.demographics) {
             setParsed(localResp.demographics);
-            setStatusNote("QR decoded on workstation RAM. Confirm below to paste.");
+            setLastRawQrPayload(clean);
+            stopCamera();
+            setStatusNote("QR decoded on workstation RAM. Review details and confirm.");
             return;
           }
         }
@@ -120,9 +125,12 @@ export function OfflineQrFetchDialog({
           }
         );
         setParsed(resp);
-        setStatusNote("QR decoded in RAM (DPDP-23 redacted). Confirm below to paste.");
+        setLastRawQrPayload(clean);
+        stopCamera();
+        setStatusNote("QR decoded in RAM (DPDP-23 redacted). Review details and confirm.");
       } catch (err) {
         setParsed(null);
+        setLastRawQrPayload(null);
         setErrorMsg(
           formatOperatorError(
             err,
@@ -133,7 +141,7 @@ export function OfflineQrFetchDialog({
         setBusy(false);
       }
     },
-    [token]
+    [stopCamera, token]
   );
 
   const startCamera = useCallback(async () => {
@@ -211,8 +219,10 @@ export function OfflineQrFetchDialog({
           const ocrText = await runOfflineOcrOnCanvas(canvas);
           const extracted = extractDemographicsFromOcrText(ocrText);
           setParsed(extracted);
+          setLastRawQrPayload(null);
+          stopCamera();
           setStatusNote(
-            "OCR extracted & Aadhaar redacted in browser RAM. Review and confirm below to paste."
+            "OCR extracted & Aadhaar redacted in browser RAM. Review details and confirm."
           );
           return true;
         } catch (err) {
@@ -231,7 +241,7 @@ export function OfflineQrFetchDialog({
       }
       return false;
     },
-    [decodeQrPayloadText, scanMode]
+    [decodeQrPayloadText, scanMode, stopCamera]
   );
 
   // Auto-scan webcam for QR when QR or BOTH mode is active and nothing is parsed yet
@@ -300,9 +310,12 @@ export function OfflineQrFetchDialog({
       yearOfBirth: parsed.year_of_birth,
       gender: parsed.gender,
       redactionMarker: parsed.id_redaction_marker,
+      rawQrPayload: lastRawQrPayload,
+      photoB64: parsed.embedded_photo_b64 ?? null,
     });
     setRawPayload("");
     setUploadedFile(null);
+    setLastRawQrPayload(null);
     setParsed(null);
     setStatusNote(null);
     setErrorMsg(null);
@@ -373,95 +386,7 @@ export function OfflineQrFetchDialog({
               />
             )}
 
-            {cameraNotice ? (
-              <Banner
-                status="warning"
-                collapsible={false}
-                title="Live Webcam Standby"
-                description={cameraNotice}
-              />
-            ) : (
-              <div className="afs-camera-frame">
-                <video
-                  ref={videoRef}
-                  autoPlay
-                  playsInline
-                  muted
-                  className="afs-camera-video"
-                />
-              </div>
-            )}
-
-            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-              <HStack gap={2} wrap="wrap">
-                <Button
-                  variant="primary"
-                  size="sm"
-                  icon={<CameraIcon width={14} height={14} />}
-                  label={
-                    busy
-                      ? "Reading Frame..."
-                      : scanMode === "QR"
-                        ? "Scan QR Frame"
-                        : scanMode === "OCR"
-                          ? "Capture & Read OCR"
-                          : "Capture & Scan (QR / OCR)"
-                  }
-                  isLoading={busy}
-                  isDisabled={!cameraActive || busy}
-                  onClick={() => void handleCaptureWebcamFrame()}
-                />
-                {!cameraActive && (
-                  <Button
-                    variant="secondary"
-                    size="sm"
-                    label="Retry Webcam"
-                    onClick={() => void startCamera()}
-                  />
-                )}
-              </HStack>
-
-              <Switch
-                label="USB / Manual Payload"
-                value={manualOpen}
-                onChange={setManualOpen}
-              />
-            </HStack>
-
-            <FileInput
-              label="Or Upload Card Image (QR / OCR)"
-              accept="image/*"
-              value={uploadedFile}
-              onChange={(files) => void handleImageFileSelected(files)}
-              description="Processes locally in RAM (PNG/JPG) — no image leaves the station LAN."
-            />
-
-            {manualOpen && (
-              <Card padding={2} variant="gray">
-                <VStack gap={2}>
-                  <TextInput
-                    label="Manual QR / Scanner Payload"
-                    value={rawPayload}
-                    onChange={setRawPayload}
-                    onEnter={() => void decodeQrPayloadText(rawPayload)}
-                    placeholder="Focus here for wired USB QR scanner..."
-                    hasClear
-                  />
-                  <HStack hAlign="end">
-                    <Button
-                      variant="secondary"
-                      size="sm"
-                      icon={<QrCodeIcon width={14} height={14} />}
-                      label={busy ? "Decoding..." : "Decode Manual QR"}
-                      isDisabled={busy || !rawPayload.trim()}
-                      onClick={() => void decodeQrPayloadText(rawPayload)}
-                    />
-                  </HStack>
-                </VStack>
-              </Card>
-            )}
-
-            {parsed && (
+            {parsed ? (
               <Card padding={3} variant="blue">
                 <VStack gap={2}>
                   <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
@@ -492,19 +417,132 @@ export function OfflineQrFetchDialog({
                       </MetadataListItem>
                     )}
                   </MetadataList>
-                  <HStack hAlign="end">
+                  <HStack hAlign="end" gap={1.5} wrap="wrap">
                     <Button
                       variant="ghost"
                       size="sm"
-                      label="Clear & Rescan"
+                      label="Reset"
                       onClick={() => {
                         setParsed(null);
+                        setLastRawQrPayload(null);
+                        setRawPayload("");
+                        setUploadedFile(null);
                         setStatusNote(null);
+                        setErrorMsg(null);
                       }}
+                    />
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      label="Rescan"
+                      onClick={() => {
+                        setParsed(null);
+                        setLastRawQrPayload(null);
+                        setRawPayload("");
+                        setStatusNote(null);
+                        setErrorMsg(null);
+                        void startCamera();
+                      }}
+                    />
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      label="Use Details / Insert"
+                      onClick={handleConfirmAndPaste}
                     />
                   </HStack>
                 </VStack>
               </Card>
+            ) : (
+              <>
+                {cameraNotice ? (
+                  <Banner
+                    status="warning"
+                    collapsible={false}
+                    title="Live Webcam Standby"
+                    description={cameraNotice}
+                  />
+                ) : (
+                  <div className="afs-camera-frame">
+                    <video
+                      ref={videoRef}
+                      autoPlay
+                      playsInline
+                      muted
+                      className="afs-camera-video"
+                    />
+                  </div>
+                )}
+
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <HStack gap={2} wrap="wrap">
+                    <Button
+                      variant="primary"
+                      size="sm"
+                      icon={<CameraIcon width={14} height={14} />}
+                      label={
+                        busy
+                          ? "Reading Frame..."
+                          : scanMode === "QR"
+                            ? "Scan QR Frame"
+                            : scanMode === "OCR"
+                              ? "Capture & Read OCR"
+                              : "Capture & Scan (QR / OCR)"
+                      }
+                      isLoading={busy}
+                      isDisabled={!cameraActive || busy}
+                      onClick={() => void handleCaptureWebcamFrame()}
+                    />
+                    {!cameraActive && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        label="Retry Webcam"
+                        onClick={() => void startCamera()}
+                      />
+                    )}
+                  </HStack>
+
+                  <Switch
+                    label="USB / Manual Payload"
+                    value={manualOpen}
+                    onChange={setManualOpen}
+                  />
+                </HStack>
+
+                <FileInput
+                  label="Or Upload Card Image (QR / OCR)"
+                  accept="image/*"
+                  value={uploadedFile}
+                  onChange={(files) => void handleImageFileSelected(files)}
+                  description="Processes locally in RAM (PNG/JPG) — no image leaves the station LAN."
+                />
+
+                {manualOpen && (
+                  <Card padding={2} variant="gray">
+                    <VStack gap={2}>
+                      <TextInput
+                        label="Manual QR / Scanner Payload"
+                        value={rawPayload}
+                        onChange={setRawPayload}
+                        onEnter={() => void decodeQrPayloadText(rawPayload)}
+                        placeholder="Focus here for wired USB QR scanner..."
+                        hasClear
+                      />
+                      <HStack hAlign="end">
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          icon={<QrCodeIcon width={14} height={14} />}
+                          label={busy ? "Decoding..." : "Decode Manual QR"}
+                          isDisabled={busy || !rawPayload.trim()}
+                          onClick={() => void decodeQrPayloadText(rawPayload)}
+                        />
+                      </HStack>
+                    </VStack>
+                  </Card>
+                )}
+              </>
             )}
           </VStack>
         </LayoutContent>}

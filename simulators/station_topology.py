@@ -164,12 +164,12 @@ _STATION_BLUEPRINT: tuple[_TopologySlot, ...] = (
         LaneType.FOUR_WHEELER,
         DeviceOperationalMode.BIDIRECTIONAL_GATE,
     ),
-    # G7_TARANG (1 unit)
+    # G7_TARANG (1 unit) — highway-to-Technical Area normal bidirectional gate
     (
         "G7_TARANG",
-        "Tarang Shakti Emergency Gate",
+        "Tarang Shakti Gate (Tech Direct)",
         LaneType.FOUR_WHEELER,
-        DeviceOperationalMode.DORMANT_STANDBY,
+        DeviceOperationalMode.BIDIRECTIONAL_GATE,
     ),
     # Gate-Assigned QRT Roaming Handhelds (12 units distributed across G1-G7 perimeter gates)
     *(

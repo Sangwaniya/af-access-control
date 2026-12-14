@@ -28,7 +28,7 @@ export const FRT_CAPTURE_COUNTDOWN_SECONDS = 60;
 interface TimedFrtCaptureDialogProps {
   isOpen: boolean;
   token: string;
-  subjectKind: "IDENTITY" | "OPERATOR";
+  subjectKind: "IDENTITY" | "OPERATOR" | "VISITOR";
   subjectId: string;
   subjectLabel: string;
   subjectPin?: number | null;
@@ -118,7 +118,9 @@ export function TimedFrtCaptureDialog({
           const credsUrl =
             subjectKind === "IDENTITY"
               ? `/api/v1/biometrics/identities/${subjectId}/credentials`
-              : `/api/v1/operators/${subjectId}/biometrics`;
+              : subjectKind === "VISITOR"
+                ? `/api/v1/biometrics/visitors/${subjectId}/credentials`
+                : `/api/v1/operators/${subjectId}/biometrics`;
           const creds = await apiRequest<BiometricCredentialSummary[]>(credsUrl, {
             token,
           });
@@ -130,6 +132,7 @@ export function TimedFrtCaptureDialog({
             serial_number: "",
             subject_id: subjectId,
             subject_kind: subjectKind,
+            visitor_pass_id: subjectKind === "VISITOR" ? subjectId : null,
             device_pin: subjectPin ?? null,
             face_enrolled: faceOk,
             fingerprint_enrolled: fpOk,
@@ -148,7 +151,9 @@ export function TimedFrtCaptureDialog({
         const params: Record<string, string | undefined> =
           subjectKind === "IDENTITY"
             ? { identity_id: subjectId, since: sinceOverride ?? undefined }
-            : { operator_id: subjectId, since: sinceOverride ?? undefined };
+            : subjectKind === "VISITOR"
+              ? { visitor_pass_id: subjectId, since: sinceOverride ?? undefined }
+              : { operator_id: subjectId, since: sinceOverride ?? undefined };
         const res = await apiRequest<RemoteEnrollStatusResponse>(
           `/api/v1/adms/devices/${encodeURIComponent(selectedSerial)}/enroll-status`,
           { token, params }
@@ -169,13 +174,16 @@ export function TimedFrtCaptureDialog({
       closingCancelRef.current = true;
       setActiveFactor(null);
       try {
-        if (subjectKind === "IDENTITY") {
+        if (subjectKind === "IDENTITY" || subjectKind === "VISITOR") {
           await apiRequest<CancelRemoteEnrollResponse>(
             `/api/v1/adms/devices/${encodeURIComponent(selectedSerial)}/cancel-enroll`,
             {
               method: "POST",
               token,
-              body: { identity_id: subjectId, reason },
+              body:
+                subjectKind === "IDENTITY"
+                  ? { identity_id: subjectId, reason }
+                  : { visitor_pass_id: subjectId, reason },
             }
           );
         } else {
@@ -211,14 +219,16 @@ export function TimedFrtCaptureDialog({
       const bioType: 1 | 9 = factor === "FACE" ? 9 : 1;
       const startedAt = new Date(Date.now() - 1000).toISOString();
       try {
-        if (subjectKind === "IDENTITY") {
+        if (subjectKind === "IDENTITY" || subjectKind === "VISITOR") {
           await apiRequest<TriggerRemoteEnrollResponse>(
             `/api/v1/adms/devices/${encodeURIComponent(selectedSerial)}/trigger-enroll`,
             {
               method: "POST",
               token,
               body: {
-                identity_id: subjectId,
+                ...(subjectKind === "IDENTITY"
+                  ? { identity_id: subjectId }
+                  : { visitor_pass_id: subjectId }),
                 bio_type: bioType,
                 slot_no: 0,
                 overwrite: true,
@@ -354,7 +364,9 @@ export function TimedFrtCaptureDialog({
       const endpoint =
         subjectKind === "IDENTITY"
           ? `/api/v1/biometrics/identities/${subjectId}/credentials`
-          : `/api/v1/operators/${subjectId}/biometrics`;
+          : subjectKind === "VISITOR"
+            ? `/api/v1/biometrics/visitors/${subjectId}/credentials`
+            : `/api/v1/operators/${subjectId}/biometrics`;
       const res = await apiRequest<BiometricClearResponse>(endpoint, {
         method: "DELETE",
         token,

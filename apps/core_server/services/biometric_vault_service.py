@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
@@ -15,6 +16,7 @@ from core_server.models.biometric import BiometricCredential
 from core_server.models.identity import IdentityProfile
 from core_server.models.operator import SystemOperator
 from core_server.models.operator_biometric import OperatorBiometricCredential
+from core_server.models.visitor_rfid import VisitorPass
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
@@ -23,7 +25,7 @@ from core_server.services.identity_service import (
     IdentityNotFoundError,
     IdentityValidationError,
 )
-from shared_contracts.enums import BiometricCredentialKind, IdentityStatus
+from shared_contracts.enums import BiometricCredentialKind, IdentityStatus, SecurityZone
 from shared_contracts.schemas import (
     AdmsBiometricSyncBatchesResponse,
     ApproverStampRecord,
@@ -697,6 +699,41 @@ class BiometricVaultService:
         )
         return (operator.device_pin, cleared_pairs)
 
+    async def delete_visitor_credentials(
+        self,
+        session: AsyncSession,
+        *,
+        visitor_pass_id: UUID,
+        principal: OperatorPrincipal,
+        factor: str = "all",
+    ) -> tuple[int | None, list[tuple[BiometricCredentialKind, int]]]:
+        """Delete stored biometric templates for a VisitorPass so they can be re-captured."""
+        visitor_pass = (
+            await session.execute(
+                select(VisitorPass).where(VisitorPass.id == visitor_pass_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if visitor_pass is None:
+            raise IdentityNotFoundError(f"Visitor pass {visitor_pass_id} not found")
+        cleared_pairs = clear_visitor_biometric_entries(self._vault, visitor_pass, factor=factor)
+        await session.flush()
+
+        await self._audit_service.record_event(
+            session,
+            actor_id=principal.id,
+            actor_service_no=principal.service_no,
+            actor_role=principal.role.value,
+            action_type="VISITOR_BIOMETRIC_CLEARED",
+            target_type="visitor_passes",
+            target_id=f"{visitor_pass.pass_number}:{factor.lower()}",
+            after_state={
+                "factor": factor.lower(),
+                "cleared_count": len(cleared_pairs),
+                "cleared_kinds": [k.value for k, _ in cleared_pairs],
+            },
+        )
+        return (visitor_pass.device_pin, cleared_pairs)
+
     async def build_operator_adms_commands(
         self,
         session: AsyncSession,
@@ -741,3 +778,197 @@ class BiometricVaultService:
             )
             next_cmd_id += 1
         return commands
+
+
+_VISITOR_FACE_KINDS = frozenset(
+    {
+        BiometricCredentialKind.VISIBLE_FACE_BIODATA,
+        BiometricCredentialKind.VISIBLE_FACE_BIOPHOTO,
+    }
+)
+_VISITOR_FINGER_KINDS = frozenset({BiometricCredentialKind.FINGERPRINT_TMP})
+
+
+def build_visitor_biometric_aad_context(visitor_pass_id: UUID) -> str:
+    """Return canonical AES-256-GCM AAD context binding a visitor biometric payload."""
+    return f"visitor_bio:{visitor_pass_id}"
+
+
+def visitor_zone_allowed_gates(
+    assigned_zone: SecurityZone,
+    *,
+    checked_in_gate_id: str | None = None,
+) -> set[str]:
+    """Return permitted station gate IDs for a visitor pass security zone."""
+    if assigned_zone is SecurityZone.SCHOOL_AMBER:
+        allowed = {"G1_PASS", "G4_KV_SCHOOL"}
+    elif assigned_zone is SecurityZone.TECHNICAL_RED:
+        allowed = {"G1_PASS", "G2_MAIN", "G3_MAIN_PED", "G5_TECH", "G7_TARANG"}
+    else:
+        allowed = {"G1_PASS", "G2_MAIN", "G3_MAIN_PED", "G6_WELFARE"}
+    if checked_in_gate_id and checked_in_gate_id.strip():
+        norm_gate = checked_in_gate_id.strip().upper()
+        if assigned_zone is not SecurityZone.SCHOOL_AMBER or norm_gate in allowed:
+            allowed.add(norm_gate)
+    return allowed
+
+
+def load_visitor_biometric_entries(
+    vault: CryptoVault,
+    visitor_pass: VisitorPass,
+) -> list[dict[str, Any]]:
+    """Decrypt stored encrypted biometric template entries for a VisitorPass."""
+    if not visitor_pass.biometrics_encrypted:
+        return []
+    raw_json = vault.decrypt_str(
+        visitor_pass.biometrics_encrypted,
+        aad_context=build_visitor_biometric_aad_context(visitor_pass.id),
+    )
+    parsed = json.loads(raw_json)
+    return [dict(item) for item in parsed if isinstance(item, dict)]
+
+
+def save_visitor_biometric_entry(
+    vault: CryptoVault,
+    visitor_pass: VisitorPass,
+    *,
+    credential_kind: BiometricCredentialKind,
+    slot_no: int,
+    bio_type_code: int,
+    major_ver: int,
+    minor_ver: int,
+    is_duress: bool,
+    byte_size: int,
+    template_b64: str,
+    captured_by_device_serial: str,
+    captured_at: datetime,
+) -> list[dict[str, Any]]:
+    """Encrypt and upsert a captured ADMS biometric template on a VisitorPass."""
+    entries = load_visitor_biometric_entries(vault, visitor_pass)
+    raw_bytes = base64.b64decode(template_b64.encode("ascii"), validate=True)
+    payload_sha256 = hashlib.sha256(raw_bytes).hexdigest()
+    now_iso = captured_at.astimezone(UTC).isoformat()
+
+    next_entry: dict[str, Any] = {
+        "credential_kind": credential_kind.value,
+        "slot_no": int(slot_no),
+        "bio_type_code": int(bio_type_code),
+        "major_ver": int(major_ver),
+        "minor_ver": int(minor_ver),
+        "is_duress": bool(is_duress),
+        "byte_size": int(byte_size),
+        "payload_sha256": payload_sha256,
+        "template_b64": template_b64,
+        "captured_by_device_serial": captured_by_device_serial,
+        "captured_at": now_iso,
+        "updated_at": now_iso,
+    }
+    filtered = [
+        item
+        for item in entries
+        if not (
+            str(item.get("credential_kind")) == credential_kind.value
+            and int(item.get("slot_no", 0)) == int(slot_no)
+        )
+    ]
+    filtered.append(next_entry)
+    filtered.sort(
+        key=lambda item: (str(item.get("credential_kind", "")), int(item.get("slot_no", 0)))
+    )
+    visitor_pass.biometrics_encrypted = vault.encrypt_str(
+        json.dumps(filtered, separators=(",", ":")),
+        aad_context=build_visitor_biometric_aad_context(visitor_pass.id),
+    )
+    return filtered
+
+
+def clear_visitor_biometric_entries(
+    vault: CryptoVault,
+    visitor_pass: VisitorPass,
+    *,
+    factor: str = "all",
+) -> list[tuple[BiometricCredentialKind, int]]:
+    """Remove stored visitor templates matching factor ('all', 'face', 'finger')."""
+    kinds = {k.value for k in _resolve_factor_kinds(factor)}
+    entries = load_visitor_biometric_entries(vault, visitor_pass)
+    kept: list[dict[str, Any]] = []
+    cleared_pairs: list[tuple[BiometricCredentialKind, int]] = []
+    for item in entries:
+        raw_kind = str(item.get("credential_kind", ""))
+        slot_no = int(item.get("slot_no", 0))
+        if raw_kind in kinds:
+            cleared_pairs.append((BiometricCredentialKind(raw_kind), slot_no))
+        else:
+            kept.append(item)
+    if not kept:
+        visitor_pass.biometrics_encrypted = None
+    else:
+        visitor_pass.biometrics_encrypted = vault.encrypt_str(
+            json.dumps(kept, separators=(",", ":")),
+            aad_context=build_visitor_biometric_aad_context(visitor_pass.id),
+        )
+    return cleared_pairs
+
+
+def summarize_visitor_biometrics(
+    vault: CryptoVault,
+    visitor_pass: VisitorPass,
+) -> tuple[bool, bool, list[BiometricCredentialSummary]]:
+    """Build safe metadata summaries and enrollment flags for a VisitorPass."""
+    entries = load_visitor_biometric_entries(vault, visitor_pass)
+    summaries: list[BiometricCredentialSummary] = []
+    face_enrolled = False
+    finger_enrolled = False
+    for item in entries:
+        kind = BiometricCredentialKind(str(item["credential_kind"]))
+        if kind in _VISITOR_FACE_KINDS:
+            face_enrolled = True
+        if kind in _VISITOR_FINGER_KINDS:
+            finger_enrolled = True
+        captured_dt = datetime.fromisoformat(str(item["captured_at"]))
+        updated_dt = datetime.fromisoformat(str(item.get("updated_at") or item["captured_at"]))
+        summaries.append(
+            BiometricCredentialSummary(
+                id=visitor_pass.id,
+                identity_id=visitor_pass.id,
+                credential_kind=kind,
+                slot_no=int(item.get("slot_no", 0)),
+                bio_type_code=int(item.get("bio_type_code", 0)),
+                major_ver=int(item.get("major_ver", 0)),
+                minor_ver=int(item.get("minor_ver", 0)),
+                is_duress=bool(item.get("is_duress", False)),
+                byte_size=int(item.get("byte_size", 0)),
+                payload_sha256=str(item.get("payload_sha256", "")),
+                captured_by_device_serial=str(item.get("captured_by_device_serial", "")),
+                captured_at=captured_dt,
+                updated_at=updated_dt,
+            )
+        )
+    return face_enrolled, finger_enrolled, summaries
+
+
+def build_visitor_adms_biometric_raw_commands(
+    vault: CryptoVault,
+    visitor_pass: VisitorPass,
+) -> list[str]:
+    """Return unprefixed ADMS biometric DATA UPDATE commands for a VisitorPass."""
+    if visitor_pass.device_pin is None or visitor_pass.device_pin < 1:
+        return []
+    entries = load_visitor_biometric_entries(vault, visitor_pass)
+    commands: list[str] = []
+    for item in entries:
+        cmd = _format_raw_adms_credential_command(
+            cmd_id=1,
+            device_pin=visitor_pass.device_pin,
+            credential_kind=BiometricCredentialKind(str(item["credential_kind"])),
+            slot_no=int(item.get("slot_no", 0)),
+            major_ver=int(item.get("major_ver", 0)),
+            minor_ver=int(item.get("minor_ver", 0)),
+            is_duress=bool(item.get("is_duress", False)),
+            byte_size=int(item.get("byte_size", 0)),
+            plaintext_b64=str(item["template_b64"]),
+        )
+        if cmd.startswith("C:1:"):
+            cmd = cmd.removeprefix("C:1:")
+        commands.append(cmd)
+    return commands

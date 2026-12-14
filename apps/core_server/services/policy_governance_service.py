@@ -1188,11 +1188,7 @@ class PolicyGovernanceService:
             before_modes = {d.serial_number: d.operational_mode.value for d in devices}
             before_posture = profile_row.posture_level.value
 
-            target_mode = (
-                DeviceOperationalMode.BIDIRECTIONAL_GATE
-                if request.activate
-                else DeviceOperationalMode.DORMANT_STANDBY
-            )
+            target_mode = DeviceOperationalMode.BIDIRECTIONAL_GATE
             target_posture = (
                 GatePostureLevel.LEVEL_1_EMERGENCY_SCRAMBLE
                 if request.activate
@@ -1239,6 +1235,13 @@ class PolicyGovernanceService:
                                 actor=actor,
                                 approver_stamp=approver_stamp,
                             )
+                        )
+                        queued_commands += await self._adms_orchestrator.resync_entire_device(
+                            session,
+                            serial_number=dev.serial_number,
+                            actor=actor,
+                            approver_stamp=approver_stamp,
+                            include_all_active_station_users=False,
                         )
 
             audit_entry = await self._audit_service.record_event(

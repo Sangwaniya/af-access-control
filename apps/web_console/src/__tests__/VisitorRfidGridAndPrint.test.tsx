@@ -147,6 +147,41 @@ describe("VisitorRfidGridAndPrint", () => {
         if (url.includes("/api/v1/visitors/passes") && method === "GET") {
           return new Response(JSON.stringify([]), { status: 200 });
         }
+        if (url.includes("/api/v1/identities")) {
+          const allPeople = [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              display_pass_code: "IAF-31892",
+              service_or_emp_no: "IAF-31892",
+              rank_or_title: "Sqn Ldr",
+              full_name: "Arjun Rao",
+              category: "IAF_SERVING",
+              unit_or_org: "43 Wing",
+              quarter_or_address: "Qtr 14-B",
+              residency_type: "INSIDE_QUARTER",
+              status: "ACTIVE",
+            },
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              display_pass_code: "IAF-44001",
+              service_or_emp_no: "IAF-44001",
+              rank_or_title: "Sgt",
+              full_name: "V. Karthik",
+              category: "IAF_SERVING",
+              unit_or_org: "5 BRD",
+              quarter_or_address: "Billet-4",
+              residency_type: "LIVING_IN_CPL_BELOW",
+              status: "ACTIVE",
+            },
+          ];
+          const lowerUrl = url.toLowerCase();
+          const filtered = lowerUrl.includes("karthik")
+            ? [allPeople[1]]
+            : lowerUrl.includes("arjun")
+              ? [allPeople[0]]
+              : [];
+          return new Response(JSON.stringify(filtered), { status: 200 });
+        }
         if (url.includes("/api/v1/devices")) {
           return new Response(
             JSON.stringify([
@@ -241,12 +276,25 @@ describe("VisitorRfidGridAndPrint", () => {
       screen.getByRole("button", { name: /RFID Card 002/i })
     ).toBeDisabled();
 
-    // Decode offline QR -> shows [Aadhaar Redacted] & populates Visitor Full Name
+    // Open Scan Aadhaar / QR dialog, decode offline QR in RAM, and insert demographics
+    fireEvent.click(screen.getByRole("button", { name: /Scan Aadhaar \/ QR/i }));
+    fireEvent.click(
+      await screen.findByRole("switch", { name: /USB \/ Manual Payload/i })
+    );
     fireEvent.change(
-      screen.getByLabelText(/Offline Govt QR \/ Secure QR Payload/i),
+      screen.getByLabelText(/Manual QR \/ Scanner Payload/i),
       { target: { value: "MOCK-OFFLINE-QR-BYTES" } }
     );
-    fireEvent.click(screen.getByRole("button", { name: /Decode QR in RAM/i }));
+    fireEvent.click(screen.getByRole("button", { name: /Decode Manual QR/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Extracted Offline Demographics/i)
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Use Details \/ Insert/i })
+    );
 
     await waitFor(() => {
       expect(
@@ -270,10 +318,11 @@ describe("VisitorRfidGridAndPrint", () => {
       ).toBeInTheDocument();
     });
 
-    // Fill host without escort -> button remains aria-disabled
-    fireEvent.change(screen.getByLabelText(/^Host Identity UUID/i), {
-      target: { value: "11111111-1111-4111-8111-111111111111" },
-    });
+    // Search & pick host without escort -> button remains aria-disabled
+    const hostSearch = screen.getByLabelText(/Station Host/i);
+    fireEvent.change(hostSearch, { target: { value: "Arjun" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Search" })[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Select" }));
     fireEvent.change(screen.getByLabelText(/Host Quarter or Unit/i), {
       target: { value: "Qtr 14-B" },
     });
@@ -283,11 +332,11 @@ describe("VisitorRfidGridAndPrint", () => {
     });
     expect(issueBtn).toHaveAttribute("aria-disabled", "true");
 
-    // Link Escort & select Red card 161
-    fireEvent.change(
-      screen.getByLabelText(/^Mandatory Authorised Escort Identity UUID/i),
-      { target: { value: "22222222-2222-4222-8222-222222222222" } }
-    );
+    // Search & link Escort & select Red card 161
+    const escortSearch = screen.getByLabelText(/Mandatory Authorised Escort/i);
+    fireEvent.change(escortSearch, { target: { value: "Karthik" } });
+    fireEvent.click(screen.getAllByRole("button", { name: "Search" })[0]!);
+    fireEvent.click(await screen.findByRole("button", { name: "Select" }));
     const tile161 = screen.getByRole("button", { name: /RFID Card 161/i });
     fireEvent.click(tile161);
     expect(tile161).toHaveAttribute("aria-selected", "true");
@@ -430,6 +479,41 @@ describe("VisitorRfidGridAndPrint", () => {
         if (url.includes("/api/v1/visitors/passes") && method === "GET") {
           return new Response(JSON.stringify([]), { status: 200 });
         }
+        if (url.includes("/api/v1/identities")) {
+          const allPeople = [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              display_pass_code: "IAF-31892",
+              service_or_emp_no: "IAF-31892",
+              rank_or_title: "Sqn Ldr",
+              full_name: "Arjun Rao",
+              category: "IAF_SERVING",
+              unit_or_org: "43 Wing",
+              quarter_or_address: "Qtr 14-B",
+              residency_type: "INSIDE_QUARTER",
+              status: "ACTIVE",
+            },
+            {
+              id: "22222222-2222-4222-8222-222222222222",
+              display_pass_code: "IAF-44001",
+              service_or_emp_no: "IAF-44001",
+              rank_or_title: "Sgt",
+              full_name: "V. Karthik",
+              category: "IAF_SERVING",
+              unit_or_org: "5 BRD",
+              quarter_or_address: "Billet-4",
+              residency_type: "LIVING_IN_CPL_BELOW",
+              status: "ACTIVE",
+            },
+          ];
+          const lowerUrl = url.toLowerCase();
+          const filtered = lowerUrl.includes("karthik")
+            ? [allPeople[1]]
+            : lowerUrl.includes("arjun")
+              ? [allPeople[0]]
+              : [];
+          return new Response(JSON.stringify(filtered), { status: 200 });
+        }
         if (url.includes("/api/v1/devices")) {
           return new Response(JSON.stringify([]), { status: 200 });
         }
@@ -454,12 +538,29 @@ describe("VisitorRfidGridAndPrint", () => {
       ).toBeInTheDocument();
     });
 
-    // Decode QR strictly on workstation local endpoint (never calling server /parse-offline-qr)
-    fireEvent.change(
-      screen.getByLabelText(/Offline Govt QR \/ Secure QR Payload/i),
-      { target: { value: "<PrintLetterBarcodeData uid='999988887777' name='Priya Sundaram'/>" } }
+    // Decode QR strictly on workstation local endpoint via Scan Aadhaar / QR dialog
+    fireEvent.click(screen.getByRole("button", { name: /Scan Aadhaar \/ QR/i }));
+    fireEvent.click(
+      await screen.findByRole("switch", { name: /USB \/ Manual Payload/i })
     );
-    fireEvent.click(screen.getByRole("button", { name: /Decode QR in RAM/i }));
+    fireEvent.change(
+      screen.getByLabelText(/Manual QR \/ Scanner Payload/i),
+      {
+        target: {
+          value: "<PrintLetterBarcodeData uid='999988887777' name='Priya Sundaram'/>",
+        },
+      }
+    );
+    fireEvent.click(screen.getByRole("button", { name: /Decode Manual QR/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(/Extracted Offline Demographics/i)
+      ).toBeInTheDocument();
+    });
+    fireEvent.click(
+      screen.getByRole("button", { name: /Use Details \/ Insert/i })
+    );
 
     await waitFor(() => {
       expect(

@@ -1095,6 +1095,18 @@ export function EntityInspectorDrawer({
                                 variant="blue"
                                 label={VISITOR_STATUS_LABELS[vp.status]}
                               />
+                              {vp.is_still_not_out && (
+                                <Badge variant="red" label="Still Not Out" />
+                              )}
+                              {vp.biometric_verified_in && (
+                                <Badge variant="green" label="Bio Verified IN" />
+                              )}
+                              {vp.device_pin && (
+                                <Badge
+                                  variant="neutral"
+                                  label={`PIN #${vp.device_pin}`}
+                                />
+                              )}
                               <Badge
                                 variant="neutral"
                                 label={
@@ -1223,7 +1235,8 @@ export function EntityInspectorDrawer({
                             onClick={() => window.print()}
                           />
                           {(vp.status === "CHECKED_IN_ACTIVE" ||
-                            vp.status === "OVERSTAY_ALERT") &&
+                            vp.status === "OVERSTAY_ALERT" ||
+                            Boolean(vp.is_still_not_out)) &&
                             canCheckoutVisitor && (
                               <Button
                                 size="sm"

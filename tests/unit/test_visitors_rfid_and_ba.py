@@ -7,7 +7,7 @@ import hashlib
 import json
 import zlib
 from collections.abc import AsyncIterator, Callable
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -880,3 +880,214 @@ async def test_breathalyzer_ba_check_auto_lock_and_audit_chain(
     chain_resp = await client.get("/api/v1/audit/verify-chain", headers=sharma_hdrs)
     assert chain_resp.status_code == 200
     assert chain_resp.json()["valid"] is True
+
+
+async def test_visitor_approval_log_fix_frt_bio_capture_and_still_not_out_checkout(
+    visitor_env: tuple[httpx.AsyncClient, InfraManager, CryptoVault],
+) -> None:
+    """Verify non-RFID approval log, FRT bio capture, & expired Still Not Out checkout."""
+    from core_server.models.adms_queue import DeviceCommandQueue
+    from shared_contracts.enums import AdmsCommandVerb, DeviceOperationalMode, LaneType
+
+    client, infra, _ = visitor_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    sharma_hdrs = await _login(client, "28491-F", "Sharma!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    async with infra.session_factory() as session:
+        existing_serials = set((await session.scalars(select(DeviceRecord.serial_number))).all())
+        if "ESSL-SULUR-001" not in existing_serials:
+            session.add(
+                DeviceRecord(
+                    serial_number="ESSL-SULUR-001",
+                    mac_address="02:43:53:00:02:01",
+                    display_name="Pass Desk 01",
+                    gate_id="PASS_SECTION",
+                    lane_type=LaneType.PEDESTRIAN,
+                    operational_mode=DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+                    last_known_ip="10.43.2.1",
+                    is_enabled=True,
+                )
+            )
+        if "ESSL-SULUR-003" not in existing_serials:
+            session.add(
+                DeviceRecord(
+                    serial_number="ESSL-SULUR-003",
+                    mac_address="02:43:53:00:02:03",
+                    display_name="Main Gate FRT",
+                    gate_id="G2_MAIN",
+                    lane_type=LaneType.FOUR_WHEELER,
+                    operational_mode=DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                    last_known_ip="10.43.2.3",
+                    is_enabled=True,
+                )
+            )
+        await session.commit()
+
+    host = await _enroll_identity(
+        client,
+        sharma_hdrs,
+        sharma_hdrs,
+        {
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "99011-H",
+            "rank_or_title": "Sqn Ldr",
+            "full_name": "Host Officer Bio",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "quarter_or_address": "Qtr 99-A",
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+
+    # Issue paper visitor pass (no RFID) under FINGERPRINT approver ticket
+    r_mint = await client.post(
+        "/api/v1/auth/approver-tickets",
+        headers=sharma_hdrs,
+        json={
+            "device_serial": "ESSL-SULUR-001",
+            "verify_method": VerificationMethod.FINGERPRINT.value,
+            "action": APPROVER_ACTION_PASS,
+        },
+    )
+    assert r_mint.status_code == 200
+    t_vis = str(r_mint.json()["ticket"])
+    r_vis = await client.post(
+        "/api/v1/visitors/passes",
+        headers={**sharma_hdrs, "X-Approver-Biometric-Ticket": t_vis},
+        json={
+            "visitor_full_name": "Sunita Devi",
+            "visitor_phone": "9988776655",
+            "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
+            "granular_subzones": ["COM"],
+            "host_identity_id": host["id"],
+            "host_quarter_or_unit": "Qtr 99-A",
+            "purpose_of_visit": "Family Visit",
+            "checked_in_gate_id": "G2_MAIN",
+        },
+    )
+    assert r_vis.status_code == 201, r_vis.text
+    vis = r_vis.json()
+    assert vis["device_pin"] is not None and vis["device_pin"] >= 100001
+    assert vis["biometric_verified_in"] is False
+
+    # Bug fix check: logs MUST show APPROVER_BIOMETRIC_STAMP, NOT ACCEPTED_IN!
+    logs = (
+        await client.get(
+            "/api/v1/command/reports/search",
+            headers=admin_hdrs,
+            params={"name": "Sunita Devi"},
+        )
+    ).json()
+    assert len(logs) >= 1
+    assert all(row["decision"] != "ACCEPTED_IN" for row in logs)
+    assert logs[0]["decision"] == "APPROVER_BIOMETRIC_STAMP"
+
+    # Trigger remote FRT Face enrollment for Visitor
+    trig = await client.post(
+        "/api/v1/adms/devices/ESSL-SULUR-001/trigger-enroll",
+        headers=sharma_hdrs,
+        json={"visitor_pass_id": vis["id"], "bio_type": 9, "slot_no": 0, "overwrite": True},
+    )
+    assert trig.status_code == 200, trig.text
+    assert trig.json()["visitor_pass_id"] == vis["id"]
+
+    # Pass Desk uploads BIOPHOTO for Visitor PIN
+    sample_b64 = base64.b64encode(b"\xff\xd8\xff\xe0FAKEJPEGDATA").decode("ascii")
+    r_bio = await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-SULUR-001", "table": "BIOPHOTO"},
+        content=f"BIOPHOTO PIN={vis['device_pin']}\tType=9\tSize=16\tContent={sample_b64}",
+    )
+    assert r_bio.status_code == 200
+
+    # Visitor now has face bio, verified IN, photo saved, and ACCEPTED_IN logged!
+    vis_after_bio = (
+        await client.get(f"/api/v1/visitors/passes/{vis['id']}", headers=admin_hdrs)
+    ).json()
+    assert vis_after_bio["biometric_face_enrolled"] is True
+    assert vis_after_bio["biometric_verified_in"] is True
+    assert vis_after_bio["has_visitor_photo"] is True
+    r_photo = await client.get(f"/api/v1/visitors/passes/{vis['id']}/photo", headers=admin_hdrs)
+    assert r_photo.status_code == 200
+    assert b"FAKEJPEGDATA" in r_photo.content
+
+    logs_after = (
+        await client.get(
+            "/api/v1/command/reports/search",
+            headers=admin_hdrs,
+            params={"name": "Sunita Devi"},
+        )
+    ).json()
+    assert any(
+        row["decision"] == "ACCEPTED_IN" and row["verify_method"] == "FACE" for row in logs_after
+    )
+
+    poll = (
+        await client.get(
+            "/api/v1/adms/devices/ESSL-SULUR-001/enroll-status",
+            headers=sharma_hdrs,
+            params={"visitor_pass_id": vis["id"]},
+        )
+    ).json()
+    assert poll["subject_kind"] == "VISITOR"
+    assert poll["face_enrolled"] is True
+
+    # Verify G2_MAIN queued USERINFO_UPSERT & BIOPHOTO_UPSERT for Visitor PIN
+    async with infra.session_factory() as session:
+        q_g2 = (
+            await session.scalars(
+                select(DeviceCommandQueue).where(
+                    DeviceCommandQueue.device_serial == "ESSL-SULUR-003",
+                    DeviceCommandQueue.command_verb.in_(
+                        [AdmsCommandVerb.USERINFO_UPSERT, AdmsCommandVerb.BIOPHOTO_UPSERT]
+                    ),
+                )
+            )
+        ).all()
+        assert len(q_g2) >= 2
+
+        # Expire pass back in time without checking out
+        vp_row = (
+            await session.execute(select(VisitorPass).where(VisitorPass.id == UUID(vis["id"])))
+        ).scalar_one()
+        vp_row.valid_from = datetime.now(UTC) - timedelta(hours=6)
+        vp_row.valid_until = datetime.now(UTC) - timedelta(hours=2)
+        await session.commit()
+
+    # Daily reset expires pass, queues DELETE USERINFO for Visitor PIN, and flags Still Not Out
+    r_reset = await client.post("/api/v1/visitors/rfid-cards/daily-reset", headers=admin_hdrs)
+    assert r_reset.status_code == 200
+    assert r_reset.json()["expired_passes_closed"] >= 1
+
+    vis_exp = (await client.get(f"/api/v1/visitors/passes/{vis['id']}", headers=admin_hdrs)).json()
+    assert vis_exp["status"] == VisitorPassStatus.EXPIRED.value
+    assert vis_exp["is_still_not_out"] is True
+
+    inside_list = (
+        await client.get("/api/v1/command/entered-not-exited", headers=admin_hdrs)
+    ).json()
+    assert any(
+        row["identifier_code"] == vis["pass_number"] and row["is_still_not_out"] is True
+        for row in inside_list
+    )
+
+    # Clear biometric credentials cleanly + manual checkout works even on EXPIRED un-exited pass
+    r_clr = await client.delete(
+        f"/api/v1/biometrics/visitors/{vis['id']}/credentials",
+        headers=sharma_hdrs,
+        params={"factor": "face"},
+    )
+    assert r_clr.status_code == 200
+    assert r_clr.json()["cleared_count"] == 1
+
+    r_out = await client.post(
+        f"/api/v1/visitors/passes/{vis['id']}/checkout",
+        headers=admin_hdrs,
+        json={"checked_out_gate_id": "G2_MAIN"},
+    )
+    assert r_out.status_code == 200, r_out.text
+    assert r_out.json()["status"] == VisitorPassStatus.CHECKED_OUT_CLOSED.value
+    assert r_out.json()["is_still_not_out"] is False
