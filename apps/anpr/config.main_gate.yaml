@@ -1,0 +1,86 @@
+"""Main Gate two-camera (Entry IN + Exit OUT) deployment template for AF-Station Sulur ANPR."""
+
+power_mode: adaptive
+
+camera:
+  source: null
+  camera_id: G2_CAM_ENTRY
+  label: "MAIN GATE ENTRY (IN)"
+  gate_id: G2_MAIN
+  direction: IN
+  lane_type: FOUR_WHEELER
+
+cameras:
+  - camera_id: G2_CAM_ENTRY
+    label: "MAIN GATE ENTRY (IN)"
+    gate_id: G2_MAIN
+    direction: IN
+    lane_type: FOUR_WHEELER
+    enabled: true
+    source: rtsp://admin:password@192.168.1.101:554/Streaming/Channels/101
+    substream_source: rtsp://admin:password@192.168.1.101:554/Streaming/Channels/102
+    rtsp_transport: tcp
+  - camera_id: G2_CAM_EXIT
+    label: "MAIN GATE EXIT (OUT)"
+    gate_id: G2_MAIN
+    direction: OUT
+    lane_type: FOUR_WHEELER
+    enabled: true
+    source: rtsp://admin:password@192.168.1.102:554/Streaming/Channels/101
+    substream_source: rtsp://admin:password@192.168.1.102:554/Streaming/Channels/102
+    rtsp_transport: tcp
+
+models:
+  cache_dir: ./models_cache
+  allow_download_on_start: false
+  detector_model: yolo-v9-s-608-license-plate-end2end
+  ocr_model: cct-s-v2-global-model
+  device: auto
+
+voter:
+  min_votes: 3
+  min_votes_on_track_end: 2
+  min_avg_confidence: 0.75
+  cooldown_seconds: 90.0
+
+adaptive:
+  idle_fps: 6.0
+  min_motion_area_pct: 1.2
+  wake_confirm_frames: 2
+  hangover_sec: 5.0
+  probe_interval_sec: 20.0
+  probe_on_startup: true
+  idle_decode_mode: auto
+
+display:
+  enabled: true
+  host: 0.0.0.0
+  port: 8790
+  event_hold_sec: 90.0
+  queue_policy: replace
+  defence_policy: show
+  remote_enabled: true
+  theme: iaf
+  stream_fps: 15.0
+  stream_overlay: true
+
+vehicle_lookup:
+  enabled: true
+  mode: anpr_event
+  base_url: http://127.0.0.1:8080/api/v1/vehicles
+  event_url: http://127.0.0.1:8080/api/v1/vehicles/edge/anpr-event
+  gate_id: G2_MAIN
+  direction: AUTO
+  save_only_if_valid: true
+  presence_cache_sec: 90.0
+  display_refresh_interval_sec: 3.0
+  timeout_sec: 1.5
+  cache_ttl_sec: 10.0
+
+sinks:
+  jsonl:
+    enabled: true
+  sqlite:
+    enabled: true
+  stdout:
+    enabled: true

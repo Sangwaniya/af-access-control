@@ -103,6 +103,15 @@ class EdgeAnprAdapter:
 
         decision, outbox_item = await self._evaluator.process_anpr_scan_with_outbox(payload=payload)
         self._recent_plate_cache[dedup_key] = (now_utc, decision)
+        if outbox_item is None:
+            mode = await self._upstream_bridge.current_operating_mode()
+            return EdgeAnprIngestResponse(
+                decision=decision,
+                deduplicated=False,
+                upstream_synced=False,
+                outbox_queued=False,
+                operating_mode=mode,
+            )
         dispatch = await self._upstream_bridge.dispatch_event(outbox_item, already_enqueued=True)
         return EdgeAnprIngestResponse(
             decision=decision,

@@ -14,3 +14,10 @@ SUBSYSTEM=="usb", ATTRS{idVendor}=="05c6", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AU
 SUBSYSTEM=="usb", ATTRS{idVendor}=="18d1", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0", ENV{ID_MTP_DEVICE}="", ENV{MTP_NO_PROBE}="1", ENV{GPHOTO2_DRIVER}="", ENV{ID_GPHOTO2}=""
 SUBSYSTEM=="block", ATTRS{idVendor}=="05c6", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
 SUBSYSTEM=="block", ATTRS{idVendor}=="18d1", ENV{UDISKS_IGNORE}="1", ENV{UDISKS_AUTO}="0"
+
+# USB Printers, IPP-over-USB / eSCL Multifunction Scanners & SANE Devices
+SUBSYSTEM=="usb", ENV{DEVTYPE}=="usb_device", ATTRS{bInterfaceClass}=="07", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="07", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{bInterfaceClass}=="06", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ENV{libsane_matched}=="yes", MODE="0660", GROUP="plugdev", TAG+="uaccess"
+SUBSYSTEM=="usb", ATTRS{idVendor}=="03f0", ATTRS{bInterfaceClass}=="ff", MODE="0660", GROUP="plugdev", TAG+="uaccess"

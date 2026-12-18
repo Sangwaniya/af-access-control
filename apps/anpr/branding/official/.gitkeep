@@ -1,0 +1,3 @@
+# Place official unit/PRO/IAF-supplied insignia files here.
+# Only files in this directory with official: true in assets.lock.json
+# are permitted when branding.require_official is true (production default).

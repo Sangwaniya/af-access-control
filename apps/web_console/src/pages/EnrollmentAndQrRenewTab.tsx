@@ -36,6 +36,7 @@ import {
   apiRequest,
   createStationUnit,
   formatValidityWindow24h,
+  listSponsorTypes,
   listStationUnits,
 } from "../api/client";
 import { Time24Input } from "../components/Time24Input";
@@ -58,6 +59,7 @@ import {
   type SponsorType,
   type StationCategory,
   type StationPolicyPayload,
+  type StationSponsorTypeResponse,
   type StationUnitResponse,
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
@@ -369,12 +371,14 @@ export function EnrollmentAndQrRenewTab({
   const [batchNewValidUntil, setBatchNewValidUntil] = useState<string>(() => addDaysIso(180));
   const [batchNewValidUntilTime, setBatchNewValidUntilTime] = useState<string>("23:59");
 
+  const [dirSearchQuery, setDirSearchQuery] = useState("");
   const [dirNameQuery, setDirNameQuery] = useState("");
   const [dirPassQuery, setDirPassQuery] = useState("");
   const [dirCatFilter, setDirCatFilter] = useState<string>("");
   const [dirSortBy, setDirSortBy] = useState<IdentitySortBy>("recent_added");
   const [directoryRows, setDirectoryRows] = useState<IdentityDetailResponse[]>([]);
   const [dirLoading, setDirLoading] = useState(false);
+  const [sponsorTypes, setSponsorTypes] = useState<StationSponsorTypeResponse[]>([]);
 
   const [bioAction, setBioAction] = useState<PendingBioAction | null>(null);
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
@@ -465,17 +469,21 @@ export function EnrollmentAndQrRenewTab({
 
   const loadReferenceData = useCallback(async () => {
     try {
-      const [wins, devs, units] = await Promise.all([
+      const [wins, devs, units, sponsorRows] = await Promise.all([
         apiRequest<GateAccessWindowResponse[]>("/api/v1/access-windows", { token }).catch(
           () => []
         ),
         apiRequest<DeviceResponse[]>("/api/v1/devices", { token }).catch(() => []),
         listStationUnits(token).catch(() => []),
+        listSponsorTypes(true, token).catch(() => []),
       ]);
       setWindows(wins);
       setDevices(devs);
       if (Array.isArray(units)) {
         setStationUnits(units);
+      }
+      if (Array.isArray(sponsorRows)) {
+        setSponsorTypes(sponsorRows);
       }
       const firstDesk =
         devs.find(
@@ -504,6 +512,7 @@ export function EnrollmentAndQrRenewTab({
       const rows = await apiRequest<IdentityDetailResponse[]>("/api/v1/identities", {
         token,
         params: {
+          search_text: dirSearchQuery.trim() || undefined,
           full_name: dirNameQuery.trim() || undefined,
           display_pass_code: dirPassQuery.trim().toUpperCase() || undefined,
           category: dirCatFilter || undefined,
@@ -517,7 +526,7 @@ export function EnrollmentAndQrRenewTab({
     } finally {
       setDirLoading(false);
     }
-  }, [token, dirNameQuery, dirPassQuery, dirCatFilter, dirSortBy]);
+  }, [token, dirSearchQuery, dirNameQuery, dirPassQuery, dirCatFilter, dirSortBy]);
 
   useEffect(() => {
     void loadReferenceData();
@@ -1449,12 +1458,25 @@ export function EnrollmentAndQrRenewTab({
                               )}
                               value={sponsorType}
                               onChange={(v) => setSponsorType(v as SponsorType)}
-                              options={(
-                                Object.keys(SPONSOR_TYPE_LABELS) as SponsorType[]
-                              ).map((st) => ({
-                                label: SPONSOR_TYPE_LABELS[st],
-                                value: st,
-                              }))}
+                              options={
+                                sponsorTypes.length > 0
+                                  ? sponsorTypes.map((st) => ({
+                                      label: st.display_name,
+                                      value: st.sponsor_code,
+                                    }))
+                                  : [
+                                      ...(
+                                        Object.keys(SPONSOR_TYPE_LABELS) as SponsorType[]
+                                      ).map((st) => ({
+                                        label: SPONSOR_TYPE_LABELS[st],
+                                        value: st,
+                                      })),
+                                      {
+                                        label: "Other / Custom Classification",
+                                        value: "OTHER",
+                                      },
+                                    ]
+                              }
                             />
                           )}
                           {isBuiltinFieldVisible(activeSchema, "relationship_label", true) && (
@@ -2943,7 +2965,14 @@ export function EnrollmentAndQrRenewTab({
         <Card padding={4}>
           <VStack gap={3}>
             <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
-              <Grid columns={{ minWidth: 195, max: 4 }} gap={2}>
+              <Grid columns={{ minWidth: 185, max: 5 }} gap={2}>
+                <TextInput
+                  label="Quick Search (Service No / Name / Pass / Phone)"
+                  value={dirSearchQuery}
+                  onChange={setDirSearchQuery}
+                  placeholder="e.g., 941320 or name..."
+                  hasClear
+                />
                 <TextInput
                   label="Search Full Name"
                   value={dirNameQuery}

@@ -182,7 +182,7 @@ public final class FloatingBaOverlayService extends Service {
     private String gateId = "G2_MAIN";
     private String workstationCode = "WKS-GATE";
     private String punchDirection = "IN";
-    private int disconnectGraceSec = 60;
+    private int disconnectGraceSec = 300;
     private long disconnectedAtMs = 0L;
     private volatile boolean bridgeOnline = true;
     private volatile boolean reSyncArmedInFlight = false;
@@ -403,7 +403,7 @@ public final class FloatingBaOverlayService extends Service {
             }
         }
         if (intent.hasExtra("disconnect_grace_sec")) {
-            disconnectGraceSec = Math.max(0, Math.min(3600, intent.getIntExtra("disconnect_grace_sec", 60)));
+            disconnectGraceSec = Math.max(0, Math.min(3600, intent.getIntExtra("disconnect_grace_sec", 300)));
         }
         if (intent.hasExtra("roster_count")) {
             int cnt = intent.getIntExtra("roster_count", 0);
@@ -1590,7 +1590,7 @@ public final class FloatingBaOverlayService extends Service {
             punchDirection = d.toUpperCase();
         }
         if (obj.has("disconnect_grace_sec")) {
-            disconnectGraceSec = Math.max(0, Math.min(3600, obj.optInt("disconnect_grace_sec", 60)));
+            disconnectGraceSec = Math.max(0, Math.min(3600, obj.optInt("disconnect_grace_sec", 300)));
         }
         knownTotalCount = obj.optInt("total_count", 0);
         JSONObject armed = obj.optJSONObject("armed_session");

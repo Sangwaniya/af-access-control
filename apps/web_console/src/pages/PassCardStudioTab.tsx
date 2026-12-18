@@ -35,10 +35,12 @@ import type {
   PassCardLayoutConfig,
   PassCardTemplateResponse,
 } from "../api/types";
+import { DirectPrintActions } from "../components/DirectPrintActions";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import { IdBadgeIcon, PrinterIcon } from "../components/Icons";
 import { humanCategoryLabel } from "../utils/humanLabels";
 import {
+  combineDataUrlsToA4PngBase64,
   renderPassCardCanvas,
   SAMPLE_PASS_CARD_DATA,
 } from "../utils/passCardRenderer";
@@ -919,17 +921,19 @@ export function PassCardStudioTab({ me, token }: PassCardStudioTabProps) {
           }
           footer={
             <LayoutFooter hasDivider>
-              <HStack hAlign="between" width="100%">
+              <HStack hAlign="between" width="100%" vAlign="center" wrap="wrap" gap={2}>
                 <Button
                   variant="ghost"
                   label="Close"
                   onClick={() => setA4PreviewOpen(false)}
                 />
-                <Button
-                  variant="primary"
-                  icon={<PrinterIcon width={14} height={14} />}
-                  label="Print A4 Sheet"
-                  onClick={() => window.print()}
+                <DirectPrintActions
+                  token={token}
+                  jobTitle={`PassStudio-${selectedKey || "A4Sheet"}`}
+                  browserPrintLabel="Print A4 Sheet"
+                  renderPngBase64={async () =>
+                    await combineDataUrlsToA4PngBase64([a4FrontUrl, a4BackUrl])
+                  }
                 />
               </HStack>
             </LayoutFooter>

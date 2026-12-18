@@ -1,0 +1,327 @@
+@font-face {
+  font-family: "Barlow Condensed";
+  src: url("/static/fonts/BarlowCondensed-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Sans";
+  src: url("/static/fonts/IBMPlexSans-Regular.ttf") format("truetype");
+  font-weight: 400 700;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("/static/fonts/IBMPlexMono-Regular.ttf") format("truetype");
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: "IBM Plex Mono";
+  src: url("/static/fonts/IBMPlexMono-SemiBold.ttf") format("truetype");
+  font-weight: 600;
+  font-display: swap;
+}
+@font-face {
+  font-family: "Noto Sans Devanagari";
+  src: url("/static/fonts/NotoSansDevanagari-Bold.ttf") format("truetype");
+  font-weight: 700;
+  font-display: swap;
+}
+
+:root,
+[data-theme="default"] {
+  --bg: #0b0f17;
+  --surface: #101724;
+  --panel: #141b29;
+  --header-bg: #141b29;
+  --header-fg: #f3f6fc;
+  --tile-bg: #f8fafc;
+  --accent: #2563eb;
+  --steel: #64748b;
+  --text: #f3f6fc;
+  --muted: #94a3b8;
+  --gold: #eab308;
+  --saffron: transparent;
+  --india-green: transparent;
+  --border: #253047;
+  --plate-bg: #f8fafc;
+  --plate-fg: #0f172a;
+  --plate-border: #1e293b;
+
+  --status-allowed-bg: #16a34a;
+  --status-allowed-fg: #ffffff;
+  --status-blocked-bg: #dc2626;
+  --status-blocked-fg: #ffffff;
+  --status-unknown-bg: #d97706;
+  --status-unknown-fg: #111827;
+  --status-degraded-bg: #dc2626;
+  --status-degraded-fg: #ffffff;
+
+  --font-display: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-body: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Menlo, monospace;
+  --font-devanagari: sans-serif;
+  --motion-duration: 240ms;
+}
+
+[data-theme="iaf"],
+[data-theme="light"] {
+  --bg: #f8fafc;
+  --surface: #ebf4ff;
+  --panel: #ffffff;
+  --navy: #0a2240;
+  --header-bg: #ffffff;
+  --header-fg: #0a2240;
+  --tile-bg: #ffffff;
+  --accent: #2b6cb0;
+  --cta: #d97706;
+  --steel: #2b6cb0;
+  --pale-sky: #ebf4ff;
+  --text: #0f172a;
+  --muted: #475569;
+  --gold: #d4af37;
+  --saffron: #d97706;
+  --india-green: #15803d;
+  --border: #cbd5e1;
+  --plate-bg: #ffffff;
+  --plate-fg: #0f172a;
+  --plate-border: #0a2240;
+
+  /* WCAG 2.1 AA semantic status tokens */
+  --status-allowed-bg: #15803d;
+  --status-allowed-fg: #ffffff;
+  --status-blocked-bg: #b91c1c;
+  --status-blocked-fg: #ffffff;
+  --status-unknown-bg: #fff4d6;
+  --status-unknown-fg: #7a4b00;
+  --status-neutral-bg: #475569;
+  --status-neutral-fg: #ffffff;
+  --status-degraded-bg: #5b21b6;
+  --status-degraded-fg: #ffffff;
+
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-body: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-devanagari: "Noto Sans Devanagari", sans-serif;
+  --motion-duration: 260ms;
+  --ease-iaf: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 220ms;
+  --dur-med: 340ms;
+  --dur-slow: 520ms;
+}
+
+[data-theme="dark"] {
+  --bg: #0a1a33;
+  --surface: #0f2446;
+  --panel: #132c52;
+  --header-bg: #5d8aa8;
+  --header-fg: #0a1a33;
+  --tile-bg: #f4f1ea;
+  --accent: #00308f;
+  --steel: #5d8aa8;
+  --pale-sky: #132c52;
+  --text: #f4f1ea;
+  --muted: #b6c7d8;
+  --gold: #d4af37;
+  --saffron: #ff9933;
+  --india-green: #138808;
+  --border: #294c7a;
+  --plate-bg: #f4f1ea;
+  --plate-fg: #0a1a33;
+  --plate-border: #d4af37;
+
+  --status-allowed-bg: #146c43;
+  --status-allowed-fg: #f4f1ea;
+  --status-blocked-bg: #b91c1c;
+  --status-blocked-fg: #f4f1ea;
+  --status-unknown-bg: #9a4206;
+  --status-unknown-fg: #f4f1ea;
+  --status-neutral-bg: #46577a;
+  --status-neutral-fg: #f4f1ea;
+  --status-degraded-bg: #6b2d8a;
+  --status-degraded-fg: #f4f1ea;
+
+  --font-display: "Barlow Condensed", "Arial Narrow", sans-serif;
+  --font-body: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  --font-devanagari: "Noto Sans Devanagari", sans-serif;
+  --motion-duration: 260ms;
+  --ease-iaf: cubic-bezier(0.22, 1, 0.36, 1);
+  --dur-fast: 220ms;
+  --dur-med: 340ms;
+  --dur-slow: 520ms;
+}
+
+[data-motion="off"] {
+  --motion-duration: 0ms;
+  --dur-fast: 0ms;
+  --dur-med: 0ms;
+  --dur-slow: 0ms;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --motion-duration: 0ms;
+    --dur-fast: 0ms;
+    --dur-med: 0ms;
+    --dur-slow: 0ms;
+  }
+}
+
+.btn, .nav-btn, .chip {
+  min-height: 44px;
+  transition: transform var(--dur-fast) var(--ease-iaf), background-color var(--dur-fast) var(--ease-iaf), border-color var(--dur-fast) var(--ease-iaf);
+}
+.btn:active, .nav-btn:active, .chip:active {
+  transform: scale(0.98);
+}
+.tilt-card {
+  transition: transform var(--dur-med) var(--ease-iaf), box-shadow var(--dur-med) var(--ease-iaf);
+}
+.tilt-card:hover {
+  transform: perspective(900px) rotateX(2deg) rotateY(-3deg);
+}
+.card-flip-in {
+  animation: cardFlipIn var(--dur-med) var(--ease-iaf) both;
+}
+@keyframes cardFlipIn {
+  from { opacity: 0; transform: perspective(900px) rotateX(-8deg) translateY(10px); }
+  to { opacity: 1; transform: perspective(900px) rotateX(0deg) translateY(0); }
+}
+.stagger-item {
+  animation: staggerIn var(--dur-med) var(--ease-iaf) both;
+}
+@keyframes staggerIn {
+  from { opacity: 0; transform: translateY(8px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+.badge-pulse {
+  animation: badgePulse var(--dur-slow) var(--ease-iaf);
+}
+@keyframes badgePulse {
+  0% { transform: scale(0.94); }
+  50% { transform: scale(1.04); }
+  100% { transform: scale(1); }
+}
+.skeleton-shimmer {
+  background: linear-gradient(90deg, var(--surface) 25%, var(--panel) 50%, var(--surface) 75%);
+  background-size: 200% 100%;
+  animation: shimmer 1.4s infinite;
+}
+@keyframes shimmer {
+  0% { background-position: 200% 0; }
+  100% { background-position: -200% 0; }
+}
+.tricolour-wipe {
+  animation: tricolourWipe 600ms var(--ease-iaf) both;
+}
+@keyframes tricolourWipe {
+  from { transform: scaleX(0); transform-origin: left; }
+  to { transform: scaleX(1); transform-origin: left; }
+}
+
+.tricolour-rule {
+  height: 2px;
+  width: 100%;
+  display: none;
+}
+[data-theme="iaf"] .tricolour-rule {
+  display: block;
+  background: linear-gradient(90deg, var(--saffron) 0 33.3%, var(--text) 33.3% 66.6%, var(--india-green) 66.6% 100%);
+}
+
+.hud-frame {
+  position: relative;
+}
+[data-theme="iaf"] .hud-frame::before,
+[data-theme="iaf"] .hud-frame::after {
+  content: "";
+  position: absolute;
+  width: 14px;
+  height: 14px;
+  pointer-events: none;
+  border-color: var(--steel);
+  border-style: solid;
+}
+[data-theme="iaf"] .hud-frame::before {
+  top: 6px;
+  left: 6px;
+  border-width: 2px 0 0 2px;
+}
+[data-theme="iaf"] .hud-frame::after {
+  bottom: 6px;
+  right: 6px;
+  border-width: 0 2px 2px 0;
+}
+
+.logo-slot {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 48px;
+  min-height: 48px;
+  padding: 6px;
+}
+.insignia-tile {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--tile-bg);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 8px 12px;
+}
+.insignia-img {
+  display: block;
+  width: auto;
+  height: auto;
+  object-fit: contain;
+  transform: none !important;
+  filter: none !important;
+  opacity: 1 !important;
+  mix-blend-mode: normal !important;
+  box-shadow: none !important;
+  border-radius: 0 !important;
+}
+.insignia-crest {
+  height: 48px;
+  min-height: 48px;
+}
+.insignia-roundel {
+  height: 48px;
+  min-height: 48px;
+}
+.insignia-ensign {
+  height: 56px;
+  min-height: 48px;
+}
+.dev-asset-tag {
+  position: absolute;
+  top: 2px;
+  right: 2px;
+  background: #0a1a33;
+  color: #f4f1ea;
+  border: 1px solid #d4af37;
+  border-radius: 3px;
+  padding: 1px 4px;
+  font-family: var(--font-mono);
+  font-size: 0.58rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.1;
+  pointer-events: none;
+}
+.logo-placeholder {
+  border: 1px dashed var(--steel);
+  border-radius: 6px;
+  padding: 6px 10px;
+  background: var(--tile-bg);
+  font-family: var(--font-mono);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: #0a1a33;
+  letter-spacing: 0.05em;
+}

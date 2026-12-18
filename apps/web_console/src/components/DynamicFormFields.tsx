@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState } from "react";
 import { Badge } from "@astryxdesign/core/Badge";
-import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Card } from "@astryxdesign/core/Card";
 import { DateInput } from "@astryxdesign/core/DateInput";
@@ -12,7 +11,9 @@ import { FileInput } from "@astryxdesign/core/FileInput";
 import { Grid } from "@astryxdesign/core/Grid";
 import { Heading } from "@astryxdesign/core/Heading";
 import { HStack } from "@astryxdesign/core/HStack";
+import { IconButton } from "@astryxdesign/core/IconButton";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
+import { Popover } from "@astryxdesign/core/Popover";
 import { Selector } from "@astryxdesign/core/Selector";
 import { Switch } from "@astryxdesign/core/Switch";
 import { Text } from "@astryxdesign/core/Text";
@@ -23,19 +24,27 @@ import { apiRequest } from "../api/client";
 import type {
   FormAttachmentSummaryResponse,
   FormFieldConfig,
+  FormFieldInputType,
   FormTargetScope,
   FormTemplateSchemaPayload,
 } from "../api/types";
 import {
+  DB_ENUM_LOCKED_DROPDOWN_KEYS,
+  FIELD_TYPE_OPTIONS,
   getBuiltinFieldConfig,
   getOrderedSections,
   getVisibleFieldsBySection,
   readFileAsBase64,
+  STRUCTURAL_BUILTIN_FIELD_KEYS,
   validateCustomFieldEntry,
 } from "../utils/formTemplates";
 import { toIsoDateString, toIsoTimeString } from "../utils/humanLabels";
+import {
+  base64ToDataUrl,
+  useEdgeScannerPrinter,
+} from "../hooks/useEdgeScannerPrinter";
 import { formatOperatorError } from "./FeedbackBanner";
-import { CameraIcon, TrashIcon } from "./Icons";
+import { CameraIcon, InfoIcon, PlusIcon, ScannerIcon, TrashIcon } from "./Icons";
 
 const ACCEPTED_MEDIA_TYPES = new Set([
   "application/pdf",
@@ -265,6 +274,14 @@ export function DynamicFieldControl({
   const [cameraOpen, setCameraOpen] = useState(false);
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const isMediaField =
+    field.field_type === "FILE_UPLOAD" || field.field_type === "CAMERA_CAPTURE";
+  const {
+    hasReadyScanner,
+    scanners,
+    scanningFromPrinter,
+    scanFromPrinter,
+  } = useEdgeScannerPrinter(token, isMediaField && !isPreviewOnly);
 
   useEffect(() => {
     return () => {
@@ -405,6 +422,30 @@ export function DynamicFieldControl({
     });
   }
 
+  async function handleScanViaUsbPrinter(
+    captureSource: "FILE_UPLOAD" | "CAMERA_CAPTURE"
+  ) {
+    setMediaError(null);
+    try {
+      const scan = await scanFromPrinter({
+        dpi: 200,
+        color_mode: "COLOR",
+        output_format: "JPEG",
+      });
+      await uploadEncryptedAttachment({
+        filename: scan.filename,
+        mimeType: scan.mime_type,
+        b64: scan.content_b64,
+        dataUrl: base64ToDataUrl(scan.content_b64, scan.mime_type),
+        captureSource,
+      });
+    } catch (err) {
+      setMediaError(
+        formatOperatorError(err, "Unable to scan from workstation USB printer")
+      );
+    }
+  }
+
   const validationErr =
     field.source === "CUSTOM" ? validateCustomFieldEntry(field, value) : null;
   const activeErr = mediaError ?? (value !== undefined && value !== "" ? validationErr : null);
@@ -523,11 +564,28 @@ export function DynamicFieldControl({
           maxSize={5_242_880}
           value={selectedFile}
           onChange={(files) => void handleFilePicked(files)}
-          isLoading={uploadBusy}
+          isLoading={uploadBusy || scanningFromPrinter}
           isRequired={field.is_required}
           isOptional={!field.is_required}
           status={statusProp}
         />
+        {hasReadyScanner && !isPreviewOnly && (
+          <HStack gap={2} vAlign="center" wrap="wrap">
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<ScannerIcon width={14} height={14} />}
+              label={
+                scanningFromPrinter
+                  ? "Scanning Document..."
+                  : `Scan via ${scanners[0]?.display_name ?? "USB Printer"}`
+              }
+              isLoading={scanningFromPrinter}
+              isDisabled={uploadBusy || scanningFromPrinter}
+              onClick={() => void handleScanViaUsbPrinter("FILE_UPLOAD")}
+            />
+          </HStack>
+        )}
         {meta && (
           <HStack gap={2} vAlign="center" wrap="wrap">
             <Badge label={`Encrypted: ${meta.filename}`} variant="green" />
@@ -571,6 +629,21 @@ export function DynamicFieldControl({
                 isLoading={uploadBusy}
                 onClick={() => (cameraOpen ? stopCamera() : void handleOpenCamera())}
               />
+              {hasReadyScanner && !isPreviewOnly && (
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  icon={<ScannerIcon width={14} height={14} />}
+                  label={
+                    scanningFromPrinter
+                      ? "Scanning..."
+                      : `Scan via ${scanners[0]?.display_name ?? "USB Printer"}`
+                  }
+                  isLoading={scanningFromPrinter}
+                  isDisabled={uploadBusy || scanningFromPrinter}
+                  onClick={() => void handleScanViaUsbPrinter("CAMERA_CAPTURE")}
+                />
+              )}
               {cameraOpen && (
                 <Button
                   size="sm"
@@ -714,68 +787,542 @@ interface DynamicSchemaPreviewProps {
   schema: FormTemplateSchemaPayload;
   token: string;
   targetScope: FormTargetScope;
+  onUpdateField?: (fieldKey: string, patch: Partial<FormFieldConfig>) => void;
+  onRemoveField?: (field: FormFieldConfig) => void;
+  onQuickAddField?: (sectionId: string, fieldType: FormFieldInputType) => void;
+  onUpdateSection?: (
+    sectionId: string,
+    patch: { title?: string; description?: string | null }
+  ) => void;
+  onAddSection?: () => void;
 }
 
 export function DynamicSchemaPreview({
   schema,
   token,
   targetScope,
+  onUpdateField,
+  onRemoveField,
+  onQuickAddField,
+  onUpdateSection,
+  onAddSection,
 }: DynamicSchemaPreviewProps) {
   const [previewValues, setPreviewValues] = useState<Record<string, unknown>>({});
+  const [editingSec, setEditingSec] = useState<{
+    sectionId: string;
+    part: "TITLE" | "DESC";
+  } | null>(null);
+  const [secDraft, setSecDraft] = useState("");
+  const [editingFieldLabel, setEditingFieldLabel] = useState<string | null>(null);
+  const [fieldLabelDraft, setFieldLabelDraft] = useState("");
+  const [openInfoFieldKey, setOpenInfoFieldKey] = useState<string | null>(null);
+  const [addFieldSecId, setAddFieldSecId] = useState<string | null>(null);
+  const [newChoiceLabel, setNewChoiceLabel] = useState("");
+  const [newChoiceValue, setNewChoiceValue] = useState("");
   const sections = getOrderedSections(schema);
+  const canEditInline = Boolean(onUpdateField);
+
+  function commitSecEdit() {
+    if (!editingSec || !onUpdateSection) {
+      setEditingSec(null);
+      return;
+    }
+    const trimmed = secDraft.trim();
+    if (editingSec.part === "TITLE") {
+      if (trimmed) onUpdateSection(editingSec.sectionId, { title: trimmed });
+    } else {
+      onUpdateSection(editingSec.sectionId, { description: trimmed || null });
+    }
+    setEditingSec(null);
+  }
+
+  function commitFieldLabelEdit(fieldKey: string) {
+    if (onUpdateField && fieldLabelDraft.trim()) {
+      onUpdateField(fieldKey, { label: fieldLabelDraft.trim() });
+    }
+    setEditingFieldLabel(null);
+  }
 
   return (
     <VStack gap={3}>
-      <Banner
-        status="info"
-        title="Interactive Live Form Preview"
-        description="This preview reflects the exact section hierarchy, field titles, types, mandatory markers, and field order users will see after publishing."
-        collapsible={false}
-      />
+      <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+        <Heading level={4}>Live User Form Preview</Heading>
+        {canEditInline && (
+          <Badge
+            label="Double-click label or heading to edit · Click (i) for rules"
+            variant="info"
+          />
+        )}
+      </HStack>
+
       {sections.map((sec) => {
         const fields = getVisibleFieldsBySection(schema, sec.section_id);
+        const editingTitle =
+          editingSec?.sectionId === sec.section_id && editingSec.part === "TITLE";
+        const editingDesc =
+          editingSec?.sectionId === sec.section_id && editingSec.part === "DESC";
         return (
           <Card key={sec.section_id} padding={4}>
             <VStack gap={3}>
               <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                <VStack gap={0}>
-                  <Heading level={4}>{sec.title}</Heading>
-                  {sec.description && (
-                    <Text type="supporting" color="secondary">
-                      {sec.description}
-                    </Text>
+                <VStack gap={0.5} style={{ flex: "1 1 280px" }}>
+                  {editingTitle ? (
+                    <TextInput
+                      label="Edit section title"
+                      isLabelHidden
+                      value={secDraft}
+                      onChange={setSecDraft}
+                      onEnter={commitSecEdit}
+                      onBlur={commitSecEdit}
+                      hasAutoFocus
+                      width={320}
+                    />
+                  ) : (
+                    <div
+                      className={canEditInline ? "afs-inline-editable" : undefined}
+                      title={canEditInline ? "Double-click to edit section title" : undefined}
+                      onDoubleClick={() => {
+                        if (!canEditInline) return;
+                        setSecDraft(sec.title);
+                        setEditingSec({ sectionId: sec.section_id, part: "TITLE" });
+                      }}
+                    >
+                      <Heading level={4}>{sec.title}</Heading>
+                    </div>
                   )}
+                  {editingDesc ? (
+                    <TextInput
+                      label="Edit section subtitle"
+                      isLabelHidden
+                      value={secDraft}
+                      onChange={setSecDraft}
+                      onEnter={commitSecEdit}
+                      onBlur={commitSecEdit}
+                      hasAutoFocus
+                      width={360}
+                    />
+                  ) : sec.description || canEditInline ? (
+                    <div
+                      className={canEditInline ? "afs-inline-editable" : undefined}
+                      title={canEditInline ? "Double-click to edit section subtitle" : undefined}
+                      onDoubleClick={() => {
+                        if (!canEditInline) return;
+                        setSecDraft(sec.description ?? "");
+                        setEditingSec({ sectionId: sec.section_id, part: "DESC" });
+                      }}
+                    >
+                      <Text type="supporting" color="secondary">
+                        {sec.description || "Double-click to add subtitle"}
+                      </Text>
+                    </div>
+                  ) : null}
                 </VStack>
-                <Badge label={`${fields.length} field(s)`} variant="neutral" />
+                <HStack gap={1.5} vAlign="center">
+                  <Badge label={`${fields.length} field(s)`} variant="neutral" />
+                  {canEditInline && onQuickAddField && (
+                    <Popover
+                      isOpen={addFieldSecId === sec.section_id}
+                      onOpenChange={(open) =>
+                        setAddFieldSecId(open ? sec.section_id : null)
+                      }
+                      placement="below"
+                      content={
+                        <VStack gap={1.5} style={{ minWidth: 230, padding: "0.25rem" }}>
+                          <Text weight="semibold" size="sm">
+                            Add Field to {sec.title}
+                          </Text>
+                          <Grid columns={{ minWidth: 100, max: 2 }} gap={1}>
+                            {FIELD_TYPE_OPTIONS.slice(0, 10).map((opt) => (
+                              <Button
+                                key={opt.value}
+                                size="sm"
+                                variant="secondary"
+                                label={opt.shortLabel}
+                                onClick={() => {
+                                  onQuickAddField(sec.section_id, opt.value);
+                                  setAddFieldSecId(null);
+                                }}
+                              />
+                            ))}
+                          </Grid>
+                        </VStack>
+                      }
+                    >
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        icon={<PlusIcon width={13} height={13} />}
+                        label="Add Field"
+                      />
+                    </Popover>
+                  )}
+                </HStack>
               </HStack>
+
               {fields.length === 0 ? (
                 <Text type="supporting" color="secondary">
                   No visible fields assigned to this section yet.
                 </Text>
               ) : (
-                <Grid columns={{ minWidth: 240, max: 3 }} gap={3}>
-                  {fields.map((fld) => (
-                    <DynamicFieldControl
-                      key={fld.field_key}
-                      field={fld}
-                      value={previewValues[fld.field_key] ?? fld.default_value}
-                      onChange={(next) =>
-                        setPreviewValues((prev) => ({
-                          ...prev,
-                          [fld.field_key]: next,
-                        }))
-                      }
-                      token={token}
-                      targetScope={targetScope}
-                      isPreviewOnly
-                    />
-                  ))}
+                <Grid columns={{ minWidth: 255, max: 3 }} gap={3}>
+                  {fields.map((fld) => {
+                    const isInfoOpen = openInfoFieldKey === fld.field_key;
+                    const canSwitchType =
+                      fld.source === "CUSTOM" ||
+                      !STRUCTURAL_BUILTIN_FIELD_KEYS.has(fld.field_key);
+                    const isDropdown = fld.field_type === "DROPDOWN";
+                    const canEditOptions =
+                      isDropdown &&
+                      !DB_ENUM_LOCKED_DROPDOWN_KEYS.has(fld.field_key);
+                    return (
+                      <div key={fld.field_key} className="afs-live-field-card">
+                        <VStack gap={1.5}>
+                          {canEditInline && (
+                            <HStack hAlign="between" vAlign="center" gap={1}>
+                              {editingFieldLabel === fld.field_key ? (
+                                <TextInput
+                                  label="Edit field label"
+                                  isLabelHidden
+                                  size="sm"
+                                  value={fieldLabelDraft}
+                                  onChange={setFieldLabelDraft}
+                                  onEnter={() =>
+                                    commitFieldLabelEdit(fld.field_key)
+                                  }
+                                  onBlur={() =>
+                                    commitFieldLabelEdit(fld.field_key)
+                                  }
+                                  hasAutoFocus
+                                  width="100%"
+                                />
+                              ) : (
+                                <div
+                                  className="afs-inline-editable"
+                                  title="Double-click label to rename & click outside to save"
+                                  style={{ flex: 1, minWidth: 0 }}
+                                  onDoubleClick={() => {
+                                    setFieldLabelDraft(fld.label);
+                                    setEditingFieldLabel(fld.field_key);
+                                  }}
+                                >
+                                  <Text type="code" size="sm" color="secondary">
+                                    {fld.field_key}
+                                    {fld.is_required ? " *" : ""}
+                                  </Text>
+                                </div>
+                              )}
+                              <Popover
+                                isOpen={isInfoOpen}
+                                onOpenChange={(open) => {
+                                  setOpenInfoFieldKey(open ? fld.field_key : null);
+                                  setNewChoiceLabel("");
+                                  setNewChoiceValue("");
+                                }}
+                                placement="below"
+                                content={
+                                  <VStack
+                                    gap={2}
+                                    style={{ width: 290, maxWidth: "85vw", padding: "0.25rem" }}
+                                  >
+                                    <HStack hAlign="between" vAlign="center">
+                                      <Text weight="semibold" size="sm">
+                                        {fld.label}
+                                      </Text>
+                                      <Badge
+                                        label={
+                                          fld.is_core_locked
+                                            ? "Core"
+                                            : fld.source === "CUSTOM"
+                                              ? "Custom"
+                                              : "Built-In"
+                                        }
+                                        variant={fld.is_core_locked ? "yellow" : "info"}
+                                      />
+                                    </HStack>
+
+                                    <TextInput
+                                      label="Label"
+                                      size="sm"
+                                      value={fld.label}
+                                      onChange={(next) =>
+                                        onUpdateField?.(fld.field_key, { label: next })
+                                      }
+                                    />
+                                    <TextInput
+                                      label="Placeholder"
+                                      size="sm"
+                                      value={fld.placeholder ?? ""}
+                                      onChange={(next) =>
+                                        onUpdateField?.(fld.field_key, {
+                                          placeholder: next || null,
+                                        })
+                                      }
+                                      placeholder="Light hint text..."
+                                    />
+
+                                    <HStack hAlign="between" vAlign="center" gap={2}>
+                                      <Switch
+                                        label="Mandatory"
+                                        size="sm"
+                                        value={fld.is_required}
+                                        isDisabled={fld.is_core_locked}
+                                        onChange={(checked) =>
+                                          onUpdateField?.(fld.field_key, {
+                                            is_required: checked,
+                                          })
+                                        }
+                                      />
+                                      <Switch
+                                        label="Visible"
+                                        size="sm"
+                                        value={fld.is_visible}
+                                        isDisabled={fld.is_core_locked}
+                                        onChange={(checked) =>
+                                          onUpdateField?.(fld.field_key, {
+                                            is_visible: checked,
+                                          })
+                                        }
+                                      />
+                                    </HStack>
+
+                                    {canSwitchType && (
+                                      <Selector
+                                        placement="below"
+                                        size="sm"
+                                        label="Field Input Type"
+                                        value={fld.field_type}
+                                        options={FIELD_TYPE_OPTIONS.map((opt) => ({
+                                          label: opt.shortLabel,
+                                          value: opt.value,
+                                        }))}
+                                        onChange={(nextType) => {
+                                          const ftype =
+                                            nextType as FormFieldInputType;
+                                          onUpdateField?.(fld.field_key, {
+                                            field_type: ftype,
+                                            options:
+                                              ftype === "DROPDOWN" &&
+                                              fld.options.length === 0
+                                                ? [
+                                                    {
+                                                      value: "OPTION_1",
+                                                      label: "Option 1",
+                                                    },
+                                                    {
+                                                      value: "OPTION_2",
+                                                      label: "Option 2",
+                                                    },
+                                                  ]
+                                                : fld.options,
+                                          });
+                                        }}
+                                      />
+                                    )}
+
+                                    <VStack gap={1}>
+                                      <HStack hAlign="between" vAlign="center">
+                                        <Text size="sm" weight="semibold">
+                                          Validation Regex Rule
+                                        </Text>
+                                        {fld.regex_pattern && (
+                                          <Button
+                                            size="sm"
+                                            variant="ghost"
+                                            label="Clear Rule"
+                                            onClick={() =>
+                                              onUpdateField?.(fld.field_key, {
+                                                regex_pattern: null,
+                                              })
+                                            }
+                                          />
+                                        )}
+                                      </HStack>
+                                      <TextInput
+                                        label="Regex Pattern"
+                                        isLabelHidden
+                                        size="sm"
+                                        value={fld.regex_pattern ?? ""}
+                                        onChange={(next) =>
+                                          onUpdateField?.(fld.field_key, {
+                                            regex_pattern: next || null,
+                                          })
+                                        }
+                                        placeholder="Optional regex (empty = unrestricted)"
+                                      />
+                                    </VStack>
+
+                                    {canEditOptions && (
+                                      <VStack gap={1}>
+                                        <Text size="sm" weight="semibold">
+                                          Dropdown Choices ({fld.options.length})
+                                        </Text>
+                                        {fld.options.map((opt, idx) => (
+                                          <HStack
+                                            key={`${opt.value}-${idx}`}
+                                            gap={1}
+                                            vAlign="center"
+                                          >
+                                            <TextInput
+                                              label="Choice label"
+                                              isLabelHidden
+                                              size="sm"
+                                              value={opt.label}
+                                              onChange={(lbl) => {
+                                                const nextOpts = fld.options.map(
+                                                  (o, i) =>
+                                                    i === idx ? { ...o, label: lbl } : o
+                                                );
+                                                onUpdateField?.(fld.field_key, {
+                                                  options: nextOpts,
+                                                });
+                                              }}
+                                            />
+                                            {fld.options.length > 1 && (
+                                              <Button
+                                                size="sm"
+                                                variant="ghost"
+                                                label="×"
+                                                onClick={() =>
+                                                  onUpdateField?.(fld.field_key, {
+                                                    options: fld.options.filter(
+                                                      (_, i) => i !== idx
+                                                    ),
+                                                  })
+                                                }
+                                              />
+                                            )}
+                                          </HStack>
+                                        ))}
+                                        <HStack gap={1} vAlign="end">
+                                          <TextInput
+                                            label="New option"
+                                            isLabelHidden
+                                            size="sm"
+                                            value={newChoiceLabel}
+                                            placeholder="Add choice label..."
+                                            onChange={(val) => {
+                                              setNewChoiceLabel(val);
+                                              setNewChoiceValue(
+                                                val
+                                                  .trim()
+                                                  .toUpperCase()
+                                                  .replace(/[^A-Z0-9]+/g, "_")
+                                                  .replace(/^_|_$/g, "") || "CHOICE"
+                                              );
+                                            }}
+                                          />
+                                          <Button
+                                            size="sm"
+                                            variant="secondary"
+                                            label="Add"
+                                            isDisabled={!newChoiceLabel.trim()}
+                                            onClick={() => {
+                                              const lbl = newChoiceLabel.trim();
+                                              if (!lbl) return;
+                                              const code =
+                                                newChoiceValue ||
+                                                `OPT_${fld.options.length + 1}`;
+                                              onUpdateField?.(fld.field_key, {
+                                                options: [
+                                                  ...fld.options,
+                                                  { value: code, label: lbl },
+                                                ],
+                                              });
+                                              setNewChoiceLabel("");
+                                              setNewChoiceValue("");
+                                            }}
+                                          />
+                                        </HStack>
+                                      </VStack>
+                                    )}
+
+                                    <Selector
+                                      placement="below"
+                                      size="sm"
+                                      label="Section Placement"
+                                      value={fld.section_id}
+                                      options={sections.map((s) => ({
+                                        label: s.title,
+                                        value: s.section_id,
+                                      }))}
+                                      onChange={(nextSec) =>
+                                        onUpdateField?.(fld.field_key, {
+                                          section_id: nextSec,
+                                        })
+                                      }
+                                    />
+
+                                    {!fld.is_core_locked && onRemoveField && (
+                                      <Button
+                                        size="sm"
+                                        variant="secondary"
+                                        icon={<TrashIcon width={13} height={13} />}
+                                        label={
+                                          fld.source === "CUSTOM"
+                                            ? "Delete Custom Field"
+                                            : "Hide Built-In Field"
+                                        }
+                                        onClick={() => {
+                                          setOpenInfoFieldKey(null);
+                                          onRemoveField(fld);
+                                        }}
+                                      />
+                                    )}
+                                  </VStack>
+                                }
+                              >
+                                <IconButton
+                                  size="sm"
+                                  variant="ghost"
+                                  icon={<InfoIcon width={14} height={14} />}
+                                  label={`Rules & settings for ${fld.label}`}
+                                />
+                              </Popover>
+                            </HStack>
+                          )}
+                          <div
+                            onDoubleClick={() => {
+                              if (!canEditInline) return;
+                              setFieldLabelDraft(fld.label);
+                              setEditingFieldLabel(fld.field_key);
+                            }}
+                          >
+                            <DynamicFieldControl
+                              field={fld}
+                              value={previewValues[fld.field_key] ?? fld.default_value}
+                              onChange={(next) =>
+                                setPreviewValues((prev) => ({
+                                  ...prev,
+                                  [fld.field_key]: next,
+                                }))
+                              }
+                              token={token}
+                              targetScope={targetScope}
+                              isPreviewOnly
+                            />
+                          </div>
+                        </VStack>
+                      </div>
+                    );
+                  })}
                 </Grid>
               )}
             </VStack>
           </Card>
         );
       })}
+
+      {canEditInline && onAddSection && (
+        <HStack hAlign="start">
+          <Button
+            size="sm"
+            variant="secondary"
+            icon={<PlusIcon width={14} height={14} />}
+            label="Add New Section"
+            onClick={onAddSection}
+          />
+        </HStack>
+      )}
     </VStack>
   );
 }

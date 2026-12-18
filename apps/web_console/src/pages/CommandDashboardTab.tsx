@@ -30,6 +30,7 @@ import {
   apiRequestText,
   buildCommandLiveWsUrl,
   clearLivingInLeave,
+  downloadCommandKpiDrilldown,
   downloadCommandReport,
   fetchCommandKpiDrilldown,
   fetchLivingInTracker,
@@ -143,6 +144,10 @@ export function CommandDashboardTab({
     null
   );
   const [kpiLoading, setKpiLoading] = useState(false);
+  const [kpiSearchFilter, setKpiSearchFilter] = useState("");
+  const [kpiGateFilter, setKpiGateFilter] = useState("");
+  const [kpiResidencyFilter, setKpiResidencyFilter] = useState("");
+  const [kpiExporting, setKpiExporting] = useState(false);
 
   const [livingInOpen, setLivingInOpen] = useState(false);
   const [livingInTracker, setLivingInTracker] =
@@ -591,14 +596,31 @@ export function CommandDashboardTab({
     }
   }
 
-  async function handleOpenKpiPopup(boxKey: CommandKpiBoxKey) {
+  async function handleOpenKpiPopup(
+    boxKey: CommandKpiBoxKey,
+    overrides?: { search?: string; gate?: string; residency?: string }
+  ) {
     setKpiLoading(true);
     setErrorMsg(null);
+    const effSearch =
+      overrides?.search !== undefined ? overrides.search : "";
+    const effGate = overrides?.gate !== undefined ? overrides.gate : "";
+    const effRes =
+      overrides?.residency !== undefined
+        ? overrides.residency
+        : residencyRosterFilter;
+    if (overrides === undefined) {
+      setKpiSearchFilter("");
+      setKpiGateFilter("");
+      setKpiResidencyFilter(residencyRosterFilter || "");
+    }
     try {
       const resp = await fetchCommandKpiDrilldown(
         boxKey,
         {
-          residency_type: residencyRosterFilter || undefined,
+          residency_type: effRes || undefined,
+          gate_id: effGate || undefined,
+          search: effSearch.trim() || undefined,
         },
         token
       );
@@ -607,6 +629,31 @@ export function CommandDashboardTab({
       setErrorMsg(formatOperatorError(err, "Unable to load KPI breakdown"));
     } finally {
       setKpiLoading(false);
+    }
+  }
+
+  async function handleExportKpiPopup(format: "pdf" | "xlsx") {
+    if (!kpiPopup) return;
+    setKpiExporting(true);
+    setErrorMsg(null);
+    try {
+      await downloadCommandKpiDrilldown(
+        kpiPopup.box_key as CommandKpiBoxKey,
+        format,
+        {
+          residency_type: kpiResidencyFilter || undefined,
+          gate_id: kpiGateFilter || undefined,
+          search: kpiSearchFilter.trim() || undefined,
+        },
+        token
+      );
+      setStatusMsg(`Exported ${kpiPopup.title} (.${format.toUpperCase()}).`);
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, `Failed to export .${format.toUpperCase()} roster`)
+      );
+    } finally {
+      setKpiExporting(false);
     }
   }
 
@@ -1654,8 +1701,15 @@ export function CommandDashboardTab({
                     />
                   </TableCell>
                   <TableCell>
-                    {VERIFY_METHOD_LABELS[item.verify_method] ??
-                      item.verify_method}
+                    <VStack gap={0.5}>
+                      <Text>
+                        {VERIFY_METHOD_LABELS[item.verify_method] ??
+                          item.verify_method}
+                      </Text>
+                      {item.manual_action_by && (
+                        <Badge label={item.manual_action_by} variant="yellow" />
+                      )}
+                    </VStack>
                   </TableCell>
                 </TableRow>
               ))}
@@ -1775,6 +1829,78 @@ export function CommandDashboardTab({
             content={
               <LayoutContent>
                 <VStack gap={3}>
+                  <Grid columns={{ minWidth: 165, max: 4 }} gap={2} align="end">
+                    <TextInput
+                      label="Filter Name / Pass / Unit"
+                      value={kpiSearchFilter}
+                      onChange={setKpiSearchFilter}
+                      placeholder="Search popup rows..."
+                      hasClear
+                      onEnter={() =>
+                        void handleOpenKpiPopup(kpiPopup.box_key as CommandKpiBoxKey, {
+                          search: kpiSearchFilter,
+                          gate: kpiGateFilter,
+                          residency: kpiResidencyFilter,
+                        })
+                      }
+                    />
+                    <Selector
+                      placement="below"
+                      label="Gate"
+                      value={kpiGateFilter}
+                      options={[
+                        { value: "", label: "All Gates" },
+                        ...STATION_GATES.map((g) => ({
+                          value: g,
+                          label: humanGateLabel(g),
+                        })),
+                      ]}
+                      onChange={(v) => {
+                        const nextGate = v ?? "";
+                        setKpiGateFilter(nextGate);
+                        void handleOpenKpiPopup(kpiPopup.box_key as CommandKpiBoxKey, {
+                          search: kpiSearchFilter,
+                          gate: nextGate,
+                          residency: kpiResidencyFilter,
+                        });
+                      }}
+                    />
+                    <Selector
+                      placement="below"
+                      label="Residency"
+                      value={kpiResidencyFilter}
+                      options={[
+                        { value: "", label: "All Residencies" },
+                        ...Object.entries(RESIDENCY_LABELS).map(([k, lbl]) => ({
+                          value: k,
+                          label: lbl,
+                        })),
+                      ]}
+                      onChange={(v) => {
+                        const nextRes = v ?? "";
+                        setKpiResidencyFilter(nextRes);
+                        void handleOpenKpiPopup(kpiPopup.box_key as CommandKpiBoxKey, {
+                          search: kpiSearchFilter,
+                          gate: kpiGateFilter,
+                          residency: nextRes,
+                        });
+                      }}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<SearchIcon width={13} height={13} />}
+                      label="Apply Filter"
+                      isLoading={kpiLoading}
+                      onClick={() =>
+                        void handleOpenKpiPopup(kpiPopup.box_key as CommandKpiBoxKey, {
+                          search: kpiSearchFilter,
+                          gate: kpiGateFilter,
+                          residency: kpiResidencyFilter,
+                        })
+                      }
+                    />
+                  </Grid>
                   {kpiLoading && <Text size="sm">Loading live details...</Text>}
                       {(kpiPopup.alerts ?? []).length > 0 && (
                         <VStack gap={1.5}>
@@ -1904,7 +2030,25 @@ export function CommandDashboardTab({
             }
             footer={
               <LayoutFooter hasDivider>
-                <HStack hAlign="end" width="100%">
+                <HStack hAlign="between" vAlign="center" width="100%" wrap="wrap" gap={2}>
+                  <HStack gap={1.5} wrap="wrap">
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<DownloadIcon width={13} height={13} />}
+                      label="Export PDF"
+                      isLoading={kpiExporting}
+                      onClick={() => void handleExportKpiPopup("pdf")}
+                    />
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      icon={<DownloadIcon width={13} height={13} />}
+                      label="Export Excel (.xlsx)"
+                      isLoading={kpiExporting}
+                      onClick={() => void handleExportKpiPopup("xlsx")}
+                    />
+                  </HStack>
                   <Button
                     variant="secondary"
                     label="Close"

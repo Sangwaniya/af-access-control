@@ -41,8 +41,12 @@ import { TextInput } from "@astryxdesign/core/TextInput";
 import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
+  deleteSponsorType,
   formatIstTimestamp,
+  listSponsorTypes,
   triggerJsonDownload,
+  updateSponsorType,
+  upsertSponsorType,
 } from "../api/client";
 import type {
   FormConfigBundleExport,
@@ -57,6 +61,7 @@ import type {
   FormTemplateVersionResponse,
   OperatorMeResponse,
   StationCategory,
+  StationSponsorTypeResponse,
 } from "../api/types";
 import { DynamicSchemaPreview } from "../components/DynamicFormFields";
 import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
@@ -241,6 +246,21 @@ export function FormBuilderTab({
     "Restored form configuration from local backup"
   );
   const [restoreError, setRestoreError] = useState<string | null>(null);
+
+  // DB Sponsor Classification Catalog Manager
+  const [sponsorCatalogOpen, setSponsorCatalogOpen] = useState(false);
+  const [sponsorCatalog, setSponsorCatalog] = useState<StationSponsorTypeResponse[]>(
+    []
+  );
+  const [sponsorCatalogBusy, setSponsorCatalogBusy] = useState(false);
+  const [newSponsorLabel, setNewSponsorLabel] = useState("");
+  const [newSponsorCode, setNewSponsorCode] = useState("");
+  const [editingSponsorCode, setEditingSponsorCode] = useState<string | null>(null);
+  const [editingSponsorLabel, setEditingSponsorLabel] = useState("");
+  const [previewEditingTitle, setPreviewEditingTitle] = useState(false);
+  const [previewTitleDraft, setPreviewTitleDraft] = useState("");
+  const [previewEditingDesc, setPreviewEditingDesc] = useState(false);
+  const [previewDescDraft, setPreviewDescDraft] = useState("");
 
   const [statusMsg, setStatusMsg] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -449,6 +469,80 @@ export function FormBuilderTab({
       setErrorMsg(formatOperatorError(err, "Failed to delete custom template"));
     } finally {
       setSaving(false);
+    }
+  }
+
+  async function openSponsorCatalog() {
+    setSponsorCatalogOpen(true);
+    setSponsorCatalogBusy(true);
+    setErrorMsg(null);
+    try {
+      const rows = await listSponsorTypes(false, token);
+      setSponsorCatalog(rows);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to load Sponsor Classifications"));
+    } finally {
+      setSponsorCatalogBusy(false);
+    }
+  }
+
+  async function handleAddSponsorType() {
+    const lbl = newSponsorLabel.trim();
+    const code = (newSponsorCode.trim() || slugifyTemplateKey(lbl)).toUpperCase();
+    if (!lbl || !code) return;
+    setSponsorCatalogBusy(true);
+    setErrorMsg(null);
+    try {
+      await upsertSponsorType(
+        { sponsor_code: code, display_name: lbl },
+        token
+      );
+      setNewSponsorLabel("");
+      setNewSponsorCode("");
+      const rows = await listSponsorTypes(false, token);
+      setSponsorCatalog(rows);
+      await onTemplatesUpdated?.();
+      setStatusMsg(`Added Sponsor Classification "${lbl}".`);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to add Sponsor Classification"));
+    } finally {
+      setSponsorCatalogBusy(false);
+    }
+  }
+
+  async function handleRenameSponsorType(sponsorCode: string, nextLabel: string) {
+    const cleaned = nextLabel.trim();
+    if (!cleaned) {
+      setEditingSponsorCode(null);
+      return;
+    }
+    setSponsorCatalogBusy(true);
+    setErrorMsg(null);
+    try {
+      await updateSponsorType(sponsorCode, { display_name: cleaned }, token);
+      setEditingSponsorCode(null);
+      const rows = await listSponsorTypes(false, token);
+      setSponsorCatalog(rows);
+      await onTemplatesUpdated?.();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to rename Sponsor Classification"));
+    } finally {
+      setSponsorCatalogBusy(false);
+    }
+  }
+
+  async function handleDeleteSponsorType(sponsorCode: string) {
+    setSponsorCatalogBusy(true);
+    setErrorMsg(null);
+    try {
+      await deleteSponsorType(sponsorCode, token);
+      const rows = await listSponsorTypes(false, token);
+      setSponsorCatalog(rows);
+      await onTemplatesUpdated?.();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to delete Sponsor Classification"));
+    } finally {
+      setSponsorCatalogBusy(false);
     }
   }
 
@@ -926,8 +1020,14 @@ export function FormBuilderTab({
           <Button
             size="sm"
             variant="secondary"
+            label="Sponsor Classifications"
+            onClick={() => void openSponsorCatalog()}
+          />
+          <Button
+            size="sm"
+            variant="secondary"
             icon={<PlusIcon width={14} height={14} />}
-            label="New Custom Form"
+            label="New Pass Category / Form"
             onClick={() => {
               setErrorMsg(null);
               setCreateOpen(true);
@@ -1595,19 +1695,100 @@ export function FormBuilderTab({
         </VStack>
       )}
 
-      {/* VIEW 2: LIVE INTERACTIVE PREVIEW */}
+      {/* VIEW 2: DIRECT-EDIT LIVE INTERACTIVE PREVIEW */}
       {viewMode === "PREVIEW" && selectedTemplate && draftSchema && (
         <VStack gap={3}>
-          <Banner
-            status="info"
-            collapsible={false}
-            title={`Live User Form Preview — ${draftTitle || selectedTemplate.title}`}
-            description="Shows sections, field types, defaults, and placeholders exactly as operators will see them upon publishing."
-          />
+          <Card padding={4} variant="blue">
+            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+              <VStack gap={0.5} style={{ flex: "1 1 320px" }}>
+                {previewEditingTitle ? (
+                  <TextInput
+                    label="Form Title"
+                    isLabelHidden
+                    value={previewTitleDraft}
+                    onChange={setPreviewTitleDraft}
+                    onEnter={() => {
+                      if (previewTitleDraft.trim()) setDraftTitle(previewTitleDraft.trim());
+                      setPreviewEditingTitle(false);
+                    }}
+                    onBlur={() => {
+                      if (previewTitleDraft.trim()) setDraftTitle(previewTitleDraft.trim());
+                      setPreviewEditingTitle(false);
+                    }}
+                    hasAutoFocus
+                    width={360}
+                  />
+                ) : (
+                  <div
+                    className="afs-inline-editable"
+                    title="Double-click title to rename"
+                    onDoubleClick={() => {
+                      setPreviewTitleDraft(draftTitle);
+                      setPreviewEditingTitle(true);
+                    }}
+                  >
+                    <Heading level={3}>{draftTitle || selectedTemplate.title}</Heading>
+                  </div>
+                )}
+                {previewEditingDesc ? (
+                  <TextInput
+                    label="Form Description"
+                    isLabelHidden
+                    value={previewDescDraft}
+                    onChange={setPreviewDescDraft}
+                    onEnter={() => {
+                      setDraftDescription(previewDescDraft);
+                      setPreviewEditingDesc(false);
+                    }}
+                    onBlur={() => {
+                      setDraftDescription(previewDescDraft);
+                      setPreviewEditingDesc(false);
+                    }}
+                    hasAutoFocus
+                    width={420}
+                  />
+                ) : (
+                  <div
+                    className="afs-inline-editable"
+                    title="Double-click description to edit"
+                    onDoubleClick={() => {
+                      setPreviewDescDraft(draftDescription);
+                      setPreviewEditingDesc(true);
+                    }}
+                  >
+                    <Text type="supporting" color="secondary">
+                      {draftDescription || "Double-click to add form subtitle"}
+                    </Text>
+                  </div>
+                )}
+              </VStack>
+            </HStack>
+          </Card>
           <DynamicSchemaPreview
             schema={draftSchema}
             token={token}
             targetScope={selectedTemplate.base_target}
+            onUpdateField={handleUpdateField}
+            onRemoveField={handleRemoveField}
+            onQuickAddField={handleQuickAddField}
+            onUpdateSection={(sectionId, patch) => {
+              if (!draftSchema) return;
+              setDraftSchema({
+                ...draftSchema,
+                sections: draftSchema.sections.map((s) =>
+                  s.section_id === sectionId
+                    ? {
+                        ...s,
+                        ...(patch.title !== undefined ? { title: patch.title } : {}),
+                        ...(patch.description !== undefined
+                          ? { description: patch.description }
+                          : {}),
+                      }
+                    : s
+                ),
+              });
+            }}
+            onAddSection={handleAddSectionInline}
           />
         </VStack>
       )}
@@ -1913,6 +2094,143 @@ export function FormBuilderTab({
                   </Table>
                 </VStack>
               )}
+            </VStack>
+          </LayoutContent>
+        </Layout>
+      </Dialog>
+
+      {/* Sponsor Classification Catalog Manager Dialog */}
+      <Dialog
+        isOpen={sponsorCatalogOpen}
+        onOpenChange={(open) => {
+          if (!open) setSponsorCatalogOpen(false);
+        }}
+        width={640}
+        aria-label="Manage Sponsor Classifications"
+      >
+        <Layout
+          header={
+            <DialogHeader
+              title="Sponsor Classifications Catalog"
+              subtitle="Add, rename (double-click), or remove Sponsor Classifications without DB migrations."
+              onOpenChange={(open) => {
+                if (!open) setSponsorCatalogOpen(false);
+              }}
+            />
+          }
+          footer={
+            <LayoutFooter>
+              <HStack hAlign="end" width="100%">
+                <Button
+                  variant="secondary"
+                  label="Done"
+                  onClick={() => setSponsorCatalogOpen(false)}
+                />
+              </HStack>
+            </LayoutFooter>
+          }
+        >
+          <LayoutContent>
+            <VStack gap={3}>
+              <HStack gap={2} vAlign="end" wrap="wrap">
+                <TextInput
+                  label="Display Label"
+                  value={newSponsorLabel}
+                  placeholder="e.g., MES Special Works"
+                  onChange={(val) => {
+                    setNewSponsorLabel(val);
+                    if (!newSponsorCode) {
+                      setNewSponsorCode(slugifyTemplateKey(val));
+                    }
+                  }}
+                />
+                <TextInput
+                  label="Catalog Code"
+                  value={newSponsorCode}
+                  placeholder="e.g., MES_SPECIAL_WORKS"
+                  onChange={(val) => setNewSponsorCode(slugifyTemplateKey(val))}
+                />
+                <Button
+                  size="sm"
+                  variant="primary"
+                  icon={<PlusIcon width={14} height={14} />}
+                  label="Add Classification"
+                  isLoading={sponsorCatalogBusy}
+                  isDisabled={!newSponsorLabel.trim()}
+                  onClick={() => void handleAddSponsorType()}
+                />
+              </HStack>
+
+              <Table density="compact" hasHover>
+                <TableHeader>
+                  <TableRow>
+                    <TableHeaderCell>Code</TableHeaderCell>
+                    <TableHeaderCell>Display Label (Double-Click to Rename)</TableHeaderCell>
+                    <TableHeaderCell>Action</TableHeaderCell>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {sponsorCatalog.map((item) => (
+                    <TableRow key={item.sponsor_code}>
+                      <TableCell>
+                        <Text type="code" size="sm">
+                          {item.sponsor_code}
+                        </Text>
+                      </TableCell>
+                      <TableCell>
+                        {editingSponsorCode === item.sponsor_code ? (
+                          <TextInput
+                            label="Edit Sponsor Display Name"
+                            isLabelHidden
+                            size="sm"
+                            value={editingSponsorLabel}
+                            onChange={setEditingSponsorLabel}
+                            onEnter={() =>
+                              void handleRenameSponsorType(
+                                item.sponsor_code,
+                                editingSponsorLabel
+                              )
+                            }
+                            onBlur={() =>
+                              void handleRenameSponsorType(
+                                item.sponsor_code,
+                                editingSponsorLabel
+                              )
+                            }
+                            hasAutoFocus
+                          />
+                        ) : (
+                          <div
+                            className="afs-inline-editable"
+                            onDoubleClick={() => {
+                              setEditingSponsorCode(item.sponsor_code);
+                              setEditingSponsorLabel(item.display_name);
+                            }}
+                          >
+                            <Text weight="semibold">{item.display_name}</Text>
+                          </div>
+                        )}
+                      </TableCell>
+                      <TableCell>
+                        {item.sponsor_code !== "AF_PERSONNEL" ? (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            icon={<TrashIcon width={13} height={13} />}
+                            label="Remove"
+                            isDisabled={sponsorCatalogBusy}
+                            onClick={() =>
+                              void handleDeleteSponsorType(item.sponsor_code)
+                            }
+                          />
+                        ) : (
+                          <Badge label="Required" variant="neutral" />
+                        )}
+                      </TableCell>
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
             </VStack>
           </LayoutContent>
         </Layout>

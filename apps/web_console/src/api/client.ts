@@ -1,7 +1,13 @@
 import type {
   CommandKpiBoxKey,
   CommandKpiDrilldownResponse,
+  EdgeDocumentPrintRequest,
+  EdgeDocumentPrintResponse,
+  EdgeDocumentScannerStatusResponse,
+  EdgeDocumentScanRequest,
+  EdgeDocumentScanResponse,
   EdgeHardwareCapabilitiesResponse,
+  EdgePrinterStatusResponse,
   IdentityDetailResponse,
   LivingInCutoffUpdateRequest,
   LivingInLeaveRequest,
@@ -11,8 +17,13 @@ import type {
   PassCardTemplateResponse,
   PassCardTemplateUpdateRequest,
   RfidDailyResetResponse,
+  StationSponsorTypeCreateRequest,
+  StationSponsorTypeResponse,
+  StationSponsorTypeUpdateRequest,
   StationUnitCreateRequest,
   StationUnitResponse,
+  BreathalyzerCheckResponse,
+  DeviceBulkCooldownResponse,
 } from "./types";
 
 export class ApiError extends Error {
@@ -284,6 +295,54 @@ export async function edgeHardwareRequest<T>(
   return await apiRequest<T>(`${normalizedBase}${normalizedPath}`, options);
 }
 
+export async function fetchEdgeScannerStatus(
+  baseUrl: string,
+  token: string | null = getStoredOperatorToken(),
+  refresh = false
+): Promise<EdgeDocumentScannerStatusResponse> {
+  return await edgeHardwareRequest<EdgeDocumentScannerStatusResponse>(
+    baseUrl,
+    "/api/v1/edge/hardware/scanner/status",
+    { token, params: refresh ? { refresh: true } : undefined }
+  );
+}
+
+export async function scanDocumentFromEdge(
+  baseUrl: string,
+  body: EdgeDocumentScanRequest = {},
+  token: string | null = getStoredOperatorToken()
+): Promise<EdgeDocumentScanResponse> {
+  return await edgeHardwareRequest<EdgeDocumentScanResponse>(
+    baseUrl,
+    "/api/v1/edge/hardware/scanner/scan",
+    { method: "POST", body, token }
+  );
+}
+
+export async function fetchEdgePrinterStatus(
+  baseUrl: string,
+  token: string | null = getStoredOperatorToken(),
+  refresh = false
+): Promise<EdgePrinterStatusResponse> {
+  return await edgeHardwareRequest<EdgePrinterStatusResponse>(
+    baseUrl,
+    "/api/v1/edge/hardware/printer/status",
+    { token, params: refresh ? { refresh: true } : undefined }
+  );
+}
+
+export async function printDocumentToEdge(
+  baseUrl: string,
+  body: EdgeDocumentPrintRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<EdgeDocumentPrintResponse> {
+  return await edgeHardwareRequest<EdgeDocumentPrintResponse>(
+    baseUrl,
+    "/api/v1/edge/hardware/printer/print",
+    { method: "POST", body, token }
+  );
+}
+
 export function buildEdgeHardwareWsUrl(
   baseUrl: string,
   token: string | null
@@ -439,13 +498,57 @@ export async function updateLivingInCutoff(
 
 export async function fetchCommandKpiDrilldown(
   boxKey: CommandKpiBoxKey,
-  params?: { unit_or_org?: string; residency_type?: string },
+  params?: {
+    unit_or_org?: string;
+    residency_type?: string;
+    gate_id?: string;
+    category?: string;
+    search?: string;
+  },
   token: string | null = getStoredOperatorToken()
 ): Promise<CommandKpiDrilldownResponse> {
   return await apiRequest<CommandKpiDrilldownResponse>(
     "/api/v1/command/kpi-drilldown",
     { token, params: { box_key: boxKey, ...params } }
   );
+}
+
+export async function downloadCommandKpiDrilldown(
+  boxKey: CommandKpiBoxKey,
+  format: "pdf" | "xlsx" | "csv",
+  params?: {
+    unit_or_org?: string;
+    residency_type?: string;
+    gate_id?: string;
+    category?: string;
+    search?: string;
+  },
+  token: string | null = getStoredOperatorToken()
+): Promise<void> {
+  const blob = await apiRequestBlob("/api/v1/command/kpi-drilldown/export", {
+    token,
+    params: { box_key: boxKey, export_format: format, ...params },
+  });
+  triggerBlobDownload(`afs-sulur-${boxKey.toLowerCase()}.${format}`, blob);
+}
+
+export async function downloadPersonGateLogs(
+  format: "pdf" | "xlsx" | "csv",
+  params?: {
+    identity_id?: string;
+    service_no?: string;
+    gate_id?: string;
+  },
+  token: string | null = getStoredOperatorToken()
+): Promise<void> {
+  const blob = await apiRequestBlob("/api/v1/audit/transactions/export", {
+    token,
+    params: { export_format: format, ...params },
+  });
+  const stem = params?.service_no
+    ? `afs-sulur-logs-${params.service_no.toLowerCase()}`
+    : "afs-sulur-person-logs";
+  triggerBlobDownload(`${stem}.${format}`, blob);
 }
 
 export async function downloadCommandReport(
@@ -573,5 +676,75 @@ export async function deletePassCardTemplate(
   return await apiRequest<{ template_key: string; deleted: boolean }>(
     `/api/v1/pass-cards/templates/${encodeURIComponent(templateKey)}`,
     { method: "DELETE", token }
+  );
+}
+
+export async function listSponsorTypes(
+  activeOnly = true,
+  token: string | null = getStoredOperatorToken()
+): Promise<StationSponsorTypeResponse[]> {
+  return await apiRequest<StationSponsorTypeResponse[]>(
+    "/api/v1/forms/sponsor-types",
+    { token, params: { active_only: activeOnly } }
+  );
+}
+
+export async function upsertSponsorType(
+  body: StationSponsorTypeCreateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<StationSponsorTypeResponse> {
+  return await apiRequest<StationSponsorTypeResponse>(
+    "/api/v1/forms/sponsor-types",
+    { method: "POST", body, token }
+  );
+}
+
+export async function updateSponsorType(
+  sponsorCode: string,
+  body: StationSponsorTypeUpdateRequest,
+  token: string | null = getStoredOperatorToken()
+): Promise<StationSponsorTypeResponse> {
+  return await apiRequest<StationSponsorTypeResponse>(
+    `/api/v1/forms/sponsor-types/${encodeURIComponent(sponsorCode)}`,
+    { method: "PATCH", body, token }
+  );
+}
+
+export async function deleteSponsorType(
+  sponsorCode: string,
+  token: string | null = getStoredOperatorToken()
+): Promise<StationSponsorTypeResponse> {
+  return await apiRequest<StationSponsorTypeResponse>(
+    `/api/v1/forms/sponsor-types/${encodeURIComponent(sponsorCode)}`,
+    { method: "DELETE", token }
+  );
+}
+
+export async function bulkSyncDeviceCooldown(
+  duplicateCooldownSec: number,
+  onlyGateTerminals = true,
+  token: string | null = getStoredOperatorToken()
+): Promise<DeviceBulkCooldownResponse> {
+  return await apiRequest<DeviceBulkCooldownResponse>(
+    "/api/v1/devices/bulk-cooldown",
+    {
+      method: "POST",
+      body: {
+        duplicate_cooldown_sec: duplicateCooldownSec,
+        only_gate_terminals: onlyGateTerminals,
+      },
+      token,
+    }
+  );
+}
+
+export async function updateBaCheckRemarks(
+  baCheckId: string,
+  notes: string | null,
+  token: string | null = getStoredOperatorToken()
+): Promise<BreathalyzerCheckResponse> {
+  return await apiRequest<BreathalyzerCheckResponse>(
+    `/api/v1/visitors/ba-checks/${encodeURIComponent(baCheckId)}/remarks`,
+    { method: "PATCH", body: { notes }, token }
   );
 }

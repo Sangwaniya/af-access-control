@@ -19,7 +19,7 @@ from core_server.models.form_template import (
     DynamicFormTemplateVersion,
     FormFieldAttachment,
 )
-from core_server.models.pass_card_template import StationUnitEntry
+from core_server.models.pass_card_template import StationSponsorTypeEntry, StationUnitEntry
 from core_server.security.auth_rbac import OperatorPrincipal
 from core_server.security.crypto_vault import CryptoVault
 from core_server.services.audit_service import AuditService
@@ -38,6 +38,7 @@ from shared_contracts.enums import (
     VehicleCategory,
 )
 from shared_contracts.schemas import (
+    DEFAULT_INDIAN_MILITARY_PLATE_REGEX,
     FormAttachmentSummaryResponse,
     FormAttachmentUploadRequest,
     FormConfigBundleExport,
@@ -53,8 +54,12 @@ from shared_contracts.schemas import (
     FormTemplateSchemaPayload,
     FormTemplateUpdateRequest,
     FormTemplateVersionResponse,
+    StationSponsorTypeCreateRequest,
+    StationSponsorTypeResponse,
+    StationSponsorTypeUpdateRequest,
     StationUnitCreateRequest,
     StationUnitResponse,
+    normalize_sponsor_code,
 )
 
 _ALPHABETIC_RE = re.compile(r"^[A-Za-z][A-Za-z\s.'-]*$")
@@ -185,6 +190,7 @@ def _builtin_field(
     is_core_locked: bool = False,
     placeholder: str | None = None,
     help_text: str | None = None,
+    regex_pattern: str | None = None,
     options: list[FormFieldOption] | None = None,
     default_value: str | bool | float | int | None = None,
 ) -> FormFieldConfig:
@@ -200,6 +206,7 @@ def _builtin_field(
         is_core_locked=is_core_locked,
         placeholder=placeholder,
         help_text=help_text,
+        regex_pattern=regex_pattern,
         options=options or [],
         default_value=default_value,
     )
@@ -239,16 +246,21 @@ _PV_OPTIONS = [
     _opt(PoliceVerificationStatus.EXPIRED.value, "Expired"),
 ]
 
+_DEFAULT_SPONSOR_TYPES: tuple[tuple[str, str, str | None, bool], ...] = (
+    (SponsorType.AF_PERSONNEL.value, "AF Personnel", "Serving Indian Air Force personnel", True),
+    (SponsorType.ALLIED_DRDO.value, "Allied / DRDO", "Allied forces and DRDO staff", True),
+    (SponsorType.DSC_MES.value, "DSC / MES", "DSC Platoon and MES staff", True),
+    (SponsorType.SHOPKEEPER.value, "Commercial Shopkeeper", "Station complex vendor", True),
+    (SponsorType.DHABA_OWNER.value, "Dhaba / Canteen Owner", "Authorized wet canteen", True),
+    (SponsorType.LABOUR_SUPERVISOR.value, "Labour Supervisor", "Civil works supervisor", True),
+    (SponsorType.MESS_ADMIN.value, "Mess Admin", "Officers / SNCOs / Airmen mess admin", True),
+    (SponsorType.PARTNER_ORG.value, "Partner Agency", "Contracted civil/PSU agency", True),
+    (SponsorType.SCHOOL_ADMIN.value, "School Admin", "KV / AF School admin", True),
+    ("OTHER", "Other / Custom Classification", "Fallback custom sponsor classification", True),
+)
+
 _SPONSOR_TYPE_OPTIONS = [
-    _opt(SponsorType.AF_PERSONNEL.value, "AF Personnel"),
-    _opt(SponsorType.ALLIED_DRDO.value, "Allied / DRDO"),
-    _opt(SponsorType.DSC_MES.value, "DSC / MES"),
-    _opt(SponsorType.SHOPKEEPER.value, "Commercial Shopkeeper"),
-    _opt(SponsorType.DHABA_OWNER.value, "Dhaba / Canteen Owner"),
-    _opt(SponsorType.LABOUR_SUPERVISOR.value, "Labour Supervisor"),
-    _opt(SponsorType.MESS_ADMIN.value, "Mess Admin"),
-    _opt(SponsorType.PARTNER_ORG.value, "Partner Agency"),
-    _opt(SponsorType.SCHOOL_ADMIN.value, "School Admin"),
+    _opt(code, label) for code, label, _desc, _is_builtin in _DEFAULT_SPONSOR_TYPES
 ]
 
 _FAMILY_REL_OPTIONS = [
@@ -1485,6 +1497,7 @@ def _default_vehicle_enrollment() -> tuple[
             1,
             is_core_locked=True,
             placeholder="e.g., TN37AF1234 or ↑22D123456A",
+            regex_pattern=DEFAULT_INDIAN_MILITARY_PLATE_REGEX,
         ),
         _builtin_field(
             "plate_format",
@@ -2953,3 +2966,174 @@ class FormTemplateService:
             after_state={"unit_code": row.unit_code, "display_name": row.display_name},
         )
         return StationUnitResponse.model_validate(row)
+
+    async def ensure_default_sponsor_types(self, session: AsyncSession) -> None:
+        """Seed default Sponsor Classifications cleanly on first access."""
+        existing = set(
+            (await session.execute(select(StationSponsorTypeEntry.sponsor_code))).scalars().all()
+        )
+        if existing:
+            return
+        now_utc = datetime.now(UTC)
+        for code, display_name, desc, is_builtin in _DEFAULT_SPONSOR_TYPES:
+            session.add(
+                StationSponsorTypeEntry(
+                    sponsor_code=code,
+                    display_name=display_name,
+                    description=desc,
+                    is_builtin_default=is_builtin,
+                    is_active=True,
+                    created_by_service_no="SYSTEM_BOOTSTRAP",
+                    created_at=now_utc,
+                    updated_at=now_utc,
+                )
+            )
+        await session.flush()
+
+    async def list_sponsor_types(
+        self,
+        session: AsyncSession,
+        *,
+        active_only: bool = True,
+    ) -> list[StationSponsorTypeResponse]:
+        """List DB-backed Sponsor Classification options."""
+        await self.ensure_default_sponsor_types(session)
+        stmt = select(StationSponsorTypeEntry).order_by(
+            StationSponsorTypeEntry.is_builtin_default.desc(),
+            StationSponsorTypeEntry.display_name.asc(),
+        )
+        if active_only:
+            stmt = stmt.where(StationSponsorTypeEntry.is_active.is_(True))
+        rows = (await session.execute(stmt)).scalars().all()
+        return [StationSponsorTypeResponse.model_validate(r) for r in rows]
+
+    async def upsert_sponsor_type(
+        self,
+        session: AsyncSession,
+        *,
+        payload: StationSponsorTypeCreateRequest,
+        actor: OperatorPrincipal,
+    ) -> StationSponsorTypeResponse:
+        """Create or reactivate a Sponsor Classification option directly in Form Studio."""
+        await self.ensure_default_sponsor_types(session)
+        code = normalize_sponsor_code(payload.sponsor_code)
+        existing = (
+            await session.execute(
+                select(StationSponsorTypeEntry)
+                .where(StationSponsorTypeEntry.sponsor_code == code)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        now_utc = datetime.now(UTC)
+        if existing is not None:
+            existing.display_name = payload.display_name
+            if payload.description is not None:
+                existing.description = payload.description
+            existing.is_active = True
+            existing.updated_at = now_utc
+            await session.flush()
+            return StationSponsorTypeResponse.model_validate(existing)
+
+        row = StationSponsorTypeEntry(
+            sponsor_code=code,
+            display_name=payload.display_name,
+            description=payload.description,
+            is_builtin_default=False,
+            is_active=True,
+            created_by_service_no=actor.service_no,
+            created_at=now_utc,
+            updated_at=now_utc,
+        )
+        session.add(row)
+        await session.flush()
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="SPONSOR_TYPE_CREATED",
+            target_type="station_sponsor_type_catalog",
+            target_id=row.sponsor_code,
+            after_state={"sponsor_code": row.sponsor_code, "display_name": row.display_name},
+        )
+        return StationSponsorTypeResponse.model_validate(row)
+
+    async def update_sponsor_type(
+        self,
+        session: AsyncSession,
+        *,
+        sponsor_code: str,
+        payload: StationSponsorTypeUpdateRequest,
+        actor: OperatorPrincipal,
+    ) -> StationSponsorTypeResponse:
+        """Rename or update an existing Sponsor Classification catalog entry."""
+        await self.ensure_default_sponsor_types(session)
+        code = normalize_sponsor_code(sponsor_code)
+        row = (
+            await session.execute(
+                select(StationSponsorTypeEntry)
+                .where(StationSponsorTypeEntry.sponsor_code == code)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise FormTemplateNotFoundError(f"Sponsor classification {code!r} not found")
+        before = {"display_name": row.display_name, "is_active": row.is_active}
+        if payload.display_name is not None:
+            row.display_name = payload.display_name
+        if payload.description is not None:
+            row.description = payload.description
+        if payload.is_active is not None:
+            row.is_active = payload.is_active
+        row.updated_at = datetime.now(UTC)
+        await session.flush()
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="SPONSOR_TYPE_UPDATED",
+            target_type="station_sponsor_type_catalog",
+            target_id=row.sponsor_code,
+            before_state=before,
+            after_state={"display_name": row.display_name, "is_active": row.is_active},
+        )
+        return StationSponsorTypeResponse.model_validate(row)
+
+    async def delete_sponsor_type(
+        self,
+        session: AsyncSession,
+        *,
+        sponsor_code: str,
+        actor: OperatorPrincipal,
+    ) -> StationSponsorTypeResponse:
+        """Delete or deactivate a Sponsor Classification without DB migrations."""
+        await self.ensure_default_sponsor_types(session)
+        code = normalize_sponsor_code(sponsor_code)
+        row = (
+            await session.execute(
+                select(StationSponsorTypeEntry)
+                .where(StationSponsorTypeEntry.sponsor_code == code)
+                .limit(1)
+            )
+        ).scalar_one_or_none()
+        if row is None:
+            raise FormTemplateNotFoundError(f"Sponsor classification {code!r} not found")
+        if code == SponsorType.AF_PERSONNEL.value:
+            raise FormTemplateConflictError(
+                "AF_PERSONNEL cannot be deleted because fallback system workflows rely on it"
+            )
+        resp = StationSponsorTypeResponse.model_validate(row)
+        await session.delete(row)
+        await session.flush()
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="SPONSOR_TYPE_DELETED",
+            target_type="station_sponsor_type_catalog",
+            target_id=code,
+            before_state={"sponsor_code": code, "display_name": resp.display_name},
+        )
+        return resp

@@ -64,6 +64,15 @@ class EdgeSettings(BaseSettings):
     ANPR_CAMERA_STREAMS: list[str] = Field(default_factory=list)
     ANPR_CAMERA_IDS: list[str] = Field(default_factory=list)
     ANPR_DEDUP_WINDOW_SEC: float = Field(default=3.0, ge=0.0, le=30.0)
+    ENABLE_LOCAL_SCANNER: bool = True
+    SCANIMAGE_BINARY_PATH: str = "scanimage"
+    DEFAULT_SCANNER_DEVICE_ID: str | None = None
+    SCANNER_COMMAND_TIMEOUT_SEC: float = Field(default=45.0, ge=5.0, le=180.0)
+    ENABLE_LOCAL_PRINTER: bool = True
+    LPSTAT_BINARY_PATH: str = "lpstat"
+    LP_BINARY_PATH: str = "lp"
+    DEFAULT_PRINTER_NAME: str | None = None
+    PRINTER_COMMAND_TIMEOUT_SEC: float = Field(default=30.0, ge=3.0, le=120.0)
     ALLOWED_CORS_ORIGINS: list[str] = Field(default_factory=list)
 
     ACTIVE_KEY_ID: str = "k1"

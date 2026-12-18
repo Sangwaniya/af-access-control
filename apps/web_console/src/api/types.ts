@@ -23,6 +23,8 @@ export type WorkstationRole =
 
 export type DeviceOperationalMode =
   | "BIDIRECTIONAL_GATE"
+  | "DEDICATED_ENTRY"
+  | "DEDICATED_EXIT"
   | "PASS_GATE_ENROLL_IN"
   | "ENROLLMENT_DESK"
   | "HANDHELD_ROAMING"
@@ -412,6 +414,7 @@ export interface GateTransactionResponse {
   decision: PunchDecision;
   resulting_presence: PresenceState | null;
   approver_lineage_snapshot: Record<string, unknown> | null;
+  manual_action_by?: string | null;
 }
 
 export interface GatePermissionInput {
@@ -855,18 +858,51 @@ export interface GateLedVehicleBannerPayload {
   ba_check_prompt_required: boolean;
 }
 
+export interface AnprVehicleDetailsSummary {
+  vehicle_pass_code: string;
+  vehicle_category: VehicleCategory;
+  make_model: string;
+  color: string;
+  station_permit_no: string | null;
+  permit_valid_from: string;
+  permit_valid_until: string;
+  rc_number: string | null;
+  rc_expiry: string | null;
+  dl_number: string | null;
+  dl_holder_name: string | null;
+  dl_expiry: string | null;
+  insurance_policy_no: string | null;
+  insurance_provider: string | null;
+  insurance_expiry: string | null;
+  puc_number: string | null;
+  puc_expiry: string | null;
+  status: VehicleStatus;
+  status_reason: string | null;
+  is_blacklisted: boolean;
+  blacklist_reason: string | null;
+  presence_state: PresenceState;
+  owner_display_pass_code: string | null;
+  owner_service_or_emp_no: string | null;
+  owner_full_name: string | null;
+  owner_rank_or_title: string | null;
+  owner_status: IdentityStatus | null;
+}
+
 export interface AnprGateDecisionResponse {
-  log_id: string;
+  log_id: string | null;
   scanned_at: string;
   gate_id: string;
   lane_type: LaneType;
   camera_id: string | null;
+  direction_requested?: "IN" | "OUT" | "AUTO";
   source_mode: string;
   plate_number_normalized: string;
   plate_format: PlateFormat;
   ocr_confidence: number;
   vehicle_id: string | null;
   owner_identity_id: string | null;
+  persisted?: boolean;
+  is_registered?: boolean;
   alert_tier: ComplianceAlertTier;
   primary_reason: string;
   movement_decision: PunchDecision;
@@ -875,6 +911,7 @@ export interface AnprGateDecisionResponse {
   ba_check_prompt_required: boolean;
   compliance_report: VehicleComplianceReport;
   led_banner: GateLedVehicleBannerPayload;
+  vehicle_details?: AnprVehicleDetailsSummary | null;
 }
 
 export interface GateWallPersonnelBanner {
@@ -1031,6 +1068,7 @@ export interface CommandLogSearchItem {
   decision: PunchDecision;
   resulting_presence: PresenceState | null;
   approver_lineage_snapshot: Record<string, unknown> | null;
+  manual_action_by?: string | null;
 }
 
 export interface ManualCheckoutResponse {
@@ -1454,6 +1492,75 @@ export interface EdgeAnprCameraHealth {
 
 export type BaPunchDirection = "IN" | "OUT" | "BOTH";
 
+export interface EdgeScannerDeviceItem {
+  device_id: string;
+  display_name: string;
+  vendor: string | null;
+  model: string | null;
+  backend: "SANE" | "WIA" | "ESCL" | "MOCK";
+  is_ready: boolean;
+}
+
+export interface EdgePrinterDeviceItem {
+  queue_name: string;
+  display_name: string;
+  port_or_uri: string | null;
+  is_default: boolean;
+  state: "IDLE" | "PRINTING" | "PAUSED" | "UNKNOWN";
+}
+
+export interface EdgeDocumentScannerStatusResponse {
+  enabled: boolean;
+  state: EdgeHardwareDeviceState;
+  devices: EdgeScannerDeviceItem[];
+  default_device_id: string | null;
+  detail: string | null;
+}
+
+export interface EdgePrinterStatusResponse {
+  enabled: boolean;
+  state: EdgeHardwareDeviceState;
+  printers: EdgePrinterDeviceItem[];
+  default_printer_name: string | null;
+  detail: string | null;
+}
+
+export interface EdgeDocumentScanRequest {
+  device_id?: string | null;
+  dpi?: number;
+  color_mode?: "COLOR" | "GRAY";
+  output_format?: "JPEG" | "PNG" | "PDF";
+}
+
+export interface EdgeDocumentScanResponse {
+  device_id: string;
+  device_name: string;
+  mime_type: "image/jpeg" | "image/png" | "application/pdf";
+  filename: string;
+  byte_size: number;
+  dpi: number;
+  content_b64: string;
+  scanned_at: string;
+}
+
+export interface EdgeDocumentPrintRequest {
+  printer_name?: string | null;
+  job_title?: string;
+  mime_type?: "image/png" | "image/jpeg" | "application/pdf";
+  content_b64: string;
+  copies?: number;
+  page_size?: "A4" | "LETTER" | "CARD_CR80" | "AUTO";
+}
+
+export interface EdgeDocumentPrintResponse {
+  printer_name: string;
+  job_id: string;
+  job_title: string;
+  copies: number;
+  printed_at: string;
+  detail: string;
+}
+
 export interface EdgeHardwareCapabilitiesResponse {
   workstation_code: string;
   assigned_gate_id: string;
@@ -1471,6 +1578,12 @@ export interface EdgeHardwareCapabilitiesResponse {
   ba_first_time_setup_required?: boolean;
   anpr_enabled: boolean;
   anpr_cameras: EdgeAnprCameraHealth[];
+  document_scanner_enabled?: boolean;
+  document_scanner_status?: EdgeHardwareDeviceState;
+  document_scanner_devices?: EdgeScannerDeviceItem[];
+  printer_enabled?: boolean;
+  printer_status?: EdgeHardwareDeviceState;
+  printer_devices?: EdgePrinterDeviceItem[];
 }
 
 export interface WorkstationBaConfigResponse {
@@ -2211,4 +2324,38 @@ export interface PassCardTemplateResponse {
   updated_by_service_no: string;
   created_at: string;
   updated_at: string;
+}
+
+export interface StationSponsorTypeResponse {
+  id: string;
+  sponsor_code: string;
+  display_name: string;
+  description: string | null;
+  is_builtin_default: boolean;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface StationSponsorTypeCreateRequest {
+  sponsor_code: string;
+  display_name: string;
+  description?: string | null;
+}
+
+export interface StationSponsorTypeUpdateRequest {
+  display_name?: string | null;
+  description?: string | null;
+  is_active?: boolean | null;
+}
+
+export interface DeviceBulkCooldownResponse {
+  updated_device_count: number;
+  queued_commands_count: number;
+  duplicate_cooldown_sec: number;
+  device_serials: string[];
+}
+
+export interface BreathalyzerRemarksUpdateRequest {
+  notes: string | null;
 }

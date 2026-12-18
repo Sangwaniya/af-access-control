@@ -10,7 +10,7 @@ from typing import Any
 from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
-from sqlalchemy import func, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from core_server.logging_guard import scrub_value
@@ -97,6 +97,34 @@ _DENIED_DECISIONS = frozenset(
         PunchDecision.DENIED_SUSPENDED,
     }
 )
+
+
+def format_manual_actor_label(actor: OperatorPrincipal) -> str:
+    """Build clean rank + full name + service number attribution for manual actions."""
+    rank_part = f"{actor.rank.strip()} " if actor.rank and actor.rank.strip() else ""
+    return f"Manual by {rank_part}{actor.full_name.strip()} ({actor.service_no})"
+
+
+def format_manual_action_by(
+    snapshot: dict[str, Any] | None,
+    *,
+    verify_method: VerificationMethod,
+) -> str | None:
+    """Extract normalized 'Manual by ...' attribution from a transaction lineage snapshot."""
+    if snapshot:
+        explicit = snapshot.get("manual_action_by")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        manual_svc = snapshot.get("manual_checkout_by") or snapshot.get("manual_rollcall_by")
+        if isinstance(manual_svc, str) and manual_svc.strip():
+            rank = str(snapshot.get("actor_rank") or "").strip()
+            name = str(snapshot.get("actor_full_name") or "").strip()
+            rank_prefix = f"{rank} " if rank else ""
+            name_prefix = f"{name} " if name else ""
+            return f"Manual by {rank_prefix}{name_prefix}({manual_svc.strip()})".strip()
+    if verify_method is VerificationMethod.SENTRY_OVERRIDE_BIO:
+        return "Manual Sentry Action"
+    return None
 
 
 class CommandNotFoundError(LookupError):
@@ -1376,10 +1404,19 @@ class CommandWatchdogService:
             identity.last_device_serial = device_serial
             identity.updated_at = now_utc
 
-            lineage_payload: ApproverStampRecord | dict[str, Any] = (
-                approver_stamp
+            manual_label = format_manual_actor_label(actor)
+            lineage_payload: dict[str, Any] = (
+                {
+                    **approver_stamp.model_dump(mode="json"),
+                    "manual_action_by": manual_label,
+                    "manual_checkout_by": actor.service_no,
+                    "actor_rank": actor.rank,
+                    "actor_full_name": actor.full_name,
+                    "reason_note": request.reason_note,
+                }
                 if approver_stamp is not None
                 else {
+                    "manual_action_by": manual_label,
                     "manual_checkout_by": actor.service_no,
                     "actor_rank": actor.rank,
                     "actor_full_name": actor.full_name,
@@ -1402,6 +1439,7 @@ class CommandWatchdogService:
                 category_snapshot=identity.category.value,
                 approver_lineage=lineage_payload,
                 raw_payload={
+                    "manual_action_by": manual_label,
                     "manual_checkout_by": actor.service_no,
                     "reason_note": request.reason_note,
                 },
@@ -1795,6 +1833,10 @@ class CommandWatchdogService:
         session: AsyncSession,
         *,
         name: str | None = None,
+        identity_id: UUID | None = None,
+        service_no: str | None = None,
+        search: str | None = None,
+        category: StationCategory | None = None,
         gate_id: str | None = None,
         unit_or_org: str | None = None,
         residency_type: str | None = None,
@@ -1804,7 +1846,7 @@ class CommandWatchdogService:
         limit: int = 100,
         offset: int = 0,
     ) -> list[CommandLogSearchItem]:
-        """Search gate transactions by name, gate, unit, residency, decision, and time window."""
+        """Search gate transactions by person, pass no, gate, unit, residency, & decision."""
         stmt = select(
             GateTransaction,
             IdentityProfile.unit_or_org,
@@ -1814,6 +1856,25 @@ class CommandWatchdogService:
             IdentityProfile.id == GateTransaction.identity_id,
         )
 
+        if identity_id is not None:
+            stmt = stmt.where(GateTransaction.identity_id == identity_id)
+        if service_no is not None and service_no.strip():
+            stmt = stmt.where(
+                GateTransaction.service_no_snapshot.is_not(None),
+                GateTransaction.service_no_snapshot.ilike(f"%{service_no.strip()}%"),
+            )
+        if category is not None:
+            stmt = stmt.where(GateTransaction.category_snapshot == category.value)
+        if search is not None and search.strip():
+            q = search.strip()
+            stmt = stmt.where(
+                or_(
+                    GateTransaction.full_name_snapshot.ilike(f"%{q}%"),
+                    GateTransaction.service_no_snapshot.ilike(f"%{q}%"),
+                    GateTransaction.gate_id.ilike(f"%{q}%"),
+                    IdentityProfile.unit_or_org.ilike(f"%{q}%"),
+                )
+            )
         if name is not None and name.strip():
             stmt = stmt.where(
                 GateTransaction.full_name_snapshot.is_not(None),
@@ -1859,6 +1920,10 @@ class CommandWatchdogService:
                 decision=tx.decision,
                 resulting_presence=tx.resulting_presence,
                 approver_lineage_snapshot=tx.approver_lineage_snapshot,
+                manual_action_by=format_manual_action_by(
+                    tx.approver_lineage_snapshot,
+                    verify_method=tx.verify_method,
+                ),
             )
             for tx, unit_val, res_val in rows
         ]
@@ -2099,8 +2164,10 @@ class CommandWatchdogService:
             full_name_snapshot=person.full_name,
             category_snapshot=person.category.value,
             approver_lineage={
+                "manual_action_by": format_manual_actor_label(actor),
                 "manual_rollcall_by": actor.service_no,
                 "actor_rank": actor.rank,
+                "actor_full_name": actor.full_name,
                 "reason_note": payload.reason_note,
             },
         )
@@ -2202,6 +2269,96 @@ class CommandWatchdogService:
             self._policy_service.invalidate_cache()
         return payload.cutoff_time_ist
 
+    @staticmethod
+    def _filter_drilldown_response(
+        response: CommandKpiDrilldownResponse,
+        *,
+        gate_id: str | None = None,
+        residency_type: str | None = None,
+        category: StationCategory | None = None,
+        search: str | None = None,
+    ) -> CommandKpiDrilldownResponse:
+        gate_q = gate_id.strip().upper() if gate_id and gate_id.strip() else None
+        res_q = (
+            residency_type.strip().upper() if residency_type and residency_type.strip() else None
+        )
+        cat_q = category.value if category is not None else None
+        search_q = search.strip().lower() if search and search.strip() else None
+
+        if not any((gate_q, res_q, cat_q, search_q)):
+            return response
+
+        filtered_items = [
+            item
+            for item in response.items
+            if (not gate_q or item.gate_id.upper() == gate_q)
+            and (not res_q or (item.residency_type or "").upper() == res_q)
+            and (not cat_q or item.category_or_zone.upper() == cat_q)
+            and (
+                not search_q
+                or any(
+                    search_q in hay.lower()
+                    for hay in (
+                        item.display_name,
+                        item.identifier_code,
+                        item.unit_or_host or "",
+                        item.phone or "",
+                        item.gate_id,
+                    )
+                )
+            )
+        ]
+        filtered_living = [
+            item
+            for item in response.living_in_items
+            if (not gate_q or (item.last_gate_id or "").upper() == gate_q)
+            and (
+                not search_q
+                or any(
+                    search_q in hay.lower()
+                    for hay in (
+                        item.full_name,
+                        item.display_pass_code,
+                        item.service_or_emp_no or "",
+                        item.unit_or_org or "",
+                        item.phone or "",
+                        item.quarter_or_address or "",
+                    )
+                )
+            )
+        ]
+        filtered_alerts = [
+            al
+            for al in response.alerts
+            if (not gate_q or al.gate_id.upper() == gate_q)
+            and (
+                not search_q
+                or any(
+                    search_q in hay.lower()
+                    for hay in (
+                        al.alert_kind.value,
+                        al.subject_display_name,
+                        al.detail_message,
+                        al.subject_code,
+                    )
+                )
+            )
+        ]
+        if response.living_in_items:
+            count = len(filtered_living)
+        elif response.alerts:
+            count = len(filtered_alerts)
+        else:
+            count = len(filtered_items)
+        return CommandKpiDrilldownResponse(
+            box_key=response.box_key,
+            title=response.title,
+            total_count=count,
+            items=filtered_items,
+            living_in_items=filtered_living,
+            alerts=filtered_alerts,
+        )
+
     async def get_kpi_drilldown(
         self,
         session: AsyncSession,
@@ -2209,9 +2366,13 @@ class CommandWatchdogService:
         box_key: str,
         unit_or_org: str | None = None,
         residency_type: str | None = None,
+        gate_id: str | None = None,
+        category: StationCategory | None = None,
+        search: str | None = None,
     ) -> CommandKpiDrilldownResponse:
         """Return contactable roster popup items for any Station Live Command KPI card."""
         normalized_box = box_key.strip().upper()
+        result: CommandKpiDrilldownResponse
         if normalized_box in {
             "LIVING_IN",
             "LIVING_IN_OUTSIDE",
@@ -2240,37 +2401,37 @@ class CommandWatchdogService:
                 if normalized_box == "LIVING_IN_BOOK_OUT"
                 else f"Living In (Cpl & Below) — Cutoff {tracker.cutoff_time_ist} IST"
             )
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title=title,
                 total_count=len(filtered_living_items),
                 living_in_items=filtered_living_items,
             )
-        if normalized_box == "TECH_AREA_STILL_NOT_OUT":
+        elif normalized_box == "TECH_AREA_STILL_NOT_OUT":
             tech_items = await self._collect_tech_area_still_not_out(
                 session,
                 now_utc=datetime.now(UTC),
                 residency_type=residency_type,
                 unit_or_org=unit_or_org,
             )
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="Technical Area — Still Not Out (Shift / Pass Expired)",
                 total_count=len(tech_items),
                 items=tech_items,
             )
-        if normalized_box == "OPEN_ALERTS":
+        elif normalized_box == "OPEN_ALERTS":
             alerts = await self.list_watchdog_alerts(session, limit=200)
             open_only = [
                 a for a in alerts if a.status in {AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED}
             ]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="Open Watchdog & Security Alerts",
                 total_count=len(open_only),
                 alerts=open_only,
             )
-        if normalized_box == "TOTAL_INSIDE":
+        elif normalized_box == "TOTAL_INSIDE":
             rows = await self.list_entered_not_exited(
                 session,
                 exclude_quarter_residents=False,
@@ -2278,13 +2439,13 @@ class CommandWatchdogService:
                 unit_or_org=unit_or_org,
             )
             only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="All Personnel Currently Inside Base",
                 total_count=len(only_people),
                 items=only_people,
             )
-        if normalized_box == "QUARTER_RESIDENTS":
+        elif normalized_box == "QUARTER_RESIDENTS":
             rows = await self.list_entered_not_exited(
                 session,
                 exclude_quarter_residents=False,
@@ -2292,13 +2453,13 @@ class CommandWatchdogService:
                 unit_or_org=unit_or_org,
             )
             only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="Station Quarter Residents Inside",
                 total_count=len(only_people),
                 items=only_people,
             )
-        if normalized_box == "OUTSIDE_WORKERS":
+        elif normalized_box == "OUTSIDE_WORKERS":
             rows = await self.list_entered_not_exited(
                 session,
                 exclude_quarter_residents=True,
@@ -2306,49 +2467,57 @@ class CommandWatchdogService:
                 unit_or_org=unit_or_org,
             )
             only_people = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.IDENTITY]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="External Workers & Contractors Inside",
                 total_count=len(only_people),
                 items=only_people,
             )
-        if normalized_box == "ACTIVE_VISITORS":
+        elif normalized_box == "ACTIVE_VISITORS":
             rows = await self.list_entered_not_exited(
                 session,
                 exclude_quarter_residents=False,
                 unit_or_org=unit_or_org,
             )
             visitors = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.VISITOR_PASS]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="Active Checked-In Visitors Inside",
                 total_count=len(visitors),
                 items=visitors,
             )
-        if normalized_box == "VEHICLES_INSIDE":
+        elif normalized_box == "VEHICLES_INSIDE":
             rows = await self.list_entered_not_exited(
                 session,
                 exclude_quarter_residents=False,
                 unit_or_org=unit_or_org,
             )
             vehicles = [r for r in rows if r.subject_kind is ManualCheckoutSubjectKind.VEHICLE]
-            return CommandKpiDrilldownResponse(
+            result = CommandKpiDrilldownResponse(
                 box_key=normalized_box,
                 title="Vehicles Inside Base",
                 total_count=len(vehicles),
                 items=vehicles,
             )
-        all_rows = await self.list_entered_not_exited(
-            session,
-            exclude_quarter_residents=False,
+        else:
+            all_rows = await self.list_entered_not_exited(
+                session,
+                exclude_quarter_residents=False,
+                residency_type=residency_type,
+                unit_or_org=unit_or_org,
+            )
+            result = CommandKpiDrilldownResponse(
+                box_key=normalized_box,
+                title="Station Presence Roster",
+                total_count=len(all_rows),
+                items=all_rows,
+            )
+        return self._filter_drilldown_response(
+            result,
+            gate_id=gate_id,
             residency_type=residency_type,
-            unit_or_org=unit_or_org,
-        )
-        return CommandKpiDrilldownResponse(
-            box_key=normalized_box,
-            title="Station Presence Roster",
-            total_count=len(all_rows),
-            items=all_rows,
+            category=category,
+            search=search,
         )
 
     async def export_command_report(
@@ -2362,12 +2531,17 @@ class CommandWatchdogService:
         unit_or_org: str | None = None,
         gate_id: str | None = None,
         name: str | None = None,
+        identity_id: UUID | None = None,
+        service_no: str | None = None,
+        search: str | None = None,
+        category: StationCategory | None = None,
+        box_key: str | None = None,
         decision: PunchDecision | None = None,
         from_time: datetime | None = None,
         to_time: datetime | None = None,
         actor: OperatorPrincipal | None = None,
     ) -> tuple[bytes, str, str]:
-        """Export command evacuation, Living-In, or transaction logs as PDF, DOCX, XLSX, or CSV."""
+        """Export command evacuation, Living-In, KPI drilldown, or transaction logs."""
         if actor is not None and self._policy_service is not None:
             await self._policy_service.assert_role_capability(
                 session,
@@ -2378,7 +2552,98 @@ class CommandWatchdogService:
         norm_fmt = export_format.strip().lower()
         stamp = datetime.now(UTC).astimezone(_IST_TZ).strftime("%Y%m%d_%H%M")
 
-        if norm_kind == "living_in":
+        if norm_kind == "kpi_drilldown" and box_key:
+            drill = await self.get_kpi_drilldown(
+                session,
+                box_key=box_key,
+                unit_or_org=unit_or_org,
+                residency_type=residency_type,
+                gate_id=gate_id,
+                category=category,
+                search=search,
+            )
+            title = f"AFS Sulur — {drill.title}"
+            subtitle = f"Filtered Records: {drill.total_count} | Generated: {stamp} IST"
+            if drill.living_in_items:
+                headers = [
+                    "Pass Number",
+                    "Service No",
+                    "Rank",
+                    "Full Name",
+                    "Unit",
+                    "Phone",
+                    "Presence",
+                    "Status",
+                ]
+                rows = [
+                    [
+                        r.display_pass_code,
+                        r.service_or_emp_no or "",
+                        r.rank_or_title or "",
+                        r.full_name,
+                        r.unit_or_org or "",
+                        r.phone or "",
+                        r.presence_state.value,
+                        "ON HOLIDAY/LEAVE"
+                        if r.is_on_leave_ignored
+                        else ("OVERDUE OUTSIDE" if r.is_overdue_outside else "NORMAL"),
+                    ]
+                    for r in drill.living_in_items
+                ]
+            elif drill.alerts:
+                headers = [
+                    "Triggered (IST)",
+                    "Severity",
+                    "Status",
+                    "Gate",
+                    "Alert Kind",
+                    "Subject",
+                    "Identifier",
+                    "Detail",
+                ]
+                rows = [
+                    [
+                        a.triggered_at.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                        a.severity.value,
+                        a.status.value,
+                        a.gate_id,
+                        a.alert_kind.value,
+                        a.subject_display_name,
+                        a.subject_code,
+                        a.detail_message,
+                    ]
+                    for a in drill.alerts
+                ]
+            else:
+                headers = [
+                    "Type",
+                    "Identifier",
+                    "Name / Vehicle",
+                    "Category",
+                    "Residency",
+                    "Unit / Host",
+                    "Phone",
+                    "Gate",
+                    "Entered (IST)",
+                    "Duration (min)",
+                ]
+                rows = [
+                    [
+                        r.subject_kind.value,
+                        r.identifier_code,
+                        r.display_name,
+                        r.category_or_zone,
+                        r.residency_type or "",
+                        r.unit_or_host or "",
+                        r.phone or "",
+                        r.gate_id,
+                        r.entered_at.astimezone(_IST_TZ).strftime("%Y-%m-%d %H:%M"),
+                        str(r.duration_inside_minutes),
+                    ]
+                    for r in drill.items
+                ]
+            file_stem = f"afs_sulur_{drill.box_key.lower()}_{stamp}"
+        elif norm_kind == "living_in":
             tracker = await self.get_living_in_tracker(session, unit_or_org=unit_or_org)
             title = "AFS Sulur — Living-In (Cpl & Below) Roster"
             subtitle = (
@@ -2426,6 +2691,10 @@ class CommandWatchdogService:
             log_rows = await self.search_gate_logs(
                 session,
                 name=name,
+                identity_id=identity_id,
+                service_no=service_no,
+                search=search,
+                category=category,
                 gate_id=gate_id,
                 unit_or_org=unit_or_org,
                 residency_type=residency_type,
@@ -2447,6 +2716,7 @@ class CommandWatchdogService:
                 "Method",
                 "Decision",
                 "Presence",
+                "Attribution",
             ]
             rows = [
                 [
@@ -2460,6 +2730,7 @@ class CommandWatchdogService:
                     tx.verify_method.value,
                     tx.decision.value,
                     tx.resulting_presence.value if tx.resulting_presence else "",
+                    tx.manual_action_by or "",
                 ]
                 for tx in log_rows
             ]

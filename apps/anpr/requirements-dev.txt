@@ -1,0 +1,12 @@
+-r requirements.txt
+iniconfig==2.3.1
+librt==0.17.0
+mypy==2.4.1
+mypy-extensions==1.2.0
+packaging==26.4
+pathspec==1.1.1
+pluggy==1.7.0
+pytest==9.2.0
+ruff==0.17.7
+types-pyyaml==6.0.12.20261206
+types-requests==2.33.0.20261030

@@ -1,0 +1,3 @@
+# Grant video group access to USB cameras and trigger ANPR display hotplug on DRM change
+SUBSYSTEM=="video4linux", GROUP="video", MODE="0660"
+SUBSYSTEM=="drm", ACTION=="change", TAG+="systemd"

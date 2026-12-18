@@ -334,7 +334,6 @@ export const DB_ENUM_LOCKED_DROPDOWN_KEYS = new Set<string>([
   "category",
   "residency_type",
   "pv_status",
-  "sponsor_type",
   "plate_format",
   "vehicle_category",
   "assigned_zone",

@@ -658,6 +658,13 @@ async def test_edge_sc806_usb_ba_bridge_arm_live_capture_xls_and_island_branches
         assert live_dup.status_code == 200
         assert live_dup.json()["saved_to_db"] is False
 
+        # Re-arm SC806 before a distinct live blow within the 12s passive double-fire window
+        usb_rearm = await client.post(
+            "/api/breathalyzer/arm",
+            json={"employee_id": "1001", "source_frt_id": "G2_MAIN"},
+        )
+        assert usb_rearm.status_code == 200
+
         # Positive BAC reading triggers alcohol speech prefix & populates LIVE_CAPTURE_MEM
         live_pos = await client.post(
             "/api/breathalyzer/live_capture",
@@ -690,6 +697,13 @@ async def test_edge_sc806_usb_ba_bridge_arm_live_capture_xls_and_island_branches
         sync_1 = await client.post("/api/breathalyzer/sync")
         assert sync_1.status_code == 200
         assert sync_1.json()["latest_serial_no"] == 2
+
+        # Re-arm subject so incremental XLS sync attributes record #3 cleanly
+        sync_arm = await client.post(
+            "/api/breathalyzer/arm",
+            json={"employee_id": "1001", "source_frt_id": "G2_MAIN"},
+        )
+        assert sync_arm.status_code == 200
 
         runner.xls_bytes = _build_biff8_xls_bytes(
             [

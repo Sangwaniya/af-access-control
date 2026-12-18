@@ -1,0 +1,54 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR First-Run Setup Wizard</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--font-body); min-height: 100vh; padding: 24px; display: flex; justify-content: center; }
+    .wiz { max-width: 720px; width: 100%; background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 24px; display: flex; flex-direction: column; gap: 16px; }
+    h1 { font-family: var(--font-display); font-size: 1.9rem; letter-spacing: 0.05em; }
+    h2 { font-family: var(--font-display); font-size: 1.2rem; color: var(--steel); }
+    .box { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 14px; font-family: var(--font-mono); font-size: 0.86rem; }
+    .urls a { color: var(--gold); text-decoration: none; }
+  </style>
+</head>
+<body>
+  <main class="wiz hud-frame">
+    <h1 id="wiz-title">ANPR FIRST-RUN SETUP WIZARD</h1>
+    <div class="tricolour-rule"></div>
+    <section class="box">
+      <h2>1. Platform &amp; Paths</h2>
+      <pre id="wiz-platform">Loading...</pre>
+    </section>
+    <section class="box">
+      <h2>2. Detected Cameras &amp; Displays</h2>
+      <pre id="wiz-hw">Scanning...</pre>
+    </section>
+    <section class="box urls">
+      <h2>3. Operator &amp; Display URLs</h2>
+      <div id="wiz-urls"></div>
+      <p style="margin-top:8px;color:var(--muted);">Run <code>anpr-ctl wizard</code> in terminal to set the initial admin password (no default password).</p>
+    </section>
+  </main>
+  <script>
+    (async function () {
+      try {
+        const b = await (await fetch("/api/v1/branding")).json();
+        document.documentElement.setAttribute("data-theme", new URLSearchParams(location.search).get("theme") || b.theme || "default");
+        const w = await (await fetch("/api/v1/wizard")).json();
+        document.getElementById("wiz-platform").textContent = JSON.stringify({ platform: w.platform, paths: w.paths }, null, 2);
+        document.getElementById("wiz-hw").textContent = JSON.stringify({ cameras: w.cameras, displays: w.displays }, null, 2);
+        document.getElementById("wiz-urls").innerHTML =
+          `<div>Display UI: <a href="/display">/display</a></div>` +
+          `<div>Boot Screen: <a href="/boot">/boot</a></div>`;
+      } catch (e) {
+        document.getElementById("wiz-platform").textContent = "Wizard probe error: " + e;
+      }
+    })();
+  </script>
+</body>
+</html>

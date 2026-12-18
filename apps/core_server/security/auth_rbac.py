@@ -506,3 +506,52 @@ def require_edge_node(
             detail=str(exc),
             headers={"WWW-Authenticate": "Bearer"},
         ) from exc
+
+
+def get_operator_or_edge_node(
+    credentials: Annotated[HTTPAuthorizationCredentials | None, Depends(_BEARER_SCHEME)],
+    token_service: Annotated[TokenService, Depends(get_token_service)],
+) -> OperatorPrincipal | WorkstationNodePrincipal:
+    """Allow authenticated station operators or valid EDGE_NODE workstation credentials."""
+    if credentials is None or not credentials.credentials:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Missing bearer credential",
+            headers={"WWW-Authenticate": "Bearer"},
+        )
+    raw = credentials.credentials
+    try:
+        if raw.startswith(f"{_EDGE_NODE_SIGNING_SCHEME}."):
+            return token_service.verify_edge_node_token(raw)
+        return token_service.verify_operator_token(raw)
+    except AuthenticationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=str(exc),
+            headers={"WWW-Authenticate": "Bearer"},
+        ) from exc
+
+
+def require_roles_or_edge_node(
+    *allowed_roles: SystemRole,
+) -> Callable[
+    [OperatorPrincipal | WorkstationNodePrincipal],
+    OperatorPrincipal | WorkstationNodePrincipal,
+]:
+    """Permit specified operator roles OR authenticated EDGE_NODE workstations."""
+    allowed_set = frozenset(allowed_roles)
+
+    def _guard(
+        principal: Annotated[
+            OperatorPrincipal | WorkstationNodePrincipal,
+            Depends(get_operator_or_edge_node),
+        ],
+    ) -> OperatorPrincipal | WorkstationNodePrincipal:
+        if isinstance(principal, OperatorPrincipal) and principal.role not in allowed_set:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail=f"Role {principal.role.value} is not authorized for this operation",
+            )
+        return principal
+
+    return _guard

@@ -212,26 +212,32 @@ export async function runOfflineOcrOnCanvas(
   }
 }
 
+export async function renderDataUrlToCanvas(
+  dataUrl: string
+): Promise<HTMLCanvasElement> {
+  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+    const el = new Image();
+    el.onload = () => resolve(el);
+    el.onerror = () => reject(new Error("Could not decode image data"));
+    el.src = dataUrl;
+  });
+  const maxDim = 1600;
+  const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.round(img.width * scale));
+  canvas.height = Math.max(1, Math.round(img.height * scale));
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas rendering unavailable in this browser");
+  }
+  ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+  return canvas;
+}
+
 export async function renderFileToCanvas(file: File): Promise<HTMLCanvasElement> {
   const objectUrl = URL.createObjectURL(file);
   try {
-    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-      const el = new Image();
-      el.onload = () => resolve(el);
-      el.onerror = () => reject(new Error("Could not decode image file"));
-      el.src = objectUrl;
-    });
-    const maxDim = 1600;
-    const scale = Math.min(1, maxDim / Math.max(img.width || 1, img.height || 1));
-    const canvas = document.createElement("canvas");
-    canvas.width = Math.max(1, Math.round(img.width * scale));
-    canvas.height = Math.max(1, Math.round(img.height * scale));
-    const ctx = canvas.getContext("2d");
-    if (!ctx) {
-      throw new Error("Canvas rendering unavailable in this browser");
-    }
-    ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
-    return canvas;
+    return await renderDataUrlToCanvas(objectUrl);
   } finally {
     URL.revokeObjectURL(objectUrl);
   }

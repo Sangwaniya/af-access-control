@@ -23,14 +23,14 @@ ui-build:
 	"$(NPM)" --prefix apps/web_console run build
 
 lint:
-	"$(PYTHON)" -m ruff check apps packages simulators tests
-	"$(PYTHON)" -m ruff format --check apps packages simulators tests
+	"$(PYTHON)" -m ruff check apps/core_server apps/edge_agent packages simulators tests
+	"$(PYTHON)" -m ruff format --check apps/core_server apps/edge_agent packages simulators tests
 
 typecheck:
-	"$(PYTHON)" -m mypy apps packages simulators tests
+	"$(PYTHON)" -m mypy apps/core_server apps/edge_agent packages simulators tests
 
 secscan:
-	"$(PYTHON)" -m bandit -r apps packages simulators -ll
+	"$(PYTHON)" -m bandit -r apps/core_server apps/edge_agent packages simulators -ll
 
 test:
 	"$(PYTHON)" -m pytest

@@ -94,7 +94,15 @@ export function humanGateDescription(gateId: string): string {
 export const OPERATIONAL_MODE_META: Record<DeviceOperationalMode, LabelMeta> = {
   BIDIRECTIONAL_GATE: {
     label: "Bi-Directional In/Out Lane",
-    description: "Toggles IN/OUT automatically after the 60s duplicate cooldown",
+    description: "Toggles IN/OUT automatically after the duplicate scan cooldown",
+  },
+  DEDICATED_ENTRY: {
+    label: "One-Way Entry Gate (IN Only)",
+    description: "Punches always record INSIDE; repeat scans never flip presence to OUTSIDE",
+  },
+  DEDICATED_EXIT: {
+    label: "One-Way Exit Gate (OUT Only)",
+    description: "Punches record OUTSIDE (pair with Dedicated Entry on dual-FRT gates)",
   },
   PASS_GATE_ENROLL_IN: {
     label: "Pass Gate (Enroll + Auto-In)",

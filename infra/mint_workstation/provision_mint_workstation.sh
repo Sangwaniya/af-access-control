@@ -49,7 +49,10 @@ if command -v rfkill >/dev/null 2>&1; then
   rfkill block wifi bluetooth || true
 fi
 if command -v apt-get >/dev/null 2>&1; then
-  apt-get install -y --no-download adb android-sdk-platform-tools-common || true
+  apt-get install -y --no-download adb android-sdk-platform-tools-common cups cups-client cups-filters ipp-usb sane-utils sane-airscan || true
+fi
+if command -v systemctl >/dev/null 2>&1; then
+  systemctl enable --now cups ipp-usb || true
 fi
 install -d -m 0755 /etc/udev/rules.d /etc/chromium/policies/managed /etc/opt/chrome/policies/managed
 install -m 0644 "${SCRIPT_DIR}/51-afs-workstation-hardware.rules" /etc/udev/rules.d/51-afs-workstation-hardware.rules

@@ -115,6 +115,18 @@ export function PrinterIcon(props: SvgIconProps) {
   );
 }
 
+export function ScannerIcon(props: SvgIconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
+      <path d="M3 7V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2v2" />
+      <path d="M3 17v2a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-2" />
+      <line x1="2" y1="12" x2="22" y2="12" />
+      <rect x="6" y="7" width="12" height="3" rx="1" />
+      <rect x="6" y="14" width="12" height="3" rx="1" />
+    </svg>
+  );
+}
+
 export function DownloadIcon(props: SvgIconProps) {
   return (
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
@@ -351,6 +363,16 @@ export function TypeTextIcon(props: SvgIconProps) {
       <polyline points="4 7 4 4 20 4 20 7" />
       <line x1="9" y1="20" x2="15" y2="20" />
       <line x1="12" y1="4" x2="12" y2="20" />
+    </svg>
+  );
+}
+
+export function InfoIcon(props: SvgIconProps) {
+  return (
+    <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={2} strokeLinecap="round" strokeLinejoin="round" {...props}>
+      <circle cx="12" cy="12" r="10" />
+      <line x1="12" y1="16" x2="12" y2="12" />
+      <line x1="12" y1="8" x2="12.01" y2="8" />
     </svg>
   );
 }

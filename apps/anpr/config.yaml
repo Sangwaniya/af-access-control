@@ -1,0 +1,310 @@
+power_mode: adaptive
+camera:
+  source: 0
+  substream_source: null
+  camera_id: gate-01
+  rtsp_transport: tcp
+  open_timeout_ms: 5000
+  read_timeout_ms: 5000
+  buffer_size: 1
+  stall_timeout_sec: 10.0
+  frozen_timeout_sec: 15.0
+  frozen_diff_threshold: 0.8
+  black_frame_timeout_sec: 10.0
+  black_frame_luma_threshold: 5.0
+  black_frame_std_threshold: 2.0
+  reconnect_initial_delay_sec: 1.0
+  reconnect_max_delay_sec: 30.0
+  reconnect_multiplier: 2.0
+  file_loop: false
+  file_realtime_pacing: false
+models:
+  cache_dir: ./models_cache
+  allow_download_on_start: false
+  detector_model: yolo-v9-s-608-license-plate-end2end
+  detector_model_path: null
+  detector_backend: yolo_v9
+  detector_class_labels:
+  - License Plate
+  detector_conf_thresh: 0.4
+  ocr_model: cct-s-v2-global-model
+  ocr_model_path: null
+  ocr_config_path: null
+  device: auto
+  providers: null
+  intra_op_threads: 2
+  inter_op_threads: 1
+pipeline:
+  target_fps: 15.0
+  max_latency_ms: 250.0
+  max_adaptive_skip: 5
+  crop_pad_x_ratio: 0.06
+  crop_pad_y_ratio: 0.08
+  min_plate_width_px: 60
+  min_plate_height_px: 16
+  max_plate_width_ratio: 0.85
+  min_laplacian_var: 35.0
+  top_k_crops: 5
+  max_ocr_per_track: 12
+  enhance_mode: auto
+  upscale_below_width_px: 160
+  upscale_target_width_px: 220
+  low_contrast_std_thresh: 35.0
+  low_brightness_mean_thresh: 75.0
+  enhance_below_laplacian_var: 100.0
+  two_line_split_enabled: true
+  two_line_max_aspect_ratio: 2.2
+  two_line_min_height_px: 36
+tracker:
+  iou_threshold: 0.25
+  centroid_max_distance_ratio: 0.18
+  max_size_change_ratio: 2.2
+  max_missed_frames: 10
+  static_plate_check_enabled: false
+  static_duration_sec: 20.0
+  static_max_displacement_px: 8.0
+  static_action: flag
+validation:
+  country: IN
+  apply_confusion_fixes: true
+  state_codes:
+  - AN
+  - AP
+  - AR
+  - AS
+  - BR
+  - CG
+  - CH
+  - DD
+  - DL
+  - DN
+  - GA
+  - GJ
+  - HP
+  - HR
+  - JH
+  - JK
+  - KA
+  - KL
+  - LA
+  - LD
+  - MH
+  - ML
+  - MN
+  - MP
+  - MZ
+  - NL
+  - OD
+  - OR
+  - PB
+  - PY
+  - RJ
+  - SK
+  - TG
+  - TN
+  - TR
+  - TS
+  - UK
+  - UP
+  - WB
+  allow_military: true
+  allow_other_formats: true
+  other_patterns:
+  - ^DL[0-9][A-Z]{1,3}[0-9]{4}$
+  - ^[0-9]{1,3}(?:CD|CC|UN)[0-9]{1,4}$
+voter:
+  min_votes: 3
+  min_votes_on_track_end: 2
+  min_avg_confidence: 0.75
+  min_char_confidence: 0.45
+  min_char_consensus: 0.55
+  cooldown_seconds: 90.0
+  low_confidence_policy: drop
+storage:
+  output_dir: ./data
+  save_crops: false
+  save_snapshots: false
+  jpeg_quality: 90
+  retention_days: 30
+  cleanup_interval_sec: 3600.0
+  min_free_disk_mb: 500.0
+  min_free_disk_percent: 5.0
+sinks:
+  queue_size: 256
+  jsonl:
+    enabled: true
+    path: null
+    max_bytes: 52428800
+    backup_count: 10
+  sqlite:
+    enabled: true
+    path: null
+    busy_timeout_ms: 5000
+    max_retries: 4
+  webhook:
+    enabled: false
+    url: null
+    timeout_sec: 5.0
+    max_retries: 3
+    auth_header: null
+    hmac_secret: null
+    spool_db_path: null
+    max_spool_events: 10000
+    drain_batch_size: 20
+  mqtt:
+    enabled: false
+    host: null
+    port: 1883
+    topic_template: anpr/{camera_id}/events
+    client_id: anpr-publisher
+    username: null
+    password: null
+    qos: 1
+    retain: false
+    tls_enabled: false
+    ca_certs: null
+  stdout:
+    enabled: true
+privacy:
+  hash_plates: false
+  hash_salt: null
+  redact_images_when_hashed: false
+supervisor:
+  heartbeat_interval_sec: 30.0
+  watchdog_poll_sec: 1.0
+  max_thread_restarts_per_hour: 10
+  shutdown_timeout_sec: 10.0
+  health_file: null
+  http_health_enabled: false
+  http_health_host: 127.0.0.1
+  http_health_port: 8080
+logging:
+  level: INFO
+  file: null
+  max_bytes: 20971520
+  backup_count: 5
+adaptive:
+  idle_fps: 6.0
+  motion_width_px: 320
+  motion_method: mog2
+  mog2_history: 300
+  mog2_var_threshold: 25.0
+  mog2_detect_shadows: true
+  mog2_learning_rate: 0.002
+  frame_diff_alpha: 0.05
+  frame_diff_threshold: 22.0
+  min_motion_area_pct: 1.5
+  wake_confirm_frames: 2
+  hangover_sec: 5.0
+  cooldown_hysteresis_ratio: 0.7
+  min_active_sec: 0.5
+  probe_interval_sec: 30.0
+  probe_on_startup: true
+  global_luma_jump_thresh: 18.0
+  global_change_max_area_pct: 65.0
+  global_suppress_sec: 1.0
+  roi_polygon: null
+  ignore_polygons: []
+  pre_roll_sec: 2.0
+  max_buffer_mb: 64.0
+  preroll_compression: none
+  idle_decode_mode: auto
+  idle_unload_minutes: 0.0
+  active_crop_to_roi: true
+  roi_crop_margin_ratio: 0.1
+  active_steady_fps: 4.0
+  steady_scene_delay_sec: 1.5
+  second_gate:
+    enabled: false
+    model: yolo-v9-t-256-license-plate-end2end
+    model_path: null
+    backend: yolo_v9
+    class_labels:
+    - License Plate
+    target_labels: null
+    conf_thresh: 0.3
+    max_fps: 2.0
+  triggers:
+    http_enabled: true
+    mqtt_enabled: false
+    mqtt_topic: anpr/{camera_id}/trigger
+    gpio_trigger_file: null
+    serial_device: null
+    serial_baudrate: 9600
+    default_hold_sec: 5.0
+api:
+  enabled: true
+  host: 127.0.0.1
+  port: 8780
+  auth_token: null
+  sse_buffer_size: 200
+display:
+  enabled: true
+  host: 127.0.0.1
+  port: 8790
+  output: auto
+  resolution: null
+  rotation: normal
+  position: extend
+  event_hold_sec: 90.0
+  queue_policy: replace
+  defence_policy: mask
+  remote_enabled: true
+  remote_token: null
+  remote_allow_defence: false
+  beep_on_blocked: true
+  burn_in_shift_px: 4
+  blocked_plates:
+  - DL9CAB9999
+  allowed_plates:
+  - MH12AB1234
+  - KA01AB1234
+  - TN37DQ4318
+  night_sleep_start: null
+  night_sleep_end: null
+  stream_fps: 15.0
+  stream_jpeg_quality: 75
+  stream_overlay: true
+  theme: iaf
+  motion: full
+  idle_animation: 'off'
+  bilingual_hi: false
+  branding_file: branding.yaml
+branding:
+  require_official: true
+  crest_min_height_px: 48
+  tokens_file: theme/tokens.json
+  assets_lock_file: assets.lock.json
+inference:
+  provider: cpu
+  parity_check: true
+engine:
+  run_mode: service
+vehicle_lookup:
+  enabled: true
+  mode: anpr_event
+  base_url: http://127.0.0.1:8080/api/v1/vehicles
+  event_url: null
+  gate_id: G2_MAIN
+  direction: AUTO
+  save_only_if_valid: true
+  presence_cache_sec: 90.0
+  display_refresh_interval_sec: 3.0
+  timeout_sec: 1.5
+  cache_ttl_sec: 10.0
+ui:
+  motion: cinematic
+  max_3d_fps: 30
+  max_dpr: 1.5
+  fps_downgrade_threshold: 24.0
+plate_coverage:
+  mode: 'off'
+  timeout_ms: 300.0
+  enable_tile_fallback: true
+  enable_vehicle_zoom: true
+  tile_overlap: 0.2
+  reject_implausible_boxes: true
+  collect_hard_cases: false
+  review_dir: data/coverage_review
+  two_row_ocr_model_path: null
+  two_row_ocr_config_path: null

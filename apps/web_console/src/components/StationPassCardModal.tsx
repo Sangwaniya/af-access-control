@@ -29,11 +29,14 @@ import {
   humanResidencyLabel,
 } from "../utils/humanLabels";
 import {
+  combineDataUrlsToA4PngBase64,
   identityToPassRenderData,
   renderPassCardCanvas,
+  renderStationSlipToPngBase64,
 } from "../utils/passCardRenderer";
+import { DirectPrintActions } from "./DirectPrintActions";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
-import { PrinterIcon, QrCodeIcon } from "./Icons";
+import { QrCodeIcon } from "./Icons";
 
 interface StationPassCardModalProps {
   isOpen: boolean;
@@ -487,13 +490,26 @@ export function StationPassCardModal({
         </LayoutContent>}
         footer={
           <LayoutFooter hasDivider>
-            <HStack hAlign="between" width="100%">
+            <HStack hAlign="between" width="100%" vAlign="center" wrap="wrap" gap={2}>
               <Button variant="ghost" label="Close" onClick={onClose} />
-              <Button
-                variant="primary"
-                icon={<PrinterIcon width={14} height={14} />}
-                label="Print Pass / QR Sticker"
-                onClick={() => window.print()}
+              <DirectPrintActions
+                token={token}
+                jobTitle={`Pass-${identity.display_pass_code}`}
+                browserPrintLabel="Print Pass / QR Sticker"
+                renderPngBase64={async () => {
+                  if (viewMode === "STUDIO" && frontCanvasRef.current && backCanvasRef.current) {
+                    return await combineDataUrlsToA4PngBase64([
+                      frontCanvasRef.current.toDataURL("image/png"),
+                      backCanvasRef.current.toDataURL("image/png"),
+                    ]);
+                  }
+                  return await renderStationSlipToPngBase64({
+                    identity,
+                    qrSlip,
+                    photoDataUrl,
+                    qrDataUrl,
+                  });
+                }}
               />
             </HStack>
           </LayoutFooter>

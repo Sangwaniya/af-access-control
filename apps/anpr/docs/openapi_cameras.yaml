@@ -1,0 +1,87 @@
+openapi: 3.0.3
+info:
+  title: ANPR Camera Management API
+  version: 1.0.0
+  description: Multi-camera management, connection diagnostics, ONVIF discovery, and live preview endpoints.
+paths:
+  /cameras:
+    get:
+      summary: List configured cameras (credentials redacted)
+      responses:
+        "200":
+          description: Camera list
+    post:
+      summary: Add a camera (admin only)
+      responses:
+        "201":
+          description: Created camera
+        "400":
+          description: Validation or SSRF error
+        "403":
+          description: Admin role required
+  /cameras/{id}:
+    put:
+      summary: Update a camera (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Updated camera
+    delete:
+      summary: Delete a camera (admin only)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Deleted
+  /cameras/test:
+    post:
+      summary: Test camera connection step-by-step with fix hints (admin only, rate-limited)
+      responses:
+        "200":
+          description: Diagnostics result
+  /cameras/discover:
+    post:
+      summary: Discover ONVIF cameras on the local subnet or CIDR (admin only, rate-limited)
+      responses:
+        "200":
+          description: Discovered ONVIF devices
+  /cameras/{id}/status:
+    get:
+      summary: Get live camera status and stream telemetry
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: Telemetry
+  /cameras/{id}/snapshot:
+    get:
+      summary: Get latest JPEG snapshot for a camera
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: JPEG image
+  /cameras/{id}/preview.mjpg:
+    get:
+      summary: Live MJPEG preview stream for a camera
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        "200":
+          description: MJPEG stream

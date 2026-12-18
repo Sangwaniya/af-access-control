@@ -1,0 +1,52 @@
+[project]
+name = "anpr-service"
+version = "1.0.0"
+description = "Production-grade plug-in Automatic Number Plate Recognition pipeline"
+requires-python = ">=3.10"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q"
+
+[tool.ruff]
+target-version = "py310"
+line-length = 115
+extend-exclude = ["test.py", ".venv"]
+
+[tool.ruff.lint]
+select = [
+    "E",    # pycodestyle errors
+    "W",    # pycodestyle warnings
+    "F",    # pyflakes
+    "I",    # isort
+    "B",    # flake8-bugbear
+    "UP",   # pyupgrade
+    "T201", # disallow print()
+    "T203", # disallow pprint()
+    "D",    # pydocstyle (module/function docstrings)
+]
+ignore = [
+    "D105", # magic method docstrings
+    "D107", # __init__ docstring when class has docstring
+    "D200", # one-line docstring fit on one line
+    "D205", # blank line after summary
+    "D400", # period at end
+    "D401", # imperative mood
+]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/*.py" = ["D101", "D102", "D103", "D104"]
+
+[tool.ruff.lint.pydocstyle]
+convention = "pep257"
+
+[tool.mypy]
+python_version = "3.10"
+files = ["anpr.py", "anpr_core", "tests"]
+exclude = "(^|/)test\\.py$"
+strict = true
+warn_unused_ignores = true
+warn_redundant_casts = true
+disallow_any_generics = true
+ignore_missing_imports = true

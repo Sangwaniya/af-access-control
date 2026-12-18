@@ -37,6 +37,7 @@ from shared_contracts.schemas import (
     BreathalyzerCheckCreateRequest,
     BreathalyzerCheckResponse,
     BreathalyzerRegisterResponse,
+    BreathalyzerRemarksUpdateRequest,
     OfflineQrParseRequest,
     ParsedOfflineVisitorDemographics,
     RfidCardResponse,
@@ -376,3 +377,32 @@ async def list_breathalyzer_checks(
         limit=limit,
         offset=offset,
     )
+
+
+@router.patch("/ba-checks/{ba_check_id}/remarks", response_model=BreathalyzerCheckResponse)
+async def update_breathalyzer_check_remarks(
+    ba_check_id: UUID,
+    payload: BreathalyzerRemarksUpdateRequest,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.GATE_SENTRY,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    visitor_service: Annotated[VisitorService, Depends(_get_visitor_service)],
+) -> BreathalyzerCheckResponse:
+    """Add or edit operational remarks on a saved Breathalyzer check row."""
+    try:
+        return await visitor_service.update_ba_check_notes(
+            session,
+            ba_check_id=ba_check_id,
+            payload=payload,
+            actor=principal,
+        )
+    except VisitorNotFoundError as exc:
+        raise _translate_visitor_error(exc) from exc

@@ -1754,7 +1754,7 @@ class EdgeStore:
         )
         return cleaned
 
-    async def get_ba_disconnect_grace_sec(self, default_sec: int = 60) -> int:
+    async def get_ba_disconnect_grace_sec(self, default_sec: int = 300) -> int:
         """Return configured disconnect hold duration in seconds (0 = until removed manually)."""
         raw = await self.get_local_config("ba_disconnect_grace_sec")
         if raw is None:

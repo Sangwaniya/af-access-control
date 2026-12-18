@@ -1,0 +1,82 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR System Starting</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text); font-family: var(--font-body);
+      height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 20px;
+    }
+    .boot-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 36px 48px; text-align: center; max-width: 560px; width: 90%;
+      display: flex; flex-direction: column; align-items: center; gap: 14px;
+    }
+    .station { font-family: var(--font-display); font-size: 2.2rem; letter-spacing: 0.06em; font-weight: 700; }
+    .gate { font-family: var(--font-mono); font-size: 0.95rem; color: var(--muted); }
+    .motto { font-family: var(--font-devanagari); font-size: 1.15rem; color: var(--gold); }
+    .status { font-family: var(--font-mono); font-size: 1rem; letter-spacing: 0.12em; margin-top: 8px; }
+    .progress-track { width: 100%; height: 6px; background: var(--surface); border-radius: 999px; overflow: hidden; }
+    .progress-bar { width: 45%; height: 100%; background: var(--accent); transition: width 400ms ease; }
+  </style>
+</head>
+<body>
+  <div id="boot-3d" style="position:fixed;inset:0;pointer-events:none;z-index:0;"></div>
+  <main class="boot-card hud-frame" style="position:relative;z-index:1;">
+    <div id="boot-logo" class="logo-slot" style="gap:12px;flex-wrap:wrap;"><span class="logo-placeholder">IAF ROUNDEL</span></div>
+    <div class="tricolour-rule tricolour-wipe"></div>
+    <h1 id="boot-station" class="station">AIR FORCE STATION SULUR</h1>
+    <div id="boot-gate" class="gate">MAIN GATE</div>
+    <div id="boot-motto" class="motto">नभः स्पृशं दीप्तम्</div>
+    <div id="boot-status" class="status">SYSTEM STARTING...</div>
+    <div class="progress-track"><div id="boot-bar" class="progress-bar"></div></div>
+    <a id="boot-skip" href="/display" style="font-family:var(--font-mono);font-size:0.78rem;color:var(--muted);margin-top:6px;">Skip Intro &rarr;</a>
+  </main>
+  <script src="/static/scene3d.js" defer></script>
+  <script>
+    (async function () {
+      const p = new URLSearchParams(window.location.search);
+      document.getElementById("boot-skip").href = "/display" + window.location.search;
+      function tile(asset, alt, cls, ph) {
+        if (asset && asset.url) {
+          const dev = asset.official ? "" : `<span class="dev-asset-tag">DEV ASSET</span>`;
+          return `<div class="insignia-tile"><img class="insignia-img ${cls}" src="${asset.url}" alt="${alt}" />${dev}</div>`;
+        }
+        return `<span class="logo-placeholder">${ph}</span>`;
+      }
+      try {
+        const b = await (await fetch("/api/v1/branding")).json();
+        document.documentElement.setAttribute("data-theme", p.get("theme") || b.theme || "default");
+        document.getElementById("boot-station").textContent = b.station_name || "ANPR GATE MONITOR";
+        document.getElementById("boot-gate").textContent = b.gate_name || "MAIN GATE";
+        const mottoEl = document.getElementById("boot-motto");
+        if (b.motto_enabled && b.motto_text) { mottoEl.textContent = b.motto_text; } else { mottoEl.style.display = "none"; }
+        const assets = b.assets || {};
+        document.getElementById("boot-logo").innerHTML =
+          tile(assets.iaf_roundel, "IAF Roundel", "insignia-roundel", "IAF ROUNDEL") +
+          tile(assets.iaf_ensign, "IAF Ensign", "insignia-ensign", "IAF ENSIGN");
+        if (window.AnprScene3D) {
+          window.AnprScene3D.mount({ container: document.getElementById("boot-3d"), mode: "boot", profile: p.get("motion") || b.ui_motion || "cinematic" });
+        }
+      } catch (_) {}
+      async function poll() {
+        try {
+          const r = await fetch("/api/v1/health");
+          if (r.ok) {
+            document.getElementById("boot-bar").style.width = "100%";
+            setTimeout(() => { window.location.href = "/display" + window.location.search; }, 400);
+            return;
+          }
+        } catch (_) {}
+        setTimeout(poll, 1500);
+      }
+      poll();
+    })();
+  </script>
+</body>
+</html>

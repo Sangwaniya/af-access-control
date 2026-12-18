@@ -2,6 +2,8 @@ import type {
   IdentityDetailResponse,
   PassCardFieldPlacement,
   PassCardLayoutConfig,
+  QrStickySlipResponse,
+  VehicleDetailResponse,
   VisitorPassResponse,
 } from "../api/types";
 import {
@@ -344,4 +346,372 @@ export async function renderPassCardCanvas(
       ctx.fillText(`• ${term}`, 14, startY + (idx + 1) * stepY, widthPx - 28);
     });
   }
+}
+
+export function canvasToPngBase64(canvas: HTMLCanvasElement): string {
+  const dataUrl = canvas.toDataURL("image/png");
+  const idx = dataUrl.indexOf(",");
+  return idx >= 0 ? dataUrl.slice(idx + 1) : dataUrl;
+}
+
+export async function combineDataUrlsToA4PngBase64(
+  dataUrls: Array<string | null | undefined>
+): Promise<string> {
+  const validUrls = dataUrls.filter((u): u is string => Boolean(u));
+  const canvas = document.createElement("canvas");
+  // Crisp ~150 DPI A4 sheet canvas (1240 x 1754)
+  canvas.width = 1240;
+  canvas.height = 1754;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Canvas rendering unavailable in this browser");
+  }
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  const paddingX = 80;
+  const paddingY = 80;
+  const gapY = 56;
+  const maxCardW = canvas.width - paddingX * 2;
+  const slotCount = Math.max(1, validUrls.length);
+  const maxCardH = Math.floor(
+    (canvas.height - paddingY * 2 - gapY * (slotCount - 1)) / slotCount
+  );
+
+  let cursorY = paddingY;
+  for (const url of validUrls) {
+    const img = await loadImage(url);
+    if (!img || !img.width || !img.height) continue;
+    const scale = Math.min(maxCardW / img.width, maxCardH / img.height);
+    const drawW = Math.round(img.width * scale);
+    const drawH = Math.round(img.height * scale);
+    const drawX = Math.round((canvas.width - drawW) / 2);
+    ctx.drawImage(img, drawX, cursorY, drawW, drawH);
+    cursorY += drawH + gapY;
+  }
+  return canvasToPngBase64(canvas);
+}
+
+function drawPassKvRow(
+  ctx: CanvasRenderingContext2D,
+  label: string,
+  value: string,
+  x: number,
+  y: number,
+  maxWidth: number
+): number {
+  ctx.fillStyle = "#475569";
+  ctx.font = "700 18px sans-serif";
+  ctx.fillText(label.toUpperCase(), x, y, maxWidth);
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "600 22px sans-serif";
+  ctx.fillText(value || "—", x, y + 24, maxWidth);
+  return y + 58;
+}
+
+export async function renderStationSlipToPngBase64(params: {
+  identity: IdentityDetailResponse;
+  qrSlip: QrStickySlipResponse | null;
+  photoDataUrl: string | null;
+  qrDataUrl: string | null;
+}): Promise<string> {
+  const { identity, qrSlip, photoDataUrl, qrDataUrl } = params;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1200;
+  canvas.height = 820;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas rendering unavailable");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+  ctx.strokeStyle = "#0f172a";
+  ctx.lineWidth = 5;
+  ctx.strokeRect(18, 18, canvas.width - 36, canvas.height - 36);
+
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(18, 18, canvas.width - 36, 98);
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "top";
+  ctx.font = "800 30px sans-serif";
+  ctx.fillText("AIR FORCE STATION SULUR (43 WING)", 42, 34);
+  ctx.font = "600 19px sans-serif";
+  ctx.fillStyle = "#cbd5e1";
+  ctx.fillText("STATION SECURITY ACCESS PASS & QR STICKY-SLIP", 42, 74);
+
+  ctx.fillStyle = "#22c55e";
+  ctx.font = "700 22px monospace";
+  ctx.textAlign = "right";
+  ctx.fillText(`${identity.status} · ${identity.display_pass_code}`, canvas.width - 42, 52);
+  ctx.textAlign = "left";
+
+  // Left media column: photo + QR
+  const leftX = 48;
+  let mediaY = 144;
+  if (photoDataUrl) {
+    const photoImg = await loadImage(photoDataUrl);
+    if (photoImg) {
+      ctx.drawImage(photoImg, leftX + 34, mediaY, 172, 200);
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(leftX + 34, mediaY, 172, 200);
+      mediaY += 220;
+    }
+  }
+  if (qrDataUrl) {
+    const qrImg = await loadImage(qrDataUrl);
+    if (qrImg) {
+      ctx.drawImage(qrImg, leftX + 10, mediaY, 220, 220);
+      mediaY += 234;
+    }
+  }
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "700 18px monospace";
+  ctx.fillText(
+    identity.device_pin !== null
+      ? `FRT PIN: ${identity.device_pin} · Slip v${qrSlip?.qr_slip_version ?? 1}`
+      : "NO GATE PIN",
+    leftX + 10,
+    mediaY,
+    240
+  );
+
+  // Right metadata column
+  const col1X = 330;
+  const col2X = 760;
+  ctx.fillStyle = "#0f172a";
+  ctx.font = "800 32px sans-serif";
+  const displayName = `${identity.rank_or_title ? `${identity.rank_or_title} ` : ""}${identity.full_name}`;
+  ctx.fillText(displayName, col1X, 142, canvas.width - col1X - 42);
+
+  let y1 = 196;
+  let y2 = 196;
+  y1 = drawPassKvRow(ctx, "Category", humanCategoryLabel(identity.category), col1X, y1, 400);
+  y2 = drawPassKvRow(ctx, "Pass Number", identity.display_pass_code, col2X, y2, 380);
+  y1 = drawPassKvRow(
+    ctx,
+    "Residency",
+    `${humanResidencyLabel(identity.residency_type)}${identity.quarter_or_address ? ` · ${identity.quarter_or_address}` : ""}`,
+    col1X,
+    y1,
+    400
+  );
+  y2 = drawPassKvRow(
+    ctx,
+    "Service / Ref No",
+    identity.service_or_emp_no ?? identity.unit_or_org ?? "—",
+    col2X,
+    y2,
+    380
+  );
+  y1 = drawPassKvRow(
+    ctx,
+    "Validity Window (24H)",
+    `${identity.valid_from} ${(identity.valid_from_time ?? "00:00").slice(0, 5)} -> ${identity.valid_until} ${(identity.valid_until_time ?? "23:59").slice(0, 5)} IST`,
+    col1X,
+    y1,
+    400
+  );
+  y2 = drawPassKvRow(
+    ctx,
+    "PV Status / Ref",
+    identity.pv_reference_no ?? identity.pv_status,
+    col2X,
+    y2,
+    380
+  );
+
+  const permittedGates =
+    identity.gate_permissions
+      .filter((g) => g.is_allowed)
+      .map((g) => `${humanGateLabel(g.gate_id)}${g.window_code ? ` (${g.window_code})` : ""}`)
+      .join(", ") || "No physical gate access";
+  const rowBottom = Math.max(y1, y2);
+  drawPassKvRow(ctx, "Permitted Gates", permittedGates, col1X, rowBottom, canvas.width - col1X - 48);
+
+  const approverLabel = `${identity.approval_lineage.created_approval.approver_rank} ${identity.approval_lineage.created_approval.approver_full_name}`;
+  ctx.strokeStyle = "#94a3b8";
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(42, canvas.height - 76);
+  ctx.lineTo(canvas.width - 42, canvas.height - 76);
+  ctx.stroke();
+
+  ctx.fillStyle = "#475569";
+  ctx.font = "600 17px sans-serif";
+  ctx.fillText(
+    `Authorized By: ${approverLabel} (${identity.approval_lineage.created_approval.approved_at.slice(0, 10)})`,
+    42,
+    canvas.height - 58
+  );
+  ctx.textAlign = "right";
+  ctx.fillText("DPDP-23 Compliant · Surrender at Pass Section on Expiry", canvas.width - 42, canvas.height - 58);
+  ctx.textAlign = "left";
+
+  return canvasToPngBase64(canvas);
+}
+
+export async function renderVisitorPassToPngBase64(params: {
+  pass: VisitorPassResponse;
+  photoDataUrl: string | null;
+  zoneLabel: string;
+  validFromText: string;
+  validUntilText: string;
+}): Promise<string> {
+  const { pass, photoDataUrl, zoneLabel, validFromText, validUntilText } = params;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1120;
+  canvas.height = 760;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas rendering unavailable");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#0f172a";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(18, 18, canvas.width - 36, canvas.height - 36);
+
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(18, 18, canvas.width - 36, 86);
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "top";
+  ctx.font = "800 28px sans-serif";
+  ctx.fillText("AFS SULUR · VISITOR GATE PASS", 42, 42);
+  ctx.textAlign = "right";
+  ctx.font = "700 26px monospace";
+  ctx.fillText(pass.printable_pass_summary.pass_number, canvas.width - 42, 42);
+  ctx.textAlign = "left";
+
+  let textStartX = 46;
+  if (photoDataUrl) {
+    const img = await loadImage(photoDataUrl);
+    if (img) {
+      ctx.drawImage(img, 46, 134, 170, 200);
+      ctx.strokeStyle = "#94a3b8";
+      ctx.lineWidth = 2;
+      ctx.strokeRect(46, 134, 170, 200);
+      textStartX = 248;
+    }
+  }
+
+  let y = 136;
+  const maxW = canvas.width - textStartX - 46;
+  y = drawPassKvRow(
+    ctx,
+    "Visitor",
+    `${pass.printable_pass_summary.visitor_full_name}${pass.visitor_gender ? ` (${pass.visitor_gender})` : ""}`,
+    textStartX,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(
+    ctx,
+    "Visit / Place",
+    `${pass.visit_kind ?? "CASUAL"}${pass.place_of_visit ? ` · ${pass.place_of_visit}` : ""}`,
+    textStartX,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(
+    ctx,
+    "Zone & Subzones",
+    `${zoneLabel} (${pass.printable_pass_summary.granular_subzones.join(", ") || "General"})`,
+    textStartX,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(
+    ctx,
+    "RFID Card",
+    pass.printable_pass_summary.rfid_card_label ?? "No RFID Card",
+    textStartX,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(
+    ctx,
+    "Host & Escort",
+    `${pass.printable_pass_summary.host_summary}${pass.printable_pass_summary.escort_summary ? ` · Escort: ${pass.printable_pass_summary.escort_summary}` : ""}`,
+    46,
+    Math.max(y, 360),
+    canvas.width - 92
+  );
+  y = drawPassKvRow(
+    ctx,
+    "Valid IST (24H)",
+    `${validFromText} -> ${validUntilText}`,
+    46,
+    y,
+    canvas.width - 92
+  );
+  drawPassKvRow(
+    ctx,
+    "DPDP-23 Verification & Seal",
+    `${pass.printable_pass_summary.id_redaction_status} · Sealed By: ${pass.printable_pass_summary.approved_by}`,
+    46,
+    y,
+    canvas.width - 92
+  );
+
+  return canvasToPngBase64(canvas);
+}
+
+export async function renderVehiclePermitToPngBase64(params: {
+  vehicle: VehicleDetailResponse;
+  permitWindowText: string;
+}): Promise<string> {
+  const { vehicle, permitWindowText } = params;
+  const canvas = document.createElement("canvas");
+  canvas.width = 1040;
+  canvas.height = 640;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("Canvas rendering unavailable");
+
+  ctx.fillStyle = "#ffffff";
+  ctx.fillRect(0, 0, canvas.width, canvas.height);
+  ctx.strokeStyle = "#0f172a";
+  ctx.lineWidth = 4;
+  ctx.strokeRect(18, 18, canvas.width - 36, canvas.height - 36);
+
+  ctx.fillStyle = "#0f172a";
+  ctx.fillRect(18, 18, canvas.width - 36, 82);
+  ctx.fillStyle = "#ffffff";
+  ctx.textBaseline = "top";
+  ctx.font = "800 26px sans-serif";
+  ctx.fillText("AIR FORCE STATION SULUR — VEHICLE PERMIT", 42, 42);
+  ctx.textAlign = "right";
+  ctx.font = "700 24px monospace";
+  ctx.fillText(vehicle.station_permit_no ?? vehicle.plate_number_normalized, canvas.width - 42, 44);
+  ctx.textAlign = "left";
+
+  let y = 132;
+  const maxW = canvas.width - 92;
+  y = drawPassKvRow(
+    ctx,
+    "Registration",
+    `${vehicle.plate_number_normalized} (${vehicle.vehicle_category})`,
+    46,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(
+    ctx,
+    "Owner",
+    `${vehicle.owner_rank_or_title ? `${vehicle.owner_rank_or_title} ` : ""}${vehicle.owner_full_name} (${vehicle.owner_display_pass_code})`,
+    46,
+    y,
+    maxW
+  );
+  y = drawPassKvRow(ctx, "Make & Color", `${vehicle.make_model} · ${vehicle.color}`, 46, y, maxW);
+  y = drawPassKvRow(ctx, "Permit Window (24H)", permitWindowText, 46, y, maxW);
+  drawPassKvRow(
+    ctx,
+    "Compliance Tier & RFID",
+    `Tier: ${vehicle.compliance_report.alert_tier} · RFID Tag: ${vehicle.rfid_tag_uid ?? "None"}`,
+    46,
+    y,
+    maxW
+  );
+
+  return canvasToPngBase64(canvas);
 }

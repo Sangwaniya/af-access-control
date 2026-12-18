@@ -93,6 +93,21 @@ APPROVER_ACTION_POLICY_GOVERNANCE = "POLICY_GOVERNANCE_MUTATION"
 APPROVER_ACTION_SYSTEM_UPGRADE = "SYSTEM_UPGRADE"
 _CUSTOM_FIELD_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,63}$")
 _RULE_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+_SPONSOR_CODE_RE = re.compile(r"^[A-Z0-9][A-Z0-9_-]{1,63}$")
+DEFAULT_INDIAN_MILITARY_PLATE_REGEX = (
+    r"^(?:(?:↑|\^|BA)\d{2}[A-Z]\d{4,7}[A-Z]"
+    r"|\d{2}BH\d{4}[A-Z]{1,2}|[A-Z]{2}\d{1,2}[A-Z]{0,3}\d{1,4})$"
+)
+
+
+def normalize_sponsor_code(value: Any) -> str:
+    """Validate and normalize a Sponsor Classification code from DB catalog or enum."""
+    raw = value.value if isinstance(value, SponsorType) else str(value)
+    cleaned = re.sub(r"[^A-Z0-9_-]+", "_", raw.strip().upper()).strip("_-")
+    if not cleaned or _SPONSOR_CODE_RE.fullmatch(cleaned) is None:
+        raise ValueError("sponsor_type must be 2..64 uppercase A-Z, 0-9, '-', or '_' characters")
+    return _assert_dpdp_safe_str(cleaned, "sponsor_type")
+
 
 DEFAULT_MAX_VALIDITY_DAYS_BY_CATEGORY: dict[str, int] = {
     StationCategory.IAF_SERVING.value: 1827,
@@ -438,7 +453,7 @@ class SponsorSummaryView(_ImmutableContract):
     sponsor_service_or_emp_no: str | None = None
     sponsor_full_name: str
     sponsor_rank_or_title: str | None = None
-    sponsor_type: SponsorType
+    sponsor_type: str
     relationship_label: str
     quarter_no: str | None = None
     is_primary_sponsor: bool
@@ -932,6 +947,7 @@ class GateTransactionResponse(_ResponseContract):
     decision: PunchDecision
     resulting_presence: PresenceState | None
     approver_lineage_snapshot: dict[str, Any] | None
+    manual_action_by: str | None = None
 
 
 class AuditLedgerEntryResponse(_ImmutableContract):
@@ -964,10 +980,15 @@ class SponsorAssignmentInput(_ImmutableContract):
     """Sponsor linkage descriptor used for dependents, servants, and guests."""
 
     sponsor_identity_id: UUID
-    sponsor_type: SponsorType
+    sponsor_type: str
     relationship_label: str
     quarter_no: str | None = None
     is_primary_sponsor: bool = False
+
+    @field_validator("sponsor_type", mode="before")
+    @classmethod
+    def _validate_sponsor_type_code(cls, value: Any) -> str:
+        return normalize_sponsor_code(value)
 
     @field_validator("relationship_label")
     @classmethod
@@ -1308,12 +1329,17 @@ class DependentFamilyEnrollRequest(_BaseIdentityEnrollRequest):
     )
     category: StationCategory = StationCategory.FAMILY_DEPENDENT
     sponsor_identity_id: UUID
-    sponsor_type: SponsorType = SponsorType.AF_PERSONNEL
+    sponsor_type: str = SponsorType.AF_PERSONNEL.value
     relationship_label: str
     quarter_no: str | None = None
     service_or_emp_no: str | None = None
     is_govt_employee: bool = False
     residency_type: str = ResidencyType.INSIDE_QUARTER.value
+
+    @field_validator("sponsor_type", mode="before")
+    @classmethod
+    def _validate_dep_sponsor_type(cls, value: Any) -> str:
+        return normalize_sponsor_code(value)
 
     @field_validator("relationship_label")
     @classmethod
@@ -1390,13 +1416,18 @@ class ContractorInstitutionalEnrollRequest(_BaseIdentityEnrollRequest):
     org_prefix: str | None = None
     service_or_emp_no: str | None = None
     parent_contractor_id: UUID | None = None
-    sponsor_type: SponsorType = SponsorType.LABOUR_SUPERVISOR
+    sponsor_type: str = SponsorType.LABOUR_SUPERVISOR.value
     relationship_label: str = "CONTRACT_WORKER"
     is_org_anchor_only: bool = False
     pv_status: PoliceVerificationStatus = PoliceVerificationStatus.NOT_REQUIRED
     pv_reference_no: str | None = None
     pv_reference_date: date | None = None
     pv_valid_until: date | None = None
+
+    @field_validator("sponsor_type", mode="before")
+    @classmethod
+    def _validate_con_sponsor_type(cls, value: Any) -> str:
+        return normalize_sponsor_code(value)
 
     @field_validator("org_prefix", "service_or_emp_no", "pv_reference_no")
     @classmethod
@@ -1513,10 +1544,15 @@ class AddSponsorRequest(_ImmutableContract):
     """Attach an additional active quarter sponsor to an existing domestic servant."""
 
     sponsor_identity_id: UUID
-    sponsor_type: SponsorType
+    sponsor_type: str
     relationship_label: str = "DOMESTIC_HELPER"
     quarter_no: str | None = None
     is_primary_sponsor: bool = False
+
+    @field_validator("sponsor_type", mode="before")
+    @classmethod
+    def _validate_add_sponsor_type(cls, value: Any) -> str:
+        return normalize_sponsor_code(value)
 
     @field_validator("relationship_label")
     @classmethod
@@ -2588,6 +2624,70 @@ def evaluate_bidirectional_direction(
     return (PunchDecision.ACCEPTED_OUT, PresenceState.OUTSIDE)
 
 
+def evaluate_oneway_gate_direction(
+    target_presence: PresenceState,
+    current_state: PresenceState,
+    last_accepted_at: datetime | None,
+    event_time: datetime,
+    cooldown_sec: int = 60,
+) -> tuple[PunchDecision, PresenceState]:
+    """Apply dedicated one-way Entry or Exit lane rules without flipping direction.
+
+    Repeat punches on an Entry-only terminal stay INSIDE (never mark OUTSIDE);
+    repeat punches on an Exit-only terminal stay OUTSIDE (never mark INSIDE).
+    """
+    if cooldown_sec < 0:
+        raise ValueError("cooldown_sec must be non-negative")
+
+    within_cooldown = False
+    if last_accepted_at is not None:
+        if (last_accepted_at.tzinfo is None) != (event_time.tzinfo is None):
+            raise ValueError("last_accepted_at and event_time must share timezone awareness")
+        elapsed_sec = (event_time - last_accepted_at).total_seconds()
+        within_cooldown = 0 <= elapsed_sec < cooldown_sec
+
+    if target_presence is PresenceState.INSIDE:
+        if current_state is PresenceState.INSIDE and within_cooldown:
+            return (PunchDecision.DUPLICATE_IGNORED, PresenceState.INSIDE)
+        return (PunchDecision.ACCEPTED_IN, PresenceState.INSIDE)
+
+    if current_state is PresenceState.OUTSIDE and within_cooldown:
+        return (PunchDecision.DUPLICATE_IGNORED, PresenceState.OUTSIDE)
+    return (PunchDecision.ACCEPTED_OUT, PresenceState.OUTSIDE)
+
+
+def evaluate_anpr_direction(
+    direction: Literal["IN", "OUT", "AUTO"],
+    current_state: PresenceState,
+    last_accepted_at: datetime | None,
+    event_time: datetime,
+    cooldown_sec: int = 60,
+) -> tuple[PunchDecision, PresenceState]:
+    """Evaluate ANPR gate movement direction honoring explicit camera IN/OUT or AUTO."""
+    if direction == "IN":
+        return evaluate_oneway_gate_direction(
+            PresenceState.INSIDE,
+            current_state,
+            last_accepted_at,
+            event_time,
+            cooldown_sec=cooldown_sec,
+        )
+    if direction == "OUT":
+        return evaluate_oneway_gate_direction(
+            PresenceState.OUTSIDE,
+            current_state,
+            last_accepted_at,
+            event_time,
+            cooldown_sec=cooldown_sec,
+        )
+    return evaluate_bidirectional_direction(
+        current_state,
+        last_accepted_at,
+        event_time,
+        cooldown_sec=cooldown_sec,
+    )
+
+
 class CertificateComplianceItem(_ImmutableContract):
     """Per-certificate expiry evaluation badge for 22-inch Sentry UI and 55-inch TV."""
 
@@ -2803,6 +2903,88 @@ class VehicleDetailResponse(_ResponseContract):
     updated_at: datetime
 
 
+class AnprVehicleDetailsSummary(_ImmutableContract):
+    """Full vehicle, permit, owner, and certificate metadata returned on ANPR scan."""
+
+    vehicle_pass_code: str
+    vehicle_category: VehicleCategory
+    make_model: str
+    color: str
+    station_permit_no: str | None = None
+    permit_valid_from: date
+    permit_valid_until: date
+    rc_number: str | None = None
+    rc_expiry: date | None = None
+    dl_number: str | None = None
+    dl_holder_name: str | None = None
+    dl_expiry: date | None = None
+    insurance_policy_no: str | None = None
+    insurance_provider: str | None = None
+    insurance_expiry: date | None = None
+    puc_number: str | None = None
+    puc_expiry: date | None = None
+    status: VehicleStatus
+    status_reason: str | None = None
+    is_blacklisted: bool = False
+    blacklist_reason: str | None = None
+    presence_state: PresenceState
+    owner_display_pass_code: str | None = None
+    owner_service_or_emp_no: str | None = None
+    owner_full_name: str | None = None
+    owner_rank_or_title: str | None = None
+    owner_status: IdentityStatus | None = None
+
+
+def build_anpr_vehicle_details_summary(
+    vehicle: Any,
+    owner: Any | None = None,
+) -> AnprVehicleDetailsSummary:
+    """Build full vehicle and owner summary from either ORM models or Edge cache items."""
+    owner_status = (
+        getattr(owner, "status", None)
+        if owner is not None
+        else getattr(vehicle, "owner_status", None)
+    )
+    owner_full_name = (
+        getattr(owner, "full_name", None)
+        if owner is not None
+        else getattr(vehicle, "owner_summary", None)
+    )
+    return AnprVehicleDetailsSummary(
+        vehicle_pass_code=vehicle.vehicle_pass_code,
+        vehicle_category=vehicle.vehicle_category,
+        make_model=vehicle.make_model,
+        color=vehicle.color,
+        station_permit_no=getattr(vehicle, "station_permit_no", None),
+        permit_valid_from=vehicle.permit_valid_from,
+        permit_valid_until=vehicle.permit_valid_until,
+        rc_number=getattr(vehicle, "rc_number", None),
+        rc_expiry=getattr(vehicle, "rc_expiry", None),
+        dl_number=getattr(vehicle, "dl_number", None),
+        dl_holder_name=getattr(vehicle, "dl_holder_name", None),
+        dl_expiry=getattr(vehicle, "dl_expiry", None),
+        insurance_policy_no=getattr(vehicle, "insurance_policy_no", None),
+        insurance_provider=getattr(vehicle, "insurance_provider", None),
+        insurance_expiry=getattr(vehicle, "insurance_expiry", None),
+        puc_number=getattr(vehicle, "puc_number", None),
+        puc_expiry=getattr(vehicle, "puc_expiry", None),
+        status=vehicle.status,
+        status_reason=getattr(vehicle, "status_reason", None),
+        is_blacklisted=bool(getattr(vehicle, "is_blacklisted", False)),
+        blacklist_reason=getattr(vehicle, "blacklist_reason", None),
+        presence_state=vehicle.presence_state,
+        owner_display_pass_code=(
+            getattr(owner, "display_pass_code", None) if owner is not None else None
+        ),
+        owner_service_or_emp_no=(
+            getattr(owner, "service_or_emp_no", None) if owner is not None else None
+        ),
+        owner_full_name=owner_full_name,
+        owner_rank_or_title=getattr(owner, "rank_or_title", None) if owner is not None else None,
+        owner_status=owner_status,
+    )
+
+
 class AnprScanEventRequest(_ImmutableContract):
     """RTX 3050 Edge ANPR / Sentry manual plate scan contract."""
 
@@ -2810,10 +2992,20 @@ class AnprScanEventRequest(_ImmutableContract):
     gate_id: str
     lane_type: LaneType = LaneType.FOUR_WHEELER
     camera_id: str | None = None
+    direction: Literal["IN", "OUT", "AUTO"] = "AUTO"
     ocr_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     scanned_at: datetime | None = None
     duplicate_cooldown_sec: int = Field(default=60, ge=0, le=3600)
+    save_only_if_valid: bool = False
     source_mode: Literal["EDGE_ANPR_GPU", "SENTRY_MANUAL"] = "EDGE_ANPR_GPU"
+
+    @field_validator("direction", mode="before")
+    @classmethod
+    def _normalize_anpr_direction(cls, value: Any) -> str:
+        text = str(value or "AUTO").strip().upper()
+        if text not in {"IN", "OUT", "AUTO"}:
+            raise ValueError("direction must be one of IN, OUT, or AUTO")
+        return text
 
     @field_validator("raw_plate_text")
     @classmethod
@@ -2844,19 +3036,22 @@ class AnprScanEventRequest(_ImmutableContract):
 
 
 class AnprGateDecisionResponse(_ImmutableContract):
-    """Persisted ANPR gate decision paired with 55-inch Smart TV HDMI-2 banner payload."""
+    """ANPR gate decision paired with 55-inch Smart TV HDMI-2 banner and full details."""
 
-    log_id: UUID
+    log_id: UUID | None = None
     scanned_at: datetime
     gate_id: str
     lane_type: LaneType
     camera_id: str | None
+    direction_requested: Literal["IN", "OUT", "AUTO"] = "AUTO"
     source_mode: str
     plate_number_normalized: str
     plate_format: PlateFormat
     ocr_confidence: float
     vehicle_id: UUID | None
     owner_identity_id: UUID | None
+    persisted: bool = True
+    is_registered: bool = True
     alert_tier: ComplianceAlertTier
     primary_reason: str
     movement_decision: PunchDecision
@@ -2865,6 +3060,7 @@ class AnprGateDecisionResponse(_ImmutableContract):
     ba_check_prompt_required: bool = False
     compliance_report: VehicleComplianceReport
     led_banner: GateLedVehicleBannerPayload
+    vehicle_details: AnprVehicleDetailsSummary | None = None
 
 
 class TriggerRemoteEnrollRequest(_ImmutableContract):
@@ -3235,6 +3431,7 @@ class CommandLogSearchItem(_ImmutableContract):
     decision: PunchDecision
     resulting_presence: PresenceState | None
     approver_lineage_snapshot: dict[str, Any] | None
+    manual_action_by: str | None = None
 
 
 class CustomFieldDefinition(_ImmutableContract):
@@ -4120,6 +4317,7 @@ class OfflineVehicleAnprPayload(_ImmutableContract):
     plate_format: PlateFormat
     lane_type: LaneType = LaneType.FOUR_WHEELER
     camera_id: str | None = None
+    direction_requested: Literal["IN", "OUT", "AUTO"] = "AUTO"
     ocr_confidence: float = Field(default=1.0, ge=0.0, le=1.0)
     source_mode: Literal["EDGE_ANPR_GPU", "SENTRY_MANUAL"] = "EDGE_ANPR_GPU"
     vehicle_id: UUID | None = None
@@ -4765,6 +4963,91 @@ class EdgeAnprCameraHealth(_ImmutableContract):
     events_seen: int = 0
 
 
+class EdgeScannerDeviceItem(_ImmutableContract):
+    """Connected USB/eSCL/SANE/WIA document scanner discovered on a workstation."""
+
+    device_id: str = Field(min_length=1, max_length=256)
+    display_name: str = Field(min_length=1, max_length=256)
+    vendor: str | None = None
+    model: str | None = None
+    backend: Literal["SANE", "WIA", "ESCL", "MOCK"] = "SANE"
+    is_ready: bool = True
+
+
+class EdgePrinterDeviceItem(_ImmutableContract):
+    """Connected USB/CUPS/IPP printer queue available on a workstation."""
+
+    queue_name: str = Field(min_length=1, max_length=256)
+    display_name: str = Field(min_length=1, max_length=256)
+    port_or_uri: str | None = None
+    is_default: bool = False
+    state: Literal["IDLE", "PRINTING", "PAUSED", "UNKNOWN"] = "IDLE"
+
+
+class EdgeDocumentScannerStatusResponse(_ImmutableContract):
+    """Live workstation USB/eSCL document scanner readiness snapshot."""
+
+    enabled: bool
+    state: EdgeHardwareDeviceState
+    devices: list[EdgeScannerDeviceItem] = Field(default_factory=list)
+    default_device_id: str | None = None
+    detail: str | None = None
+
+
+class EdgePrinterStatusResponse(_ImmutableContract):
+    """Live workstation USB/CUPS printer readiness snapshot."""
+
+    enabled: bool
+    state: EdgeHardwareDeviceState
+    printers: list[EdgePrinterDeviceItem] = Field(default_factory=list)
+    default_printer_name: str | None = None
+    detail: str | None = None
+
+
+class EdgeDocumentScanRequest(_ImmutableContract):
+    """Trigger a local flatbed/ADF document or ID card scan on the workstation."""
+
+    device_id: str | None = Field(default=None, max_length=256)
+    dpi: int = Field(default=200, ge=75, le=1200)
+    color_mode: Literal["COLOR", "GRAY"] = "COLOR"
+    output_format: Literal["JPEG", "PNG", "PDF"] = "JPEG"
+
+
+class EdgeDocumentScanResponse(_ImmutableContract):
+    """Scanned document or ID card image returned from workstation memory."""
+
+    device_id: str
+    device_name: str
+    mime_type: Literal["image/jpeg", "image/png", "application/pdf"]
+    filename: str
+    byte_size: int
+    dpi: int
+    content_b64: str
+    scanned_at: datetime
+
+
+class EdgeDocumentPrintRequest(_ImmutableContract):
+    """Send a rendered pass slip, card, or permit directly to a local workstation printer."""
+
+    printer_name: str | None = Field(default=None, max_length=256)
+    job_title: str = Field(default="Trident Station Pass", min_length=1, max_length=128)
+    mime_type: Literal["image/png", "image/jpeg", "application/pdf"] = "image/png"
+    content_b64: str = Field(min_length=8, max_length=15_000_000)
+    copies: int = Field(default=1, ge=1, le=20)
+    page_size: Literal["A4", "LETTER", "CARD_CR80", "AUTO"] = "A4"
+
+
+class EdgeDocumentPrintResponse(_ImmutableContract):
+    """Confirmation from CUPS/Windows print spooler for a dispatched pass print job."""
+
+    printer_name: str
+    job_id: str
+    job_title: str
+    copies: int
+    printed_at: datetime
+    detail: str
+
+
 class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     """Workstation-local peripheral capability & live readiness snapshot."""
 
@@ -4773,7 +5056,7 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     ba_gate_id: str | None = None
     ba_punch_direction: Literal["IN", "OUT", "BOTH"] = "IN"
     ba_device_serials: list[str] = Field(default_factory=list)
-    ba_disconnect_grace_sec: int = Field(default=60, ge=0, le=3600)
+    ba_disconnect_grace_sec: int = Field(default=300, ge=0, le=3600)
     ba_first_time_setup_required: bool = False
     operating_mode: EdgeOperatingMode
     qr_reader_enabled: bool
@@ -4784,6 +5067,14 @@ class EdgeHardwareCapabilitiesResponse(_ImmutableContract):
     adb_device_model: str | None = None
     anpr_enabled: bool
     anpr_cameras: list[EdgeAnprCameraHealth] = Field(default_factory=list)
+    document_scanner_enabled: bool = False
+    document_scanner_status: EdgeHardwareDeviceState = (
+        EdgeHardwareDeviceState.DISABLED_ON_THIS_WORKSTATION
+    )
+    document_scanner_devices: list[EdgeScannerDeviceItem] = Field(default_factory=list)
+    printer_enabled: bool = False
+    printer_status: EdgeHardwareDeviceState = EdgeHardwareDeviceState.DISABLED_ON_THIS_WORKSTATION
+    printer_devices: list[EdgePrinterDeviceItem] = Field(default_factory=list)
 
 
 class WorkstationBaConfigUpdateRequest(_ImmutableContract):
@@ -4830,7 +5121,7 @@ class WorkstationBaConfigResponse(_ResponseContract):
     ba_gate_id: str
     punch_direction: Literal["IN", "OUT", "BOTH"] = "IN"
     device_serials: list[str] = Field(default_factory=list)
-    disconnect_grace_sec: int = 60
+    disconnect_grace_sec: int = 300
     ba_device_serial: str | None = None
     ba_first_time_setup_required: bool = False
     armed_active: bool = False
@@ -5405,6 +5696,94 @@ class FormTemplateResponse(_ResponseContract):
     updated_by_service_no: str
     created_at: datetime
     updated_at: datetime
+
+
+class StationSponsorTypeCreateRequest(_ImmutableContract):
+    """Create or upsert a Sponsor Classification option in Form Studio."""
+
+    sponsor_code: str = Field(min_length=2, max_length=64)
+    display_name: str = Field(min_length=2, max_length=128)
+    description: str | None = Field(default=None, max_length=240)
+
+    @field_validator("sponsor_code", mode="before")
+    @classmethod
+    def _validate_sponsor_code(cls, value: Any) -> str:
+        return normalize_sponsor_code(value)
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_sponsor_display(cls, value: str) -> str:
+        return _assert_dpdp_safe_str(
+            _normalize_required_text(value, "display_name"),
+            "display_name",
+        )
+
+    @field_validator("description")
+    @classmethod
+    def _validate_sponsor_desc(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+
+class StationSponsorTypeUpdateRequest(_ImmutableContract):
+    """Rename, update description, or toggle activation of a Sponsor Classification."""
+
+    display_name: str | None = Field(default=None, min_length=2, max_length=128)
+    description: str | None = Field(default=None, max_length=240)
+    is_active: bool | None = None
+
+    @field_validator("display_name")
+    @classmethod
+    def _validate_upd_display(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "display_name")
+        return _assert_dpdp_safe_str(cleaned, "display_name") if cleaned is not None else None
+
+    @field_validator("description")
+    @classmethod
+    def _validate_upd_desc(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "description")
+        return _assert_dpdp_safe_str(cleaned, "description") if cleaned is not None else None
+
+
+class StationSponsorTypeResponse(_ResponseContract):
+    """Persisted DB-backed Sponsor Classification catalog item."""
+
+    id: UUID
+    sponsor_code: str
+    display_name: str
+    description: str | None = None
+    is_builtin_default: bool
+    is_active: bool
+    created_at: datetime
+    updated_at: datetime
+
+
+class DeviceBulkCooldownRequest(_ImmutableContract):
+    """Push duplicate punch cooldown setting across all enabled ADMS terminals."""
+
+    duplicate_cooldown_sec: int = Field(ge=10, le=3600)
+    only_gate_terminals: bool = True
+
+
+class DeviceBulkCooldownResponse(_ImmutableContract):
+    """Summary of terminals updated and queued with ADMS duplicate interval commands."""
+
+    updated_device_count: int
+    queued_commands_count: int
+    duplicate_cooldown_sec: int
+    device_serials: list[str] = Field(default_factory=list)
+
+
+class BreathalyzerRemarksUpdateRequest(_ImmutableContract):
+    """Add or update Sentry/Admin post-test remarks on a recorded Breathalyzer check."""
+
+    notes: str | None = Field(default=None, max_length=240)
+
+    @field_validator("notes")
+    @classmethod
+    def _validate_notes(cls, value: str | None) -> str | None:
+        cleaned = _normalize_optional_text(value, "notes")
+        return _assert_dpdp_safe_str(cleaned, "notes") if cleaned is not None else None
 
 
 class FormTemplateVersionResponse(_ResponseContract):

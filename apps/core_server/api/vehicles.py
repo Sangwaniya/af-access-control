@@ -12,8 +12,11 @@ from core_server.db import get_db_session
 from core_server.security.approver_stamp import ApproverTicketManager
 from core_server.security.auth_rbac import (
     OperatorPrincipal,
+    WorkstationNodePrincipal,
     get_current_principal,
+    get_operator_or_edge_node,
     require_roles,
+    require_roles_or_edge_node,
 )
 from core_server.services.policy_governance_service import PolicyGovernanceService
 from core_server.services.vehicle_service import (
@@ -142,7 +145,10 @@ async def search_vehicles(
 @router.get("/{vehicle_id_or_plate}", response_model=VehicleDetailResponse)
 async def get_vehicle(
     vehicle_id_or_plate: str,
-    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    principal: Annotated[
+        OperatorPrincipal | WorkstationNodePrincipal,
+        Depends(get_operator_or_edge_node),
+    ],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     vehicle_service: Annotated[VehicleService, Depends(_get_vehicle_service)],
     as_of_date: date | None = None,
@@ -238,9 +244,9 @@ async def blacklist_or_suspend_vehicle(
 async def ingest_edge_anpr_event(
     payload: AnprScanEventRequest,
     principal: Annotated[
-        OperatorPrincipal,
+        OperatorPrincipal | WorkstationNodePrincipal,
         Depends(
-            require_roles(
+            require_roles_or_edge_node(
                 SystemRole.MASTER_ADMIN,
                 SystemRole.PASS_AUTHORIZER,
                 SystemRole.GATE_SENTRY,

@@ -42,7 +42,11 @@ from shared_contracts.enums import (
     VerificationMethod,
     VisitorPassStatus,
 )
-from shared_contracts.schemas import APPROVER_ACTION_PASS, mask_id_card_number
+from shared_contracts.schemas import (
+    APPROVER_ACTION_PASS,
+    EdgeHardwareCapabilitiesResponse,
+    mask_id_card_number,
+)
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
 
@@ -896,8 +900,8 @@ async def test_walkthrough_data_feeder_rbac_units_pass_studio_standby_admin_and_
         assert len(del_cmds) >= 1
 
 
-def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
-    """Verify Alembic 0001..0017 upgrade, Base.metadata schema parity & clean 0017 downgrade."""
+def test_alembic_0001_to_0018_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> None:
+    """Verify Alembic 0001..0018 upgrade, Base.metadata schema parity & clean 0018 downgrade."""
     from alembic.migration import MigrationContext
     from alembic.operations import Operations
 
@@ -920,6 +924,7 @@ def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path
         "0015_validity_24h_times.py",
         "0016_walkthrough_features_and_pass_studio.py",
         "0017_visitor_biometrics_and_tarang.py",
+        "0018_oneway_gates_sponsors_ba_remarks.py",
     )
     modules: list[Any] = []
     for idx, fname in enumerate(filenames, start=1):
@@ -929,7 +934,7 @@ def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path
         spec.loader.exec_module(mod)
         modules.append(mod)
 
-    engine = create_engine(f"sqlite:///{(tmp_path / 'alembic_0017.db').as_posix()}")
+    engine = create_engine(f"sqlite:///{(tmp_path / 'alembic_0018.db').as_posix()}")
     try:
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
@@ -940,7 +945,11 @@ def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path
         insp = inspect(engine)
         tables = set(insp.get_table_names())
         assert set(Base.metadata.tables.keys()).issubset(tables)
-        assert {"pass_card_templates", "station_unit_catalog"}.issubset(tables)
+        assert {
+            "pass_card_templates",
+            "station_unit_catalog",
+            "station_sponsor_type_catalog",
+        }.issubset(tables)
         assert {"father_name", "pv_reference_date", "leave_reason"}.issubset(
             {c["name"] for c in insp.get_columns("identities")}
         )
@@ -955,16 +964,341 @@ def test_alembic_0001_to_0017_upgrade_downgrade_and_schema_parity(tmp_path: Path
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 modules[-1].downgrade()
-        vp_cols_down = {c["name"] for c in inspect(engine).get_columns("visitor_passes")}
-        assert "device_pin" not in vp_cols_down
-        assert "biometrics_encrypted" not in vp_cols_down
+        assert "station_sponsor_type_catalog" not in set(inspect(engine).get_table_names())
 
         with engine.begin() as conn:
             ctx = MigrationContext.configure(conn)
             with Operations.context(ctx):
                 modules[-1].upgrade()
-        assert {"device_pin", "biometric_verified_in", "biometrics_encrypted"}.issubset(
-            {c["name"] for c in inspect(engine).get_columns("visitor_passes")}
-        )
+        assert "station_sponsor_type_catalog" in set(inspect(engine).get_table_names())
     finally:
         engine.dispose()
+
+
+async def test_walkthrough_oneway_gates_sponsors_search_ba_remarks_and_exports(
+    walkthrough_env: tuple[httpx.AsyncClient, InfraManager],
+) -> None:
+    """Verify DB sponsor catalog, non-visitor hosting, 941320 search, 1-way gates & exports."""
+    client, infra = walkthrough_env
+    admin_hdrs = await _login(client, "CMD-ADMIN", "CmdAdmin!123")
+    feeder_hdrs = await _login(client, "FEEDER-01", "Feeder!123")
+    sentry_hdrs = await _login(client, "SENTRY-01", "Sentry!123")
+    today_ist = datetime.now(_IST_TZ).date()
+
+    # 1. Edge BA disconnect grace window default = 300s (5 minutes)
+    assert EdgeHardwareCapabilitiesResponse.model_fields["ba_disconnect_grace_sec"].default == 300
+
+    # 2. DB-backed sponsor_type catalog (MASTER_ADMIN write, all active non-visitor sponsors)
+    st_list = await client.get("/api/v1/forms/sponsor-types", headers=feeder_hdrs)
+    assert st_list.status_code == 200
+    codes = {row["sponsor_code"] for row in st_list.json()}
+    assert {"AF_PERSONNEL", "OTHER"}.issubset(codes)
+
+    assert (
+        await client.post(
+            "/api/v1/forms/sponsor-types",
+            headers=feeder_hdrs,
+            json={"sponsor_code": "MES_PROJECT", "display_name": "MES Special Project"},
+        )
+    ).status_code == 403
+
+    r_add_st = await client.post(
+        "/api/v1/forms/sponsor-types",
+        headers=admin_hdrs,
+        json={"sponsor_code": "MES_PROJECT", "display_name": "MES Special Project"},
+    )
+    assert r_add_st.status_code == 201, r_add_st.text
+    r_upd_st = await client.patch(
+        "/api/v1/forms/sponsor-types/MES_PROJECT",
+        headers=admin_hdrs,
+        json={"display_name": "MES Runway Project"},
+    )
+    assert r_upd_st.status_code == 200
+    assert r_upd_st.json()["display_name"] == "MES Runway Project"
+
+    # 3. Enroll 941320-F and verify partial substring search ("941320")
+    t1 = await _mint_ticket(client, admin_hdrs)
+    r_srv = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t1},
+        json={
+            "enrollment_module": EnrollmentModule.MASTER_PERSONNEL.value,
+            "category": StationCategory.IAF_SERVING.value,
+            "service_or_emp_no": "941320-F",
+            "rank_or_title": "Sgt",
+            "full_name": "SGT VIKAS",
+            "phone": "9842201122",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "quarter_or_address": "SMQ-14/B",
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}, {"gate_id": "G3_TECH"}],
+        },
+    )
+    assert r_srv.status_code == 201, r_srv.text
+    srv = r_srv.json()
+
+    q_partial = await client.get(
+        "/api/v1/identities",
+        headers=admin_hdrs,
+        params={"service_or_emp_no": "941320"},
+    )
+    assert q_partial.status_code == 200
+    assert any(item["id"] == srv["id"] for item in q_partial.json())
+
+    q_unified = await client.get(
+        "/api/v1/identities",
+        headers=admin_hdrs,
+        params={"search_text": "941320"},
+    )
+    assert q_unified.status_code == 200
+    assert any(item["id"] == srv["id"] for item in q_unified.json())
+
+    # 4. Dependent sponsors domestic helper with custom DB sponsor_type AND hosts visitor
+    t2 = await _mint_ticket(client, admin_hdrs)
+    r_dep = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t2},
+        json={
+            "enrollment_module": EnrollmentModule.DEPENDENT_FAMILY.value,
+            "category": StationCategory.FAMILY_DEPENDENT.value,
+            "sponsor_identity_id": srv["id"],
+            "relationship_label": "SPOUSE",
+            "full_name": "ANITA SHARMA",
+            "residency_type": ResidencyType.INSIDE_QUARTER.value,
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=365)).isoformat(),
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert r_dep.status_code == 201, r_dep.text
+    dep = r_dep.json()
+
+    t3 = await _mint_ticket(client, admin_hdrs)
+    r_dom = await client.post(
+        "/api/v1/identities",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t3},
+        json={
+            "enrollment_module": EnrollmentModule.DOMESTIC_AND_GUEST.value,
+            "category": StationCategory.DOMESTIC_SERVANT.value,
+            "full_name": "RAJU HELPER",
+            "residency_type": ResidencyType.OUTSIDE_CIVIL.value,
+            "pv_status": PoliceVerificationStatus.VERIFIED.value,
+            "pv_reference_no": "PV-2026-991",
+            "pv_reference_date": (today_ist - timedelta(days=2)).isoformat(),
+            "valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "valid_until": (today_ist + timedelta(days=180)).isoformat(),
+            "sponsors": [
+                {
+                    "sponsor_identity_id": dep["id"],
+                    "sponsor_type": "MES_PROJECT",
+                    "relationship_label": "COOK",
+                    "quarter_no": "SMQ-14/B",
+                    "is_primary_sponsor": True,
+                }
+            ],
+            "gate_permissions": [{"gate_id": "G2_MAIN"}],
+        },
+    )
+    assert r_dom.status_code == 201, r_dom.text
+    assert r_dom.json()["approval_lineage"]["active_sponsors"][0]["sponsor_type"] == "MES_PROJECT"
+
+    t4 = await _mint_ticket(client, admin_hdrs)
+    r_vis = await client.post(
+        "/api/v1/visitors/passes",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t4},
+        json={
+            "visitor_full_name": "PRIYA RELATIVE",
+            "visitor_phone": "9810011223",
+            "locality_summary": "Sulur Civil Area",
+            "id_verification_source": "MANUAL_GOVT_ID",
+            "id_card_number_masked": "998877661122",
+            "host_identity_id": dep["id"],
+            "host_quarter_or_unit": "SMQ-14/B",
+            "purpose_of_visit": "Family Visit",
+            "assigned_zone": SecurityZone.DOMESTIC_GREEN.value,
+            "checked_in_gate_id": "G2_MAIN",
+            "valid_until": (
+                datetime.now(_IST_TZ).replace(microsecond=0) + timedelta(hours=4)
+            ).isoformat(),
+        },
+    )
+    assert r_vis.status_code == 201, r_vis.text
+
+    # Delete custom sponsor type without migrations (while historical link keeps string value)
+    r_del_st = await client.delete("/api/v1/forms/sponsor-types/MES_PROJECT", headers=admin_hdrs)
+    assert r_del_st.status_code == 200
+
+    # 5. One-way DEDICATED_ENTRY and DEDICATED_EXIT gate punches + bulk cooldown
+    async with infra.session_factory() as session:
+        session.add_all(
+            [
+                DeviceRecord(
+                    serial_number="ESSL-ONEWAY-IN",
+                    mac_address="02:43:53:00:09:01",
+                    display_name="Tech Gate Entry Lane",
+                    gate_id="G3_TECH",
+                    lane_type=LaneType.PEDESTRIAN,
+                    operational_mode=DeviceOperationalMode.DEDICATED_ENTRY,
+                    last_known_ip="10.43.10.91",
+                    is_enabled=True,
+                ),
+                DeviceRecord(
+                    serial_number="ESSL-ONEWAY-OUT",
+                    mac_address="02:43:53:00:09:02",
+                    display_name="Tech Gate Exit Lane",
+                    gate_id="G3_TECH",
+                    lane_type=LaneType.PEDESTRIAN,
+                    operational_mode=DeviceOperationalMode.DEDICATED_EXIT,
+                    last_known_ip="10.43.10.92",
+                    is_enabled=True,
+                ),
+            ]
+        )
+        srv_row = (
+            await session.execute(
+                select(IdentityProfile).where(IdentityProfile.id == UUID(srv["id"]))
+            )
+        ).scalar_one()
+        srv_row.presence_state = PresenceState.OUTSIDE
+        srv_row.last_accepted_punch_at = None
+        await session.commit()
+
+    t_in1 = datetime.now(_IST_TZ).replace(microsecond=0) + timedelta(minutes=1)
+    await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-ONEWAY-IN", "table": "ATTLOG", "Stamp": "901"},
+        content=f"{srv['device_pin']}\t{t_in1:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    t_in2 = t_in1 + timedelta(minutes=3)
+    await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-ONEWAY-IN", "table": "ATTLOG", "Stamp": "902"},
+        content=f"{srv['device_pin']}\t{t_in2:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    mid_state = (await client.get(f"/api/v1/identities/{srv['id']}", headers=admin_hdrs)).json()
+    assert mid_state["presence_state"] == PresenceState.INSIDE.value
+
+    t_out = t_in2 + timedelta(minutes=2)
+    await client.post(
+        "/iclock/cdata.aspx",
+        params={"SN": "ESSL-ONEWAY-OUT", "table": "ATTLOG", "Stamp": "903"},
+        content=f"{srv['device_pin']}\t{t_out:%Y-%m-%d %H:%M:%S}\t0\t15\t0\t0\n",
+    )
+    exit_state = (await client.get(f"/api/v1/identities/{srv['id']}", headers=admin_hdrs)).json()
+    assert exit_state["presence_state"] == PresenceState.OUTSIDE.value
+
+    r_bulk_cd = await client.post(
+        "/api/v1/devices/bulk-cooldown",
+        headers=admin_hdrs,
+        json={"duplicate_cooldown_sec": 120, "only_gate_terminals": True},
+    )
+    assert r_bulk_cd.status_code == 200, r_bulk_cd.text
+    assert r_bulk_cd.json()["updated_device_count"] >= 2
+
+    # 6. Manual checkout attribution + person log export + KPI drilldown export
+    r_man = await client.post(
+        "/api/v1/command/manual-checkout",
+        headers=sentry_hdrs,
+        json={
+            "subject_kind": "IDENTITY",
+            "subject_id": dep["id"],
+            "gate_id": "G2_MAIN",
+            "reason_note": "Individual departed with family flight",
+        },
+    )
+    assert r_man.status_code == 200, r_man.text
+    tx_rows = (
+        await client.get(
+            "/api/v1/audit/transactions",
+            headers=sentry_hdrs,
+            params={"identity_id": dep["id"]},
+        )
+    ).json()
+    assert any(
+        isinstance(t.get("manual_action_by"), str)
+        and t["manual_action_by"].startswith("Manual by ")
+        for t in tx_rows
+    )
+
+    exp_person_pdf = await client.get(
+        "/api/v1/audit/transactions/export",
+        headers=sentry_hdrs,
+        params={"identity_id": dep["id"], "export_format": "pdf"},
+    )
+    assert exp_person_pdf.status_code == 200
+    assert exp_person_pdf.content.startswith(b"%PDF")
+
+    exp_kpi_xlsx = await client.get(
+        "/api/v1/command/kpi-drilldown/export",
+        headers=admin_hdrs,
+        params={"box_key": "TOTAL_INSIDE", "export_format": "xlsx"},
+    )
+    assert exp_kpi_xlsx.status_code == 200
+    assert exp_kpi_xlsx.content.startswith(b"PK")
+
+    # 7. BA post-test Remarks edit by Sentry + Master Admin
+    r_ba = await client.post(
+        "/api/v1/visitors/ba-checks",
+        headers=sentry_hdrs,
+        json={
+            "gate_id": "G2_MAIN",
+            "device_serial": "ESSL-SULUR-003",
+            "analyzer_serial_no": "SC806-001",
+            "subject_identity_id": srv["id"],
+            "bac_mg_per_100ml": 0.0,
+            "result": "PASS_ZERO_BAC",
+            "notes": "Initial test",
+        },
+    )
+    assert r_ba.status_code == 201, r_ba.text
+    ba_id = r_ba.json()["id"]
+    r_ba_edit = await client.patch(
+        f"/api/v1/visitors/ba-checks/{ba_id}/remarks",
+        headers=sentry_hdrs,
+        json={"notes": "Cleared after second reading"},
+    )
+    assert r_ba_edit.status_code == 200, r_ba_edit.text
+    assert r_ba_edit.json()["notes"] == "Cleared after second reading"
+
+    # 8. Form Studio plate_number regex relaxation allows custom station plate without plate_format
+    veh_tpl = (
+        await client.get("/api/v1/forms/templates/VEHICLE_ENROLLMENT", headers=admin_hdrs)
+    ).json()
+    relaxed_fields = [
+        ({**f, "regex_pattern": None} if f["field_key"] == "plate_number" else f)
+        for f in veh_tpl["schema_payload"]["fields"]
+    ]
+    r_upd_veh = await client.put(
+        "/api/v1/forms/templates/VEHICLE_ENROLLMENT",
+        headers=admin_hdrs,
+        json={
+            "schema_payload": {
+                "sections": veh_tpl["schema_payload"]["sections"],
+                "fields": relaxed_fields,
+            },
+            "change_summary": "Relax vehicle plate regex for custom base trailers",
+        },
+    )
+    assert r_upd_veh.status_code == 200, r_upd_veh.text
+    t5 = await _mint_ticket(client, admin_hdrs)
+    r_veh_custom = await client.post(
+        "/api/v1/vehicles",
+        headers={**admin_hdrs, "X-Approver-Biometric-Ticket": t5},
+        json={
+            "owner_identity_id": srv["id"],
+            "plate_number": "TRAILER99X",
+            "vehicle_category": VehicleCategory.HEAVY_COMMERCIAL.value,
+            "make_model": "Tarmac Tug",
+            "color": "Yellow",
+            "rc_number": "BASE-TUG-99",
+            "rc_expiry": (today_ist + timedelta(days=300)).isoformat(),
+            "dl_number": "BASE-DL-99",
+            "dl_expiry": (today_ist + timedelta(days=300)).isoformat(),
+            "permit_valid_from": (today_ist - timedelta(days=1)).isoformat(),
+            "permit_valid_until": (today_ist + timedelta(days=300)).isoformat(),
+        },
+    )
+    assert r_veh_custom.status_code == 201, r_veh_custom.text
+    assert r_veh_custom.json()["plate_number_normalized"] == "TRAILER99X"
+    assert r_veh_custom.json()["plate_format"] == "SPECIAL_INSTITUTIONAL"

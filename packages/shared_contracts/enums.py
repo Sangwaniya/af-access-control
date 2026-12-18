@@ -8,6 +8,8 @@ class DeviceOperationalMode(StrEnum):
     """Operational assignment for each registered eSSL terminal."""
 
     BIDIRECTIONAL_GATE = "BIDIRECTIONAL_GATE"
+    DEDICATED_ENTRY = "DEDICATED_ENTRY"
+    DEDICATED_EXIT = "DEDICATED_EXIT"
     PASS_GATE_ENROLL_IN = "PASS_GATE_ENROLL_IN"  # noqa: S105
     ENROLLMENT_DESK = "ENROLLMENT_DESK"
     HANDHELD_ROAMING = "HANDHELD_ROAMING"

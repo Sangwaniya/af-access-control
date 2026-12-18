@@ -90,6 +90,7 @@ from shared_contracts.schemas import (
     StationPolicyPayload,
     WatchdogAlertResponse,
     evaluate_bidirectional_direction,
+    evaluate_oneway_gate_direction,
 )
 
 _IST_TZ = ZoneInfo("Asia/Kolkata")
@@ -367,6 +368,37 @@ def _resolve_effective_cooldown(
         if device.duplicate_cooldown_sec == 60:
             return active_policy.default_duplicate_cooldown_sec
     return device.duplicate_cooldown_sec
+
+
+def _evaluate_direction_for_mode(
+    operational_mode: DeviceOperationalMode,
+    current_state: PresenceState,
+    last_accepted_at: datetime | None,
+    event_time: datetime,
+    cooldown_sec: int,
+) -> tuple[PunchDecision, PresenceState]:
+    if operational_mode is DeviceOperationalMode.DEDICATED_ENTRY:
+        return evaluate_oneway_gate_direction(
+            PresenceState.INSIDE,
+            current_state,
+            last_accepted_at,
+            event_time,
+            cooldown_sec,
+        )
+    if operational_mode is DeviceOperationalMode.DEDICATED_EXIT:
+        return evaluate_oneway_gate_direction(
+            PresenceState.OUTSIDE,
+            current_state,
+            last_accepted_at,
+            event_time,
+            cooldown_sec,
+        )
+    return evaluate_bidirectional_direction(
+        current_state,
+        last_accepted_at,
+        event_time,
+        cooldown_sec,
+    )
 
 
 class AdmsIngestionService:
@@ -1045,6 +1077,7 @@ class AdmsIngestionService:
         punch_time_utc: datetime,
         last_punch_utc: datetime,
         cooldown_sec: int,
+        operational_mode: DeviceOperationalMode = DeviceOperationalMode.BIDIRECTIONAL_GATE,
     ) -> tuple[PunchDecision, PresenceState]:
         if (last_punch_utc - punch_time_utc).total_seconds() < cooldown_sec:
             return (PunchDecision.DUPLICATE_IGNORED, identity.presence_state)
@@ -1065,11 +1098,18 @@ class AdmsIngestionService:
         ).scalar_one_or_none()
 
         if prior_tx is None:
-            return (PunchDecision.ACCEPTED_IN, PresenceState.INSIDE)
+            return _evaluate_direction_for_mode(
+                operational_mode,
+                PresenceState.OUTSIDE,
+                None,
+                punch_time_utc,
+                cooldown_sec,
+            )
 
         prior_time_utc = _ensure_aware_utc(prior_tx.event_time)
         prior_presence = prior_tx.resulting_presence or PresenceState.OUTSIDE
-        return evaluate_bidirectional_direction(
+        return _evaluate_direction_for_mode(
+            operational_mode,
             prior_presence,
             prior_time_utc,
             punch_time_utc,
@@ -1653,6 +1693,7 @@ class AdmsIngestionService:
                 punch_time_utc=punch_time_utc,
                 last_punch_utc=last_punch_utc,
                 cooldown_sec=effective_cooldown,
+                operational_mode=device.operational_mode,
             )
             if hist_decision is not PunchDecision.DUPLICATE_IGNORED:
                 await self._tx_logger.record_gate_transaction(
@@ -1694,7 +1735,8 @@ class AdmsIngestionService:
                 )
             return True
 
-        decision, next_presence = evaluate_bidirectional_direction(
+        decision, next_presence = _evaluate_direction_for_mode(
+            device.operational_mode,
             identity.presence_state,
             last_punch_utc,
             punch_time_utc,
@@ -2420,15 +2462,19 @@ class AdmsIngestionService:
                 )
                 if is_dup:
                     decision = PunchDecision.DUPLICATE_IGNORED
-                elif is_pass_desk:
-                    if visitor_pass.biometric_verified_in:
+                elif (
+                    is_pass_desk or device.operational_mode is DeviceOperationalMode.DEDICATED_ENTRY
+                ):
+                    if visitor_pass.biometric_verified_in and is_pass_desk:
                         decision = PunchDecision.DUPLICATE_IGNORED
                     else:
                         visitor_pass.biometric_verified_in = True
                         visitor_pass.updated_at = now_utc
                         decision = PunchDecision.ACCEPTED_IN
                         resulting_state = PresenceState.INSIDE
-                elif not visitor_pass.biometric_verified_in or device.gate_id == "G5_TECH":
+                elif device.operational_mode is not DeviceOperationalMode.DEDICATED_EXIT and (
+                    not visitor_pass.biometric_verified_in or device.gate_id == "G5_TECH"
+                ):
                     visitor_pass.biometric_verified_in = True
                     visitor_pass.updated_at = now_utc
                     decision = PunchDecision.ACCEPTED_IN

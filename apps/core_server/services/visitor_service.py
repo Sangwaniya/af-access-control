@@ -43,6 +43,7 @@ from shared_contracts.enums import (
     RfidCardStatus,
     RoleCapabilityKey,
     SecurityZone,
+    StationCategory,
     StatusTransitionReason,
     VerificationMethod,
     VisitorPassStatus,
@@ -55,6 +56,7 @@ from shared_contracts.schemas import (
     BreathalyzerCheckResponse,
     BreathalyzerGateSummary,
     BreathalyzerRegisterResponse,
+    BreathalyzerRemarksUpdateRequest,
     EdgeDeviceSyncDirective,
     RfidCardResponse,
     RfidCardStatusUpdateRequest,
@@ -287,6 +289,11 @@ class VisitorService:
         if profile.status is not IdentityStatus.ACTIVE:
             raise VisitorConflictError(
                 f"{label} {profile.display_pass_code} is {profile.status.value}, not ACTIVE"
+            )
+        if profile.category is StationCategory.SERVICE_VISITOR:
+            raise VisitorConflictError(
+                f"{label} {profile.display_pass_code} is a temporary visitor and cannot host "
+                "or escort station passes"
             )
         if profile.valid_until < today_ist.date():
             raise VisitorConflictError(
@@ -1057,6 +1064,8 @@ class VisitorService:
                 now_utc=now_utc,
             )
 
+        manual_rank_part = f"{principal.rank.strip()} " if principal.rank else ""
+        manual_label = f"Manual by {manual_rank_part}{principal.full_name} ({principal.service_no})"
         await self._tx_logger.record_gate_transaction(
             session,
             event_time=now_utc,
@@ -1075,6 +1084,18 @@ class VisitorService:
             service_no_snapshot=visitor_pass.pass_number,
             full_name_snapshot=visitor_pass.visitor_full_name,
             category_snapshot=f"VISITOR_{visitor_pass.assigned_zone.value}",
+            approver_lineage={
+                "manual_checkout_by": principal.service_no,
+                "actor_rank": principal.rank,
+                "actor_full_name": principal.full_name,
+                "manual_action_by": manual_label,
+                "reason_note": payload.notes,
+            },
+            raw_payload={
+                "manual_checkout_by": principal.service_no,
+                "manual_action_by": manual_label,
+                "notes": payload.notes,
+            },
         )
 
         await self._audit_service.record_event(
@@ -1460,4 +1481,50 @@ class VisitorService:
             highest_bac_observed=round(highest_bac, 3),
             known_analyzer_serials=sorted(analyzers),
             by_gate=by_gate,
+        )
+
+    async def update_ba_check_notes(
+        self,
+        session: AsyncSession,
+        *,
+        ba_check_id: UUID,
+        payload: BreathalyzerRemarksUpdateRequest,
+        actor: OperatorPrincipal,
+    ) -> BreathalyzerCheckResponse:
+        """Allow GATE_SENTRY, PASS_AUTHORIZER, or MASTER_ADMIN to add/edit BA check remarks."""
+        check = (
+            await session.execute(
+                select(BreathalyzerCheck).where(BreathalyzerCheck.id == ba_check_id).limit(1)
+            )
+        ).scalar_one_or_none()
+        if check is None:
+            raise VisitorNotFoundError(f"Breathalyzer check {ba_check_id} not found")
+        before_notes = check.notes
+        check.notes = payload.notes
+        await session.flush()
+        await self._audit_service.record_event(
+            session,
+            actor_id=actor.id,
+            actor_service_no=actor.service_no,
+            actor_role=actor.role.value,
+            action_type="BA_CHECK_REMARKS_UPDATED",
+            target_type="breathalyzer_checks",
+            target_id=str(check.id),
+            before_state=scrub_value({"notes": before_notes}),
+            after_state=scrub_value({"notes": check.notes}),
+        )
+        await session.commit()
+        return BreathalyzerCheckResponse(
+            id=check.id,
+            checked_at=_ensure_aware_utc(check.checked_at),
+            gate_id=check.gate_id,
+            device_serial=check.device_serial,
+            analyzer_serial_no=check.analyzer_serial_no,
+            subject_identity_id=check.subject_identity_id,
+            subject_visitor_pass_id=check.subject_visitor_pass_id,
+            bac_mg_per_100ml=check.bac_mg_per_100ml,
+            result=check.result,
+            auto_suspended_access=check.auto_suspended_access,
+            conducted_by_service_no=check.conducted_by_service_no,
+            notes=check.notes,
         )

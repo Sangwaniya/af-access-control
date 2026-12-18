@@ -77,6 +77,8 @@ from shared_contracts.schemas import (
     VehicleEdgeCacheItem,
     VisitorPassCheckoutRequest,
     VisitorPassEdgeCacheItem,
+    build_anpr_vehicle_details_summary,
+    evaluate_anpr_direction,
     evaluate_bidirectional_direction,
 )
 
@@ -906,8 +908,8 @@ class IslandEvaluator:
         self,
         *,
         payload: AnprScanEventRequest,
-    ) -> tuple[AnprGateDecisionResponse, EdgeOutboxEventItem]:
-        """Evaluate local GPU ANPR scan and return both decision and encrypted outbox item."""
+    ) -> tuple[AnprGateDecisionResponse, EdgeOutboxEventItem | None]:
+        """Evaluate local GPU ANPR scan and return decision paired with optional outbox item."""
         scanned_utc = (
             _input_dt_to_utc(payload.scanned_at)
             if payload.scanned_at is not None
@@ -1031,14 +1033,19 @@ class IslandEvaluator:
                 }
             )
             if vehicle is not None:
-                movement_decision, resulting_presence = evaluate_bidirectional_direction(
+                movement_decision, resulting_presence = evaluate_anpr_direction(
+                    payload.direction,
                     vehicle.presence_state,
                     vehicle.last_accepted_scan_at,
                     scanned_utc,
                     cooldown_sec=effective_cooldown,
                 )
             else:
-                movement_decision = PunchDecision.ACCEPTED_IN
+                movement_decision = (
+                    PunchDecision.ACCEPTED_OUT
+                    if payload.direction == "OUT"
+                    else PunchDecision.ACCEPTED_IN
+                )
                 resulting_presence = None
         elif rule_eval is not None and rule_eval.denied:
             deny_reason = f"CUSTOM_RULE_DENY:{rule_eval.deny_reason}"[:120]
@@ -1092,7 +1099,8 @@ class IslandEvaluator:
             movement_decision = PunchDecision.DENIED_EXPIRED
             resulting_presence = vehicle.presence_state
         else:
-            movement_decision, resulting_presence = evaluate_bidirectional_direction(
+            movement_decision, resulting_presence = evaluate_anpr_direction(
+                payload.direction,
                 vehicle.presence_state,
                 vehicle.last_accepted_scan_at,
                 scanned_utc,
@@ -1111,38 +1119,46 @@ class IslandEvaluator:
             resulting_presence=resulting_presence,
             ba_check_prompt_required=ba_prompt_required,
         )
+        vehicle_details = (
+            build_anpr_vehicle_details_summary(vehicle, owner) if vehicle is not None else None
+        )
+        should_persist = not (payload.save_only_if_valid and vehicle is None)
 
-        outbox_id = uuid4()
-        outbox_item = EdgeOutboxEventItem(
-            outbox_event_id=outbox_id,
-            event_kind=EdgeOutboxEventKind.OFFLINE_VEHICLE_ANPR,
-            occurred_at=scanned_utc,
-            gate_id=payload.gate_id,
-            payload=OfflineVehicleAnprPayload(
-                raw_plate_text=payload.raw_plate_text,
-                plate_number_normalized=plate_norm,
-                plate_format=plate_format,
-                lane_type=payload.lane_type,
-                camera_id=payload.camera_id,
-                ocr_confidence=payload.ocr_confidence,
-                source_mode=payload.source_mode,
+        outbox_id: UUID | None = None
+        outbox_item: EdgeOutboxEventItem | None = None
+        if should_persist:
+            outbox_id = uuid4()
+            outbox_item = EdgeOutboxEventItem(
+                outbox_event_id=outbox_id,
+                event_kind=EdgeOutboxEventKind.OFFLINE_VEHICLE_ANPR,
+                occurred_at=scanned_utc,
+                gate_id=payload.gate_id,
+                payload=OfflineVehicleAnprPayload(
+                    raw_plate_text=payload.raw_plate_text,
+                    plate_number_normalized=plate_norm,
+                    plate_format=plate_format,
+                    lane_type=payload.lane_type,
+                    camera_id=payload.camera_id,
+                    direction_requested=payload.direction,
+                    ocr_confidence=payload.ocr_confidence,
+                    source_mode=payload.source_mode,
+                    vehicle_id=vehicle.id if vehicle is not None else None,
+                    owner_identity_id=(vehicle.owner_identity_id if vehicle is not None else None),
+                    alert_tier=report.alert_tier,
+                    primary_reason=report.primary_reason,
+                    movement_decision=movement_decision,
+                    resulting_presence=resulting_presence,
+                    led_banner_snapshot=led_banner,
+                ),
+            )
+            await self._store.record_anpr_and_enqueue(
                 vehicle_id=vehicle.id if vehicle is not None else None,
-                owner_identity_id=(vehicle.owner_identity_id if vehicle is not None else None),
-                alert_tier=report.alert_tier,
-                primary_reason=report.primary_reason,
                 movement_decision=movement_decision,
                 resulting_presence=resulting_presence,
-                led_banner_snapshot=led_banner,
-            ),
-        )
-        await self._store.record_anpr_and_enqueue(
-            vehicle_id=vehicle.id if vehicle is not None else None,
-            movement_decision=movement_decision,
-            resulting_presence=resulting_presence,
-            gate_id=payload.gate_id,
-            scanned_at=scanned_utc,
-            outbox_item=outbox_item,
-        )
+                gate_id=payload.gate_id,
+                scanned_at=scanned_utc,
+                outbox_item=outbox_item,
+            )
 
         if gate_profile is None or gate_profile.tv_wall_broadcast_enabled:
             self._live_event_bus.publish_gate_event(
@@ -1161,12 +1177,15 @@ class IslandEvaluator:
             gate_id=payload.gate_id,
             lane_type=payload.lane_type,
             camera_id=payload.camera_id,
+            direction_requested=payload.direction,
             source_mode=payload.source_mode,
             plate_number_normalized=plate_norm,
             plate_format=plate_format,
             ocr_confidence=payload.ocr_confidence,
             vehicle_id=vehicle.id if vehicle is not None else None,
             owner_identity_id=vehicle.owner_identity_id if vehicle is not None else None,
+            persisted=should_persist,
+            is_registered=vehicle is not None,
             alert_tier=report.alert_tier,
             primary_reason=report.primary_reason,
             movement_decision=movement_decision,
@@ -1175,6 +1194,7 @@ class IslandEvaluator:
             ba_check_prompt_required=ba_prompt_required,
             compliance_report=report,
             led_banner=led_banner,
+            vehicle_details=vehicle_details,
         )
         return (decision, outbox_item)
 

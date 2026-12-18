@@ -48,6 +48,7 @@ from shared_contracts.enums import (
     WallEventKind,
 )
 from shared_contracts.schemas import (
+    DEFAULT_INDIAN_MILITARY_PLATE_REGEX,
     AnprGateDecisionResponse,
     AnprScanEventRequest,
     ApprovalLineageSummary,
@@ -60,7 +61,8 @@ from shared_contracts.schemas import (
     VehicleDetailResponse,
     VehicleDocumentsUpdateRequest,
     VehicleEnrollRequest,
-    evaluate_bidirectional_direction,
+    build_anpr_vehicle_details_summary,
+    evaluate_anpr_direction,
     normalize_time_24h,
     parse_time_24h_to_time,
     resolve_default_vehicle_permit_until,
@@ -741,12 +743,62 @@ class VehicleService:
             )
         )
 
-        allow_special = payload.plate_format is PlateFormat.SPECIAL_INSTITUTIONAL
-        plate_norm, detected_format = normalize_indian_and_military_plate(
-            payload.plate_number,
-            allow_special_institutional=allow_special,
+        plate_field_regex: str | None = DEFAULT_INDIAN_MILITARY_PLATE_REGEX
+        plate_rule_customized = False
+        if self._form_service is not None:
+            try:
+                effective_tpl = await self._form_service.resolve_effective_template(
+                    session,
+                    base_target=FormTargetScope.VEHICLE_ENROLLMENT,
+                    template_key=payload.form_template_key,
+                )
+            except FormTemplateValidationError as exc:
+                raise VehicleValidationError(str(exc)) from exc
+            plate_fld = next(
+                (f for f in effective_tpl.schema_payload.fields if f.field_key == "plate_number"),
+                None,
+            )
+            plate_rule_customized = (
+                effective_tpl.version_no > 1 or not effective_tpl.is_builtin_default
+            )
+            if plate_fld is not None:
+                plate_field_regex = plate_fld.regex_pattern
+
+        allow_special = payload.plate_format is PlateFormat.SPECIAL_INSTITUTIONAL or (
+            plate_rule_customized and not (plate_field_regex or "").strip()
         )
-        if payload.plate_format is not None and payload.plate_format is not detected_format:
+        try:
+            plate_norm, detected_format = normalize_indian_and_military_plate(
+                payload.plate_number,
+                allow_special_institutional=allow_special,
+            )
+        except InvalidPlateFormatError:
+            if (
+                plate_rule_customized
+                and plate_field_regex
+                and plate_field_regex != DEFAULT_INDIAN_MILITARY_PLATE_REGEX
+            ):
+                cleaned_custom = _strip_plate_noise(payload.plate_number)
+                if re.fullmatch(plate_field_regex, cleaned_custom) or re.fullmatch(
+                    plate_field_regex, payload.plate_number.strip()
+                ):
+                    plate_norm = cleaned_custom or payload.plate_number.strip().upper()
+                    detected_format = PlateFormat.SPECIAL_INSTITUTIONAL
+                else:
+                    raise
+            elif plate_rule_customized and not (plate_field_regex or "").strip():
+                cleaned_relaxed = _strip_plate_noise(payload.plate_number)
+                if len(cleaned_relaxed) < 3 or len(cleaned_relaxed) > 24:
+                    raise
+                plate_norm = cleaned_relaxed
+                detected_format = PlateFormat.SPECIAL_INSTITUTIONAL
+            else:
+                raise
+        if (
+            payload.plate_format is not None
+            and payload.plate_format is not detected_format
+            and not (plate_rule_customized and detected_format is PlateFormat.SPECIAL_INSTITUTIONAL)
+        ):
             raise InvalidPlateFormatError(
                 f"Plate {plate_norm!r} matched {detected_format.value}, "
                 f"not requested {payload.plate_format.value}"
@@ -799,6 +851,10 @@ class VehicleService:
                 "permit_valid_until": effective_permit_until.isoformat(),
                 "permit_valid_until_time": payload.permit_valid_until_time,
             }
+            skip_plate_regex = (
+                detected_format is PlateFormat.SPECIAL_INSTITUTIONAL
+                and plate_field_regex == DEFAULT_INDIAN_MILITARY_PLATE_REGEX
+            )
             try:
                 (
                     tpl,
@@ -810,6 +866,7 @@ class VehicleService:
                     template_key=payload.form_template_key,
                     builtin_values=builtin_values,
                     custom_metadata=validated_meta,
+                    skip_builtin_keys=(["plate_number"] if skip_plate_regex else ()),
                     skip_binary_custom_fields=skip_binary_custom_fields,
                 )
             except FormTemplateValidationError as exc:
@@ -1330,7 +1387,8 @@ class VehicleService:
                 }
             )
             if vehicle is not None:
-                movement_decision, next_presence = evaluate_bidirectional_direction(
+                movement_decision, next_presence = evaluate_anpr_direction(
+                    payload.direction,
                     vehicle.presence_state,
                     _db_dt_to_utc_opt(vehicle.last_accepted_scan_at),
                     scanned_utc,
@@ -1343,7 +1401,11 @@ class VehicleService:
                     vehicle.last_gate_id = payload.gate_id
                     vehicle.updated_at = datetime.now(UTC)
             else:
-                movement_decision = PunchDecision.ACCEPTED_IN
+                movement_decision = (
+                    PunchDecision.ACCEPTED_OUT
+                    if payload.direction == "OUT"
+                    else PunchDecision.ACCEPTED_IN
+                )
                 resulting_presence = None
         elif rule_eval is not None and rule_eval.denied:
             deny_reason = f"CUSTOM_RULE_DENY:{rule_eval.deny_reason}"[:120]
@@ -1392,7 +1454,8 @@ class VehicleService:
             movement_decision = PunchDecision.DENIED_EXPIRED
             resulting_presence = vehicle.presence_state
         else:
-            movement_decision, next_presence = evaluate_bidirectional_direction(
+            movement_decision, next_presence = evaluate_anpr_direction(
+                payload.direction,
                 vehicle.presence_state,
                 _db_dt_to_utc_opt(vehicle.last_accepted_scan_at),
                 scanned_utc,
@@ -1417,45 +1480,54 @@ class VehicleService:
             resulting_presence=resulting_presence,
             ba_check_prompt_required=ba_prompt_required,
         )
-
-        gate_log = VehicleGateLog(
-            scanned_at=scanned_utc,
-            gate_id=payload.gate_id,
-            lane_type=payload.lane_type,
-            camera_id=payload.camera_id,
-            source_mode=payload.source_mode,
-            plate_number_normalized=plate_norm,
-            raw_ocr_text=payload.raw_plate_text[:64],
-            ocr_confidence=payload.ocr_confidence,
-            vehicle_id=vehicle.id if vehicle is not None else None,
-            owner_identity_id=owner.id if owner is not None else None,
-            alert_tier=report.alert_tier,
-            primary_reason=report.primary_reason,
-            movement_decision=movement_decision,
-            resulting_presence=resulting_presence,
-            led_banner_snapshot=scrub_value(led_banner.model_dump(mode="json")),
+        vehicle_details = (
+            build_anpr_vehicle_details_summary(vehicle, owner) if vehicle is not None else None
         )
-        session.add(gate_log)
-        if (
-            vehicle is not None
-            and movement_decision is PunchDecision.ACCEPTED_OUT
-            and resulting_presence is PresenceState.OUTSIDE
-        ):
-            await session.execute(
-                update(SecurityWatchdogAlert)
-                .where(
-                    SecurityWatchdogAlert.subject_kind == ManualCheckoutSubjectKind.VEHICLE,
-                    SecurityWatchdogAlert.subject_id == vehicle.id,
-                    SecurityWatchdogAlert.status.in_([AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]),
-                )
-                .values(
-                    status=AlertStatus.RESOLVED,
-                    resolved_by_service_no="SYSTEM_ANPR_EXIT",
-                    resolved_at=scanned_utc,
-                    resolution_note="AUTO_RESOLVED_ON_EXIT_SCAN",
-                )
+        should_persist = not (payload.save_only_if_valid and vehicle is None)
+
+        log_id: UUID | None = None
+        if should_persist:
+            gate_log = VehicleGateLog(
+                scanned_at=scanned_utc,
+                gate_id=payload.gate_id,
+                lane_type=payload.lane_type,
+                camera_id=payload.camera_id,
+                source_mode=payload.source_mode,
+                plate_number_normalized=plate_norm,
+                raw_ocr_text=payload.raw_plate_text[:64],
+                ocr_confidence=payload.ocr_confidence,
+                vehicle_id=vehicle.id if vehicle is not None else None,
+                owner_identity_id=owner.id if owner is not None else None,
+                alert_tier=report.alert_tier,
+                primary_reason=report.primary_reason,
+                movement_decision=movement_decision,
+                resulting_presence=resulting_presence,
+                led_banner_snapshot=scrub_value(led_banner.model_dump(mode="json")),
             )
-        await session.commit()
+            session.add(gate_log)
+            if (
+                vehicle is not None
+                and movement_decision is PunchDecision.ACCEPTED_OUT
+                and resulting_presence is PresenceState.OUTSIDE
+            ):
+                await session.execute(
+                    update(SecurityWatchdogAlert)
+                    .where(
+                        SecurityWatchdogAlert.subject_kind == ManualCheckoutSubjectKind.VEHICLE,
+                        SecurityWatchdogAlert.subject_id == vehicle.id,
+                        SecurityWatchdogAlert.status.in_(
+                            [AlertStatus.OPEN, AlertStatus.ACKNOWLEDGED]
+                        ),
+                    )
+                    .values(
+                        status=AlertStatus.RESOLVED,
+                        resolved_by_service_no="SYSTEM_ANPR_EXIT",
+                        resolved_at=scanned_utc,
+                        resolution_note="AUTO_RESOLVED_ON_EXIT_SCAN",
+                    )
+                )
+            await session.commit()
+            log_id = gate_log.id
 
         if self._live_event_bus is not None and (
             gate_profile is None or gate_profile.tv_wall_broadcast_enabled
@@ -1471,17 +1543,20 @@ class VehicleService:
             )
 
         return AnprGateDecisionResponse(
-            log_id=gate_log.id,
+            log_id=log_id,
             scanned_at=scanned_utc,
-            gate_id=gate_log.gate_id,
-            lane_type=gate_log.lane_type,
-            camera_id=gate_log.camera_id,
-            source_mode=gate_log.source_mode,
+            gate_id=payload.gate_id,
+            lane_type=payload.lane_type,
+            camera_id=payload.camera_id,
+            direction_requested=payload.direction,
+            source_mode=payload.source_mode,
             plate_number_normalized=plate_norm,
             plate_format=plate_format,
-            ocr_confidence=gate_log.ocr_confidence,
-            vehicle_id=gate_log.vehicle_id,
-            owner_identity_id=gate_log.owner_identity_id,
+            ocr_confidence=payload.ocr_confidence,
+            vehicle_id=vehicle.id if vehicle is not None else None,
+            owner_identity_id=owner.id if owner is not None else None,
+            persisted=should_persist,
+            is_registered=vehicle is not None,
             alert_tier=report.alert_tier,
             primary_reason=report.primary_reason,
             movement_decision=movement_decision,
@@ -1490,6 +1565,7 @@ class VehicleService:
             ba_check_prompt_required=ba_prompt_required,
             compliance_report=report,
             led_banner=led_banner,
+            vehicle_details=vehicle_details,
         )
 
     async def cascade_owner_status_change(

@@ -1516,6 +1516,7 @@ def test_alembic_0014_dynamic_forms_upgrade_and_downgrade(tmp_path: Path) -> Non
             - {
                 "pass_card_templates",
                 "station_unit_catalog",
+                "station_sponsor_type_catalog",
             }
         ).issubset(tables)
         assert {

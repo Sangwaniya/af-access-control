@@ -60,6 +60,13 @@ from edge_agent.hardware.qr_reader_adapter import (
     QrSerialListenerProtocol,
     WorkstationQrReaderAdapter,
 )
+from edge_agent.hardware.scanner_printer_adapter import (
+    ScannerPrinterCommandError,
+    ScannerPrinterRunnerProtocol,
+    ScannerPrinterUnavailableError,
+    ScannerPrinterValidationError,
+    WorkstationScannerPrinterAdapter,
+)
 from edge_agent.island_evaluator import (
     AdmsDeviceRejectedError,
     EdgeConflictError,
@@ -87,8 +94,14 @@ from shared_contracts.schemas import (
     BreathalyzerCheckResponse,
     EdgeAgentStatusResponse,
     EdgeAnprIngestResponse,
+    EdgeDocumentPrintRequest,
+    EdgeDocumentPrintResponse,
+    EdgeDocumentScannerStatusResponse,
+    EdgeDocumentScanRequest,
+    EdgeDocumentScanResponse,
     EdgeHardwareCapabilitiesResponse,
     EdgeHardwareLiveEvent,
+    EdgePrinterStatusResponse,
     GateWallLiveEvent,
     GateWallStateSnapshotResponse,
     LocalQrDecodeRequest,
@@ -198,6 +211,10 @@ def _get_adb_ba_adapter(request: Request) -> WorkstationAdbBreathalyzerAdapter:
 
 def _get_anpr_adapter(request: Request) -> EdgeAnprAdapter:
     return cast(EdgeAnprAdapter, request.app.state.anpr_adapter)
+
+
+def _get_scanner_printer_adapter(request: Request) -> WorkstationScannerPrinterAdapter:
+    return cast(WorkstationScannerPrinterAdapter, request.app.state.scanner_printer_adapter)
 
 
 def _get_upstream_bridge(request: Request) -> UpstreamBridge:
@@ -707,6 +724,7 @@ def create_edge_app(
     sync_client: httpx.AsyncClient | None = None,
     adb_runner: AdbRunnerProtocol | None = None,
     qr_serial_listener: QrSerialListenerProtocol | None = None,
+    scanner_printer_runner: ScannerPrinterRunnerProtocol | None = None,
 ) -> FastAPI:
     """Create and configure the autonomous workstation afs-edge-agent FastAPI app."""
     resolved_settings = settings or get_edge_settings()
@@ -779,6 +797,18 @@ def create_edge_app(
         evaluator=island_evaluator,
         upstream_bridge=upstream_bridge,
     )
+    scanner_printer_adapter = WorkstationScannerPrinterAdapter(
+        scanner_enabled=resolved_settings.ENABLE_LOCAL_SCANNER,
+        printer_enabled=resolved_settings.ENABLE_LOCAL_PRINTER,
+        scanimage_binary=resolved_settings.SCANIMAGE_BINARY_PATH,
+        lpstat_binary=resolved_settings.LPSTAT_BINARY_PATH,
+        lp_binary=resolved_settings.LP_BINARY_PATH,
+        default_scanner_device_id=resolved_settings.DEFAULT_SCANNER_DEVICE_ID,
+        default_printer_name=resolved_settings.DEFAULT_PRINTER_NAME,
+        scanner_timeout_sec=resolved_settings.SCANNER_COMMAND_TIMEOUT_SEC,
+        printer_timeout_sec=resolved_settings.PRINTER_COMMAND_TIMEOUT_SEC,
+        runner=scanner_printer_runner,
+    )
 
     @asynccontextmanager
     async def lifespan(application: FastAPI) -> AsyncIterator[None]:
@@ -809,6 +839,7 @@ def create_edge_app(
     application.state.qr_adapter = qr_adapter
     application.state.adb_ba_adapter = adb_ba_adapter
     application.state.anpr_adapter = anpr_adapter
+    application.state.scanner_printer_adapter = scanner_printer_adapter
     ba_bridge_state: dict[str, Any] = {
         "armed_session": None,
         "last_live_capture": None,
@@ -1277,11 +1308,18 @@ def create_edge_app(
         qr_dep: Annotated[WorkstationQrReaderAdapter, Depends(_get_qr_adapter)],
         adb_dep: Annotated[WorkstationAdbBreathalyzerAdapter, Depends(_get_adb_ba_adapter)],
         anpr_dep: Annotated[EdgeAnprAdapter, Depends(_get_anpr_adapter)],
+        sp_dep: Annotated[
+            WorkstationScannerPrinterAdapter, Depends(_get_scanner_printer_adapter)
+        ],
     ) -> EdgeHardwareCapabilitiesResponse:
-        """Report local peripheral capabilities and live USB ADB / ANPR readiness."""
+        """Report local peripheral capabilities and live USB hardware readiness."""
         del principal
         sync_state = await store_dep.get_sync_state()
-        adb_health = await adb_dep.probe_device_health()
+        adb_health, scanner_status, printer_status = await asyncio.gather(
+            adb_dep.probe_device_health(),
+            sp_dep.probe_scanners(),
+            sp_dep.probe_printers(),
+        )
         ba_gate_id, ba_punch_dir, ba_dev_serials, ba_grace_sec = await sync_dep.get_ba_settings()
         first_time_setup = (
             await store_dep.is_ba_device_first_time(adb_health.device_serial)
@@ -1306,7 +1344,107 @@ def create_edge_app(
             ba_first_time_setup_required=first_time_setup,
             anpr_enabled=anpr_dep.enabled,
             anpr_cameras=anpr_dep.get_camera_health(),
+            document_scanner_enabled=sp_dep.scanner_enabled,
+            document_scanner_status=scanner_status.state,
+            document_scanner_devices=scanner_status.devices,
+            printer_enabled=sp_dep.printer_enabled,
+            printer_status=printer_status.state,
+            printer_devices=printer_status.printers,
         )
+
+    @application.get(
+        "/api/v1/edge/hardware/scanner/status",
+        response_model=EdgeDocumentScannerStatusResponse,
+    )
+    async def get_edge_hardware_scanner_status(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        sp_dep: Annotated[
+            WorkstationScannerPrinterAdapter, Depends(_get_scanner_printer_adapter)
+        ],
+        refresh: bool = Query(default=False),
+    ) -> EdgeDocumentScannerStatusResponse:
+        """Probe connected USB/eSCL document scanners on this workstation."""
+        del principal
+        return await sp_dep.probe_scanners(force_refresh=refresh)
+
+    @application.post(
+        "/api/v1/edge/hardware/scanner/scan",
+        response_model=EdgeDocumentScanResponse,
+    )
+    async def edge_hardware_scan_document(
+        payload: EdgeDocumentScanRequest,
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        sp_dep: Annotated[
+            WorkstationScannerPrinterAdapter, Depends(_get_scanner_printer_adapter)
+        ],
+    ) -> EdgeDocumentScanResponse:
+        """Capture a document/card scan from the workstation USB/eSCL scanner into RAM."""
+        del principal
+        try:
+            return await sp_dep.scan_document(payload)
+        except EdgeHardwareDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ScannerPrinterValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ScannerPrinterUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
+        except ScannerPrinterCommandError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
+
+    @application.get(
+        "/api/v1/edge/hardware/printer/status",
+        response_model=EdgePrinterStatusResponse,
+    )
+    async def get_edge_hardware_printer_status(
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        sp_dep: Annotated[
+            WorkstationScannerPrinterAdapter, Depends(_get_scanner_printer_adapter)
+        ],
+        refresh: bool = Query(default=False),
+    ) -> EdgePrinterStatusResponse:
+        """Probe connected CUPS/USB/Windows printers on this workstation."""
+        del principal
+        return await sp_dep.probe_printers(force_refresh=refresh)
+
+    @application.post(
+        "/api/v1/edge/hardware/printer/print",
+        response_model=EdgeDocumentPrintResponse,
+    )
+    async def edge_hardware_print_document(
+        payload: EdgeDocumentPrintRequest,
+        principal: Annotated[
+            OperatorPrincipal,
+            Depends(_require_edge_operator(*_ALL_OPERATOR_ROLES)),
+        ],
+        sp_dep: Annotated[
+            WorkstationScannerPrinterAdapter, Depends(_get_scanner_printer_adapter)
+        ],
+    ) -> EdgeDocumentPrintResponse:
+        """Print a rendered pass slip, card, or permit directly via local USB/CUPS printer."""
+        del principal
+        try:
+            return await sp_dep.print_document(payload)
+        except EdgeHardwareDisabledError as exc:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT, detail=str(exc)) from exc
+        except ScannerPrinterValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except ScannerPrinterUnavailableError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE, detail=str(exc)
+            ) from exc
+        except ScannerPrinterCommandError as exc:
+            raise HTTPException(status_code=status.HTTP_502_BAD_GATEWAY, detail=str(exc)) from exc
 
     @application.post(
         "/api/v1/edge/hardware/qr/decode",

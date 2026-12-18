@@ -99,6 +99,8 @@ _ALL_IDENTITY_SYNC_VERBS = _USERINFO_VERBS | _BIOMETRIC_UPSERT_VERBS
 _DUPLICATE_INTERVAL_OPTION_MODES = frozenset(
     {
         DeviceOperationalMode.BIDIRECTIONAL_GATE,
+        DeviceOperationalMode.DEDICATED_ENTRY,
+        DeviceOperationalMode.DEDICATED_EXIT,
         DeviceOperationalMode.HANDHELD_ROAMING,
     }
 )
@@ -746,6 +748,8 @@ class AdmsSyncOrchestrator:
             if d.operational_mode
             in {
                 DeviceOperationalMode.BIDIRECTIONAL_GATE,
+                DeviceOperationalMode.DEDICATED_ENTRY,
+                DeviceOperationalMode.DEDICATED_EXIT,
                 DeviceOperationalMode.HANDHELD_ROAMING,
             }
         ]

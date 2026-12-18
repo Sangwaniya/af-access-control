@@ -14,8 +14,13 @@ import type {
   IdentityDocumentSummaryResponse,
   IdentityDocumentUploadRequest,
 } from "../api/types";
+import {
+  base64ToDataUrl,
+  useEdgeScannerPrinter,
+} from "../hooks/useEdgeScannerPrinter";
 import { DocumentPreviewModal } from "./DocumentPreviewModal";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
+import { type CaptureSourceMode, ScanSourceSelector } from "./ScanSourceSelector";
 
 export interface StagedSupportingDocument {
   localId: string;
@@ -87,9 +92,35 @@ export function SupportingDocsPanel({
 
   const [previewDoc, setPreviewDoc] = useState<IdentityDocumentSummaryResponse | null>(null);
   const [previewStaged, setPreviewStaged] = useState<StagedSupportingDocument | null>(null);
+  const [sourceMode, setSourceMode] = useState<CaptureSourceMode>("CAMERA");
+  const [selectedScannerId, setSelectedScannerId] = useState("");
+  const [scanOutputFormat, setScanOutputFormat] = useState<"JPEG" | "PDF">("JPEG");
+  const [scanDpi, setScanDpi] = useState<150 | 200 | 300>(200);
+  const userPickedSourceRef = useRef(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const {
+    edgeConnected,
+    scanners,
+    hasReadyScanner,
+    checkingHardware,
+    scanningFromPrinter,
+    refreshHardware,
+    scanFromPrinter,
+  } = useEdgeScannerPrinter(token, true);
+
+  useEffect(() => {
+    if (scanners.length > 0 && !selectedScannerId) {
+      setSelectedScannerId(scanners[0]?.device_id ?? "");
+    }
+  }, [scanners, selectedScannerId]);
+
+  useEffect(() => {
+    if (hasReadyScanner && !userPickedSourceRef.current && !cameraOpen) {
+      setSourceMode("PRINTER");
+    }
+  }, [hasReadyScanner, cameraOpen]);
 
   const loadDocuments = useCallback(async () => {
     if (!identityId) return;
@@ -249,6 +280,34 @@ export function SupportingDocsPanel({
     handleStopCamera();
   }
 
+  async function handlePrinterScanAttach() {
+    setErrorMsg(null);
+    setCameraError(null);
+    setStatusMsg(null);
+    try {
+      const scan = await scanFromPrinter({
+        device_id: selectedScannerId || null,
+        dpi: scanDpi,
+        color_mode: "COLOR",
+        output_format: scanOutputFormat,
+      });
+      const title =
+        docTitle.trim() ||
+        `Scanned ${docKind.replace(/_/g, " ")} (${scan.device_name})`;
+      await attachPayload({
+        title,
+        kind: docKind,
+        filename: scan.filename,
+        mimeType: scan.mime_type,
+        b64: scan.content_b64,
+        dataUrl: base64ToDataUrl(scan.content_b64, scan.mime_type),
+        byteSize: scan.byte_size,
+      });
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to scan document from USB printer"));
+    }
+  }
+
   async function handleDeleteSaved(docId: string) {
     if (!identityId) return;
     try {
@@ -277,6 +336,31 @@ export function SupportingDocsPanel({
 
         <FeedbackBanner statusMsg={statusMsg} errorMsg={errorMsg ?? cameraError} />
 
+        <ScanSourceSelector
+          sourceMode={sourceMode}
+          onChangeSourceMode={(mode) => {
+            userPickedSourceRef.current = true;
+            setSourceMode(mode);
+            if (mode === "PRINTER" && cameraOpen) {
+              handleStopCamera();
+            }
+          }}
+          scanners={scanners}
+          hasReadyScanner={hasReadyScanner}
+          edgeConnected={edgeConnected}
+          selectedScannerId={selectedScannerId}
+          onChangeScannerId={setSelectedScannerId}
+          checkingHardware={checkingHardware}
+          onRefreshHardware={() => void refreshHardware(true)}
+          scanningFromPrinter={scanningFromPrinter}
+          onTriggerPrinterScan={() => void handlePrinterScanAttach()}
+          printerActionLabel="Scan & Attach from USB Printer"
+          outputFormat={scanOutputFormat}
+          onChangeOutputFormat={setScanOutputFormat}
+          dpi={scanDpi}
+          onChangeDpi={setScanDpi}
+        />
+
         <HStack gap={2} wrap="wrap" vAlign="end">
           <Selector
             placement="below"
@@ -293,14 +377,16 @@ export function SupportingDocsPanel({
             placeholder="e.g., Sponsor Posting Order"
             size="sm"
           />
-          <Button
-            size="sm"
-            variant="secondary"
-            label={cameraOpen ? "Close Scanner Camera" : "Scan via Camera"}
-            onClick={() =>
-              cameraOpen ? handleStopCamera() : void handleOpenCameraScanner()
-            }
-          />
+          {sourceMode === "CAMERA" && (
+            <Button
+              size="sm"
+              variant="secondary"
+              label={cameraOpen ? "Close Scanner Camera" : "Scan via Camera"}
+              onClick={() =>
+                cameraOpen ? handleStopCamera() : void handleOpenCameraScanner()
+              }
+            />
+          )}
         </HStack>
 
         {cameraOpen && (

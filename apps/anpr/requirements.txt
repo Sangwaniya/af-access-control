@@ -1,0 +1,30 @@
+# Exact pinned runtime dependencies (no Ultralytics / AGPL dependencies).
+# Dev/lint tools are pinned in requirements-dev.txt.
+annotated-types==0.8.0
+av==19.1.0
+certifi==2026.11.20
+charset-normalizer==3.5.3
+fast-alpr==0.4.0
+fast-plate-ocr==1.1.0
+flatbuffers==26.12.11
+idna==3.22
+markdown-it-py==4.3.0
+mdurl==0.1.2
+numpy==2.5.5
+onnxruntime==1.32.0
+open-image-models==0.6.0
+opencv-python-headless==5.1.0.95
+paho-mqtt==2.2.0
+protobuf==7.37.0
+psutil==7.2.2
+pydantic==2.14.4
+pydantic-core==2.50.5
+pygments==2.21.0
+pyyaml==6.0.4
+requests==2.34.2
+rich==15.0.0
+tenacity==9.2.1
+tqdm==4.70.1
+typing-extensions==4.16.0
+typing-inspection==0.4.5
+urllib3==2.8.0

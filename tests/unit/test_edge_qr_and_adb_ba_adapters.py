@@ -1206,26 +1206,15 @@ async def test_gate_filtered_recent_punches_pagination_and_adb_popup_flow(
     assert len(runner.written_roster["items"]) == 10
     assert runner.written_roster["has_more"] is True
     assert runner.written_roster["total_count"] == 13
+    assert runner.written_roster["disconnect_grace_sec"] == 300
     assert any(
-        cmd[2:]
-        == [
-            "shell",
-            "am",
-            "start",
-            "-n",
-            "com.afs.breathcapsule/.PunchPopupActivity",
-            "-f",
-            "0x30000000",
-            "--es",
-            "gate_id",
-            "G2_MAIN",
-            "--es",
-            "workstation_code",
-            "WKS-G2-MAIN",
-            "--ez",
-            "auto_popup",
-            "true",
-        ]
+        len(cmd) >= 4
+        and cmd[2] == "shell"
+        and "am startservice" in cmd[3]
+        and "com.afs.breathcapsule/.FloatingBaOverlayService" in cmd[3]
+        and "--es gate_id G2_MAIN" in cmd[3]
+        and "--es workstation_code WKS-G2-MAIN" in cmd[3]
+        and "--ei disconnect_grace_sec 300" in cmd[3]
         for cmd in runner.commands
     )
 

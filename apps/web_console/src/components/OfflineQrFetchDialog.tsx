@@ -26,13 +26,19 @@ import type {
   ParsedOfflineVisitorDemographics,
 } from "../api/types";
 import {
+  base64ToDataUrl,
+  useEdgeScannerPrinter,
+} from "../hooks/useEdgeScannerPrinter";
+import {
   decodeQrFromCanvas,
   extractDemographicsFromOcrText,
+  renderDataUrlToCanvas,
   renderFileToCanvas,
   runOfflineOcrOnCanvas,
 } from "../utils/offlineCardScanner";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
 import { CameraIcon, QrCodeIcon } from "./Icons";
+import { type CaptureSourceMode, ScanSourceSelector } from "./ScanSourceSelector";
 
 export type CardScanMode = "QR" | "OCR" | "BOTH";
 
@@ -72,9 +78,29 @@ export function OfflineQrFetchDialog({
     null
   );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [sourceMode, setSourceMode] = useState<CaptureSourceMode>("CAMERA");
+  const [selectedScannerId, setSelectedScannerId] = useState("");
+  const [scanDpi, setScanDpi] = useState<150 | 200 | 300>(200);
+  const [scannedPreviewUrl, setScannedPreviewUrl] = useState<string | null>(null);
+  const userPickedSourceRef = useRef(false);
 
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  const {
+    edgeConnected,
+    scanners,
+    hasReadyScanner,
+    checkingHardware,
+    scanningFromPrinter,
+    refreshHardware,
+    scanFromPrinter,
+  } = useEdgeScannerPrinter(token, isOpen);
+
+  useEffect(() => {
+    if (scanners.length > 0 && !selectedScannerId) {
+      setSelectedScannerId(scanners[0]?.device_id ?? "");
+    }
+  }, [scanners, selectedScannerId]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
@@ -185,13 +211,31 @@ export function OfflineQrFetchDialog({
   useEffect(() => {
     if (!isOpen) {
       stopCamera();
+      setScannedPreviewUrl(null);
+      userPickedSourceRef.current = false;
       return;
     }
-    void startCamera();
+    if (sourceMode === "CAMERA") {
+      void startCamera();
+    } else {
+      stopCamera();
+    }
     return () => {
       stopCamera();
     };
-  }, [isOpen, startCamera, stopCamera]);
+  }, [isOpen, sourceMode, startCamera, stopCamera]);
+
+  useEffect(() => {
+    if (
+      isOpen &&
+      hasReadyScanner &&
+      !userPickedSourceRef.current &&
+      Boolean(cameraNotice)
+    ) {
+      setSourceMode("PRINTER");
+      setCameraNotice(null);
+    }
+  }, [isOpen, hasReadyScanner, cameraNotice]);
 
   const scanCanvasByMode = useCallback(
     async (canvas: HTMLCanvasElement, allowNoHitError: boolean) => {
@@ -302,6 +346,29 @@ export function OfflineQrFetchDialog({
     }
   }
 
+  async function handlePrinterCardScan() {
+    setBusy(true);
+    setErrorMsg(null);
+    setStatusNote("Scanning card on USB printer flatbed...");
+    try {
+      const scan = await scanFromPrinter({
+        device_id: selectedScannerId || null,
+        dpi: scanDpi,
+        color_mode: "COLOR",
+        output_format: "JPEG",
+      });
+      const dataUrl = base64ToDataUrl(scan.content_b64, scan.mime_type);
+      setScannedPreviewUrl(dataUrl);
+      const canvas = await renderDataUrlToCanvas(dataUrl);
+      await scanCanvasByMode(canvas, true);
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Unable to scan card from USB printer."));
+      setStatusNote(null);
+    } finally {
+      setBusy(false);
+    }
+  }
+
   function handleConfirmAndPaste() {
     if (!parsed) return;
     onApplyDetails({
@@ -333,15 +400,15 @@ export function OfflineQrFetchDialog({
           onClose();
         }
       }}
-      aria-label="Scan Govt ID Card or QR with Camera"
-      width={620}
+      aria-label="Scan Govt ID Card or QR with Camera or USB Scanner"
+      width={660}
     >
       <Layout
         header={
           <DialogHeader
             hasDivider
-            title="Scan ID Card / QR with Camera"
-            subtitle="Offline webcam QR + Tesseract OCR (DPDP-23: national ID digits redacted in browser RAM)"
+            title="Scan ID Card / QR (Camera or USB Printer)"
+            subtitle="Offline webcam or USB scanner QR + Tesseract OCR (DPDP-23: national ID digits redacted in browser RAM)"
             onOpenChange={(open) => {
               if (!open) {
                 stopCamera();
@@ -455,51 +522,107 @@ export function OfflineQrFetchDialog({
               </Card>
             ) : (
               <>
-                {cameraNotice ? (
-                  <Banner
-                    status="warning"
-                    collapsible={false}
-                    title="Live Webcam Standby"
-                    description={cameraNotice}
-                  />
+                <ScanSourceSelector
+                  sourceMode={sourceMode}
+                  onChangeSourceMode={(mode) => {
+                    userPickedSourceRef.current = true;
+                    setSourceMode(mode);
+                    setErrorMsg(null);
+                    setCameraNotice(null);
+                  }}
+                  scanners={scanners}
+                  hasReadyScanner={hasReadyScanner}
+                  edgeConnected={edgeConnected}
+                  selectedScannerId={selectedScannerId}
+                  onChangeScannerId={setSelectedScannerId}
+                  checkingHardware={checkingHardware}
+                  onRefreshHardware={() => void refreshHardware(true)}
+                  scanningFromPrinter={scanningFromPrinter}
+                  onTriggerPrinterScan={() => void handlePrinterCardScan()}
+                  printerActionLabel={
+                    scanMode === "QR"
+                      ? "Scan Card QR on Printer"
+                      : scanMode === "OCR"
+                        ? "Scan Card OCR on Printer"
+                        : "Scan Card & Extract Details"
+                  }
+                  dpi={scanDpi}
+                  onChangeDpi={setScanDpi}
+                />
+
+                {sourceMode === "CAMERA" ? (
+                  <>
+                    {cameraNotice ? (
+                      <Banner
+                        status="warning"
+                        collapsible={false}
+                        title="Live Webcam Standby"
+                        description={cameraNotice}
+                      />
+                    ) : (
+                      <div className="afs-camera-frame">
+                        <video
+                          ref={videoRef}
+                          autoPlay
+                          playsInline
+                          muted
+                          className="afs-camera-video"
+                        />
+                      </div>
+                    )}
+                  </>
                 ) : (
-                  <div className="afs-camera-frame">
-                    <video
-                      ref={videoRef}
-                      autoPlay
-                      playsInline
-                      muted
-                      className="afs-camera-video"
-                    />
-                  </div>
+                  scannedPreviewUrl && (
+                    <Card padding={2} variant="muted">
+                      <VStack gap={1.5}>
+                        <Text size="sm" weight="semibold">
+                          Scanned Card Image Preview
+                        </Text>
+                        <img
+                          src={scannedPreviewUrl}
+                          alt="Scanned ID card preview"
+                          style={{
+                            width: "100%",
+                            maxHeight: 220,
+                            objectFit: "contain",
+                            borderRadius: 6,
+                          }}
+                        />
+                      </VStack>
+                    </Card>
+                  )
                 )}
 
                 <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
                   <HStack gap={2} wrap="wrap">
-                    <Button
-                      variant="primary"
-                      size="sm"
-                      icon={<CameraIcon width={14} height={14} />}
-                      label={
-                        busy
-                          ? "Reading Frame..."
-                          : scanMode === "QR"
-                            ? "Scan QR Frame"
-                            : scanMode === "OCR"
-                              ? "Capture & Read OCR"
-                              : "Capture & Scan (QR / OCR)"
-                      }
-                      isLoading={busy}
-                      isDisabled={!cameraActive || busy}
-                      onClick={() => void handleCaptureWebcamFrame()}
-                    />
-                    {!cameraActive && (
-                      <Button
-                        variant="secondary"
-                        size="sm"
-                        label="Retry Webcam"
-                        onClick={() => void startCamera()}
-                      />
+                    {sourceMode === "CAMERA" && (
+                      <>
+                        <Button
+                          variant="primary"
+                          size="sm"
+                          icon={<CameraIcon width={14} height={14} />}
+                          label={
+                            busy
+                              ? "Reading Frame..."
+                              : scanMode === "QR"
+                                ? "Scan QR Frame"
+                                : scanMode === "OCR"
+                                  ? "Capture & Read OCR"
+                                  : "Capture & Scan (QR / OCR)"
+                          }
+                          isLoading={busy}
+                          isDisabled={!cameraActive || busy}
+                          onClick={() => void handleCaptureWebcamFrame()}
+                        />
+                        {!cameraActive && (
+                          <Button
+                            variant="secondary"
+                            size="sm"
+                            label="Retry Webcam"
+                            onClick={() => void startCamera()}
+                          />
+                        )}
+                      </>
                     )}
                   </HStack>
 

@@ -101,6 +101,9 @@ from shared_contracts.schemas import (
     OperatorDetailResponse,
     SchoolVeteranEnrollRequest,
     SponsorAssignmentInput,
+    StationSponsorTypeCreateRequest,
+    StationSponsorTypeResponse,
+    StationSponsorTypeUpdateRequest,
     StationUnitCreateRequest,
     StationUnitResponse,
     VehicleDetailResponse,
@@ -108,6 +111,7 @@ from shared_contracts.schemas import (
     VisitorPassCreateRequest,
     VisitorPassResponse,
     normalize_residency_type,
+    normalize_sponsor_code,
     normalize_time_24h,
     resolve_default_vehicle_permit_until,
 )
@@ -191,6 +195,79 @@ async def add_station_unit(
     unit = await form_service.add_unit(session, payload=payload, actor=principal)
     await session.commit()
     return unit
+
+
+@router.get("/sponsor-types", response_model=list[StationSponsorTypeResponse])
+async def list_sponsor_types(
+    principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+    active_only: bool = True,
+) -> list[StationSponsorTypeResponse]:
+    """List DB-backed Sponsor Classifications available across enrollment forms."""
+    del principal
+    items = await form_service.list_sponsor_types(session, active_only=active_only)
+    await session.commit()
+    return items
+
+
+@router.post(
+    "/sponsor-types",
+    response_model=StationSponsorTypeResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upsert_sponsor_type(
+    payload: StationSponsorTypeCreateRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+) -> StationSponsorTypeResponse:
+    """Create or reactivate a Sponsor Classification directly from Form Studio."""
+    item = await form_service.upsert_sponsor_type(session, payload=payload, actor=principal)
+    await session.commit()
+    return item
+
+
+@router.patch("/sponsor-types/{sponsor_code}", response_model=StationSponsorTypeResponse)
+async def update_sponsor_type(
+    sponsor_code: str,
+    payload: StationSponsorTypeUpdateRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+) -> StationSponsorTypeResponse:
+    """Rename or update an existing Sponsor Classification (MASTER_ADMIN only)."""
+    try:
+        item = await form_service.update_sponsor_type(
+            session,
+            sponsor_code=sponsor_code,
+            payload=payload,
+            actor=principal,
+        )
+    except FormTemplateNotFoundError as exc:
+        raise _translate_form_error(exc) from exc
+    await session.commit()
+    return item
+
+
+@router.delete("/sponsor-types/{sponsor_code}", response_model=StationSponsorTypeResponse)
+async def delete_sponsor_type(
+    sponsor_code: str,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    form_service: Annotated[FormTemplateService, Depends(_get_form_service)],
+) -> StationSponsorTypeResponse:
+    """Remove a Sponsor Classification from Form Studio without migrations."""
+    try:
+        item = await form_service.delete_sponsor_type(
+            session,
+            sponsor_code=sponsor_code,
+            actor=principal,
+        )
+    except (FormTemplateNotFoundError, FormTemplateConflictError) as exc:
+        raise _translate_form_error(exc) from exc
+    await session.commit()
+    return item
 
 
 @router.get("/templates", response_model=list[FormTemplateResponse])
@@ -822,7 +899,7 @@ async def _import_single_pass_row(
         enroll_req = DependentFamilyEnrollRequest(
             **common,
             sponsor_identity_id=sponsor_uuid,
-            sponsor_type=SponsorType.AF_PERSONNEL,
+            sponsor_type=SponsorType.AF_PERSONNEL.value,
             relationship_label=row_cells.get("relationship_label", "SPOUSE"),
             quarter_no=row_cells.get("quarter_no"),
             is_govt_employee=_parse_bool_cell(row_cells.get("is_govt_employee"), default=False),
@@ -835,9 +912,9 @@ async def _import_single_pass_row(
             "Primary Sponsor",
         )
         sponsor_type = (
-            SponsorType(row_cells["sponsor_type"].strip().upper())
+            normalize_sponsor_code(row_cells["sponsor_type"])
             if "sponsor_type" in row_cells
-            else SponsorType.AF_PERSONNEL
+            else SponsorType.AF_PERSONNEL.value
         )
         pv_status = (
             PoliceVerificationStatus(row_cells["pv_status"].strip().upper())

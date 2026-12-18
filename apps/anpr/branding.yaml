@@ -1,0 +1,19 @@
+# White-label / Indian Air Force Station branding configuration.
+# Use of official IAF insignia requires authorization from the station/unit.
+
+station_name: "AIR FORCE STATION SULUR"
+unit_name: "AFS SULUR"
+gate_name: "MAIN GATE"
+motto_enabled: true
+motto_text: "नभः स्पृशं दीप्तम्"
+banner_text: ""                     # Optional configurable banner (off/empty by default)
+
+logos:
+  iaf_crest: "branding/dev-only/iaf_crest.svg"
+  iaf_roundel: "branding/dev-only/iaf_roundel.svg"
+  iaf_ensign: "branding/dev-only/iaf_ensign.svg"
+  iaf_wordmark: ""                  # Missing: renders neutral labelled placeholder
+  station_crest: ""                 # Missing: renders neutral labelled placeholder
+
+idle_background_image: ""           # Optional local WebP path (empty = flat navy gradient)
+image_credits: []                   # List of {title, author, license, source} for About screen

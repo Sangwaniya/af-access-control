@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default" data-motion="full">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR Gate Display</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <link rel="stylesheet" href="/static/display.css" />
+</head>
+<body class="state-idle">
+  <div id="burnin-root" class="shell">
+    <header class="topbar">
+      <div class="brand-group">
+        <div id="logo-left" class="logo-slot iaf-only">
+          <span class="logo-placeholder">IAF CREST</span>
+        </div>
+        <div class="brand-titles">
+          <div id="brand-station" class="brand">ANPR GATE MONITOR</div>
+          <div id="brand-sub" class="brand-sub iaf-only">
+            <span id="brand-gate">MAIN GATE</span>
+            <span id="brand-motto" class="motto-text">नभः स्पृशं दीप्तम्</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-pills">
+        <span id="cam-pill" class="pill pill-ok"><span class="pill-ico">&#9679;</span> CAMERA ONLINE</span>
+        <span id="conn-pill" class="pill pill-ok"><span class="pill-ico">&#9673;</span> LIVE SSE</span>
+      </div>
+
+      <div class="header-right">
+        <div class="clock-block">
+          <div id="clock" class="clock">--:--:--</div>
+          <div id="date-ist" class="date-ist iaf-only">-- --- ---- IST</div>
+        </div>
+        <div id="logo-right" class="logo-slot iaf-only">
+          <span class="logo-placeholder">AFS SULUR CREST</span>
+        </div>
+      </div>
+    </header>
+    <div class="tricolour-rule"></div>
+    <div id="custom-banner" class="custom-banner hidden"></div>
+
+    <div id="degraded-banner" class="banner-degraded hidden" role="alert">
+      &#9888; CAMERA / ENGINE DEGRADED — CHECK FEED (NO STALE PLATE SHOWN)
+    </div>
+
+    <main id="stage" class="stage">
+      <div id="live-layout" class="live-layout layout-idle">
+        <section id="info-pane" class="info-pane hidden">
+          <div id="alert-banner" class="alert-banner hidden" role="alert">&#9888; BLOCKED VEHICLE ALERT</div>
+
+          <div id="single-box" class="plate-panel hud-frame card-flip-in hidden">
+            <div id="single-status-badge" class="status-badge badge-unknown">DETECTED</div>
+            <div id="single-plate" class="plate-hero">---</div>
+            <div class="meta-row">
+              <span id="single-time">--:--:--</span>
+              <span id="single-dir">DIR: --</span>
+              <span id="single-lane">LANE: --</span>
+              <span id="single-tx">TX: --</span>
+              <span id="single-conf">Conf: --%</span>
+              <span id="single-type">Type: --</span>
+            </div>
+            <div id="single-vehicle-details" class="vehicle-details hidden">
+              <div id="vd-owner" class="vd-row vd-owner"></div>
+              <div id="vd-vehicle" class="vd-row"></div>
+              <div id="vd-permit" class="vd-row"></div>
+              <div id="vd-certs" class="vd-certs"></div>
+            </div>
+            <img id="single-crop" class="crop-img hidden" alt="Plate crop" />
+          </div>
+
+          <div id="multi-box" class="multi-box hidden">
+            <div class="multi-header">MULTIPLE VEHICLES DETECTED</div>
+            <div id="multi-grid" class="multi-grid"></div>
+          </div>
+        </section>
+
+        <section class="video-pane hud-frame">
+          <img id="live-video" class="live-video" alt="24/7 Live Camera Feed" />
+          <div id="dual-video-grid" class="dual-video-grid hidden"></div>
+          <div id="idle-3d-layer" style="position:absolute;inset:0;pointer-events:none;opacity:0.32;" aria-hidden="true"></div>
+          <div id="radar-sweep" class="radar-sweep hidden" aria-hidden="true"></div>
+          <div id="video-caption" class="video-caption iaf-only">CAM-01 | MAIN GATE | --:--:-- IST</div>
+          <div id="idle-overlay" class="idle-overlay">
+            <div class="idle-clock" id="idle-clock">--:--:--</div>
+            <div id="idle-ready" class="idle-badge">24/7 LIVE FEED &bull; READY</div>
+            <div id="idle-last" class="idle-last hidden">Last: <span id="idle-last-plate"></span></div>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="history-bar">
+      <div class="history-label">RECENT</div>
+      <div id="history-strip" class="history-strip"></div>
+    </footer>
+  </div>
+  <script src="/static/display.js"></script>
+</body>
+</html>

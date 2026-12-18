@@ -1,0 +1,80 @@
+{
+  "schema_version": 1,
+  "generated_utc": "2026-12-14T15:56:00Z",
+  "assets": {
+    "iaf_crest": {
+      "path": "branding/dev-only/iaf_crest.svg",
+      "source_url": "https://upload.wikimedia.org/wikipedia/commons/3/33/Indian_Air_Force_Crest.svg",
+      "supplier": "Wikimedia Commons (community vectorization; dev stop-gap only)",
+      "retrieved_utc": "2026-12-14T15:56:00Z",
+      "sha256": "0d29f324682276e6f29d8d53be52f457616b3cb35327a5bc098f60b4f78f6a34",
+      "dimensions": {
+        "width": 3066.13,
+        "height": 3306.83
+      },
+      "file_type": "svg",
+      "official": false,
+      "contains_motto": true,
+      "license_note": "GODL-India (via Wikimedia Commons File:Indian_Air_Force_Crest.svg); dev-only stop-gap until unit-supplied official file",
+      "approved_by": ""
+    },
+    "iaf_roundel": {
+      "path": "branding/dev-only/iaf_roundel.svg",
+      "source_url": "https://upload.wikimedia.org/wikipedia/commons/8/81/Roundel_of_India.svg",
+      "supplier": "Wikimedia Commons (community vectorization; dev stop-gap only)",
+      "retrieved_utc": "2026-12-14T15:56:30Z",
+      "sha256": "5640815efef99e34c63900dfde58c37c15e5aa17e2973394b9ba2a70bd6c3b49",
+      "dimensions": {
+        "width": 602,
+        "height": 602
+      },
+      "file_type": "svg",
+      "official": false,
+      "contains_motto": false,
+      "license_note": "Public Domain (via Wikimedia Commons File:Roundel_of_India.svg); dev-only stop-gap until unit-supplied official file",
+      "approved_by": ""
+    },
+    "iaf_ensign": {
+      "path": "branding/dev-only/iaf_ensign.svg",
+      "source_url": "https://upload.wikimedia.org/wikipedia/commons/8/8e/Air_Force_Ensign_of_India.svg",
+      "supplier": "Wikimedia Commons (2023 IAF Ensign community SVG; dev stop-gap only)",
+      "retrieved_utc": "2026-12-14T15:56:30Z",
+      "sha256": "ec42f209550cdfa6cea8b75e1c632d33a1878caf4f80e09ab45af92d53ae23a7",
+      "dimensions": {
+        "width": 1200,
+        "height": 600
+      },
+      "file_type": "svg",
+      "official": false,
+      "contains_motto": true,
+      "license_note": "CC0 (via Wikimedia Commons File:Air_Force_Ensign_of_India.svg); dev-only stop-gap until unit-supplied official file",
+      "approved_by": ""
+    },
+    "iaf_wordmark": {
+      "path": null,
+      "source_url": "https://indianairforce.nic.in/assets/images/outerimages/logo.png (fetch returned HTML/blocked)",
+      "supplier": "",
+      "retrieved_utc": "2026-12-14T15:55:00Z",
+      "sha256": "",
+      "dimensions": null,
+      "file_type": "missing",
+      "official": false,
+      "contains_motto": false,
+      "license_note": "Missing: neutral labelled placeholder rendered until official file is placed in branding/official/",
+      "approved_by": ""
+    },
+    "station_crest": {
+      "path": null,
+      "source_url": "",
+      "supplier": "",
+      "retrieved_utc": "2026-12-14T15:55:00Z",
+      "sha256": "",
+      "dimensions": null,
+      "file_type": "missing",
+      "official": false,
+      "contains_motto": false,
+      "license_note": "Missing: AFS Sulur station crest not publicly available; neutral labelled placeholder rendered until supplied",
+      "approved_by": ""
+    }
+  }
+}

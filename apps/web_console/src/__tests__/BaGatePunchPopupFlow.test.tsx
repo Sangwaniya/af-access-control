@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type {
   OperatorMeResponse,
@@ -85,6 +85,11 @@ describe("BaGatePunchPopupFlow", () => {
               adb_ba_status: "CONNECTED_READY",
               adb_device_serial: "12345678",
               adb_device_model: "SC806",
+              ba_first_time_setup_required: true,
+              ba_gate_id: "G2_MAIN",
+              ba_punch_direction: "IN",
+              ba_device_serials: [],
+              ba_disconnect_grace_sec: 300,
               anpr_enabled: false,
               anpr_cameras: [],
             }),
@@ -182,6 +187,12 @@ describe("BaGatePunchPopupFlow", () => {
             { status: 201 }
           );
         }
+        if (
+          url.includes("/api/v1/devices") ||
+          url.includes("/api/v1/edge/hardware/ba/devices")
+        ) {
+          return new Response("[]", { status: 200 });
+        }
         return new Response("{}", { status: 200 });
       }
     );
@@ -201,9 +212,7 @@ describe("BaGatePunchPopupFlow", () => {
     const dialog = await screen.findByRole("dialog");
     expect(dialog).toBeTruthy();
 
-    await waitFor(() => {
-      expect(screen.getAllByText(/Punch User 1/).length).toBeGreaterThan(0);
-    });
+    await within(dialog).findByText(/Punch User 1\b/);
     expect(
       requestedUrls.some(
         (u) =>
@@ -214,17 +223,18 @@ describe("BaGatePunchPopupFlow", () => {
     ).toBe(true);
 
     // Fetch More (+10) loads users 11 and 12
-    const fetchMoreButtons = screen.getAllByRole("button", {
+    const fetchMoreBtn = await within(dialog).findByRole("button", {
       name: /Fetch More \(\+10\)/i,
     });
-    fireEvent.click(fetchMoreButtons[fetchMoreButtons.length - 1]!);
-
     await waitFor(() => {
-      expect(screen.getAllByText(/Punch User 12/).length).toBeGreaterThan(0);
+      expect((fetchMoreBtn as HTMLButtonElement).disabled).toBe(false);
     });
+    fireEvent.click(fetchMoreBtn);
+
+    await within(dialog).findByText(/Punch User 12/);
 
     // Push & Open on SC806
-    const pushBtn = screen.getByRole("button", {
+    const pushBtn = within(dialog).getByRole("button", {
       name: /Push & Open on SC806/i,
     });
     fireEvent.click(pushBtn);
@@ -233,7 +243,7 @@ describe("BaGatePunchPopupFlow", () => {
     });
 
     // Select & Proceed to BA Check -> Capture Reading
-    const selectBtns = screen.getAllByRole("button", {
+    const selectBtns = within(dialog).getAllByRole("button", {
       name: /Select & Proceed to BA/i,
     });
     fireEvent.click(selectBtns[0]!);
@@ -241,13 +251,13 @@ describe("BaGatePunchPopupFlow", () => {
       expect(armSpy).toHaveBeenCalledTimes(1);
     });
 
-    const captureBtn = await screen.findByRole("button", {
+    const captureBtn = await within(dialog).findByRole("button", {
       name: /Capture Blow Reading from SC806/i,
     });
     fireEvent.click(captureBtn);
     await waitFor(() => {
       expect(captureSpy).toHaveBeenCalledTimes(1);
-      expect(screen.getAllByText(/0\.00 mg\/100mL/).length).toBeGreaterThan(0);
+      expect(within(dialog).getAllByText(/0\.00 mg\/100mL/).length).toBeGreaterThan(0);
     });
   });
 });

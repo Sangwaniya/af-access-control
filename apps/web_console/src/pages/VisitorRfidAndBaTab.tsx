@@ -64,6 +64,7 @@ import {
 } from "../api/types";
 import { ApprovalLineageCard } from "../components/ApprovalLineageCard";
 import { BiometricApproverModal } from "../components/BiometricApproverModal";
+import { DirectPrintActions } from "../components/DirectPrintActions";
 import {
   DynamicCustomSections,
   SchemaAdaptableField,
@@ -73,12 +74,12 @@ import { ExcelTemplateToolbar } from "../components/ExcelTemplateToolbar";
 import { FeedbackBanner, formatOperatorError } from "../components/FeedbackBanner";
 import {
   CameraIcon,
-  PrinterIcon,
   QrCodeIcon,
   RefreshIcon,
   ShieldIcon,
   VisitorPassIcon,
 } from "../components/Icons";
+import { renderVisitorPassToPngBase64 } from "../utils/passCardRenderer";
 import { IdentityPickerField } from "../components/IdentityPickerField";
 import { OfflineQrFetchDialog } from "../components/OfflineQrFetchDialog";
 import { TimedFrtCaptureDialog } from "../components/TimedFrtCaptureDialog";
@@ -1125,7 +1126,7 @@ export function VisitorRfidAndBaTab({
                         size="sm"
                         variant="secondary"
                         icon={<CameraIcon width={14} height={14} />}
-                        label="Capture Photo (Camera)"
+                        label="Capture / Scan Photo"
                         onClick={() => setPhotoCameraOpen(true)}
                       />
                       <label>
@@ -1534,12 +1535,26 @@ export function VisitorRfidAndBaTab({
                               onClick={() => setFrtCaptureTarget(printablePass)}
                             />
                           )}
-                        <Button
-                          size="sm"
-                          variant="primary"
-                          icon={<PrinterIcon width={14} height={14} />}
-                          label="Print Visitor Pass"
-                          onClick={() => window.print()}
+                        <DirectPrintActions
+                          token={token}
+                          jobTitle={`VisitorPass-${printablePass.pass_number}`}
+                          browserPrintLabel="Print Visitor Pass"
+                          renderPngBase64={async () =>
+                            await renderVisitorPassToPngBase64({
+                              pass: printablePass,
+                              photoDataUrl: printablePhotoUrl,
+                              zoneLabel:
+                                SECURITY_ZONE_META[
+                                  printablePass.printable_pass_summary.assigned_zone
+                                ].label,
+                              validFromText: formatIstTimestamp(
+                                printablePass.printable_pass_summary.valid_from_ist
+                              ),
+                              validUntilText: formatIstTimestamp(
+                                printablePass.printable_pass_summary.valid_until_ist
+                              ),
+                            })
+                          }
                         />
                       </HStack>
                     </HStack>
@@ -2113,10 +2128,11 @@ export function VisitorRfidAndBaTab({
 
       <WebcamPhotoCaptureDialog
         isOpen={photoCameraOpen}
+        token={token}
         onClose={() => setPhotoCameraOpen(false)}
         onCapturePhoto={(b64) => {
           setUploadedPhotoB64(b64);
-          setStatusMsg("Captured visitor photo from local desk camera.");
+          setStatusMsg("Captured visitor photo from desk camera / USB scanner.");
         }}
       />
 

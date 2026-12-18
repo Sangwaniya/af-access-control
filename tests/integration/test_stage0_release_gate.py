@@ -299,8 +299,8 @@ async def test_stage0_release_gate_end_to_end(
     assert verify_body["valid"] is True
     assert verify_body["corrupted_seq_no"] is None
     assert verify_body["latest_entry_hash"] is not None
-    # 2 logins + 38 device registrations + 2 ticket mints + 1 access window = 43 audit records
-    assert verify_body["checked_count"] == 43
+    # 2 logins + 38 registrations + 38 auto resyncs + 2 tickets + 1 window = 81 audit records
+    assert verify_body["checked_count"] == 81
 
     probe_summary = (await probe_client.get("/probe/summary")).json()
     assert len(probe_summary["serial_numbers"]) == 38

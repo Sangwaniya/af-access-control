@@ -374,6 +374,7 @@ async def search_identities(
     principal: Annotated[OperatorPrincipal, Depends(get_current_principal)],
     session: Annotated[AsyncSession, Depends(get_db_session)],
     identity_service: Annotated[IdentityService, Depends(_get_identity_service)],
+    search_text: str | None = None,
     display_pass_code: str | None = None,
     service_or_emp_no: str | None = None,
     full_name: str | None = None,
@@ -391,6 +392,7 @@ async def search_identities(
     del principal
     return await identity_service.search_identities(
         session,
+        search_text=search_text,
         display_pass_code=display_pass_code,
         service_or_emp_no=service_or_emp_no,
         full_name=full_name,

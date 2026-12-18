@@ -1,0 +1,25 @@
+[Unit]
+Description=ANPR Second-Monitor Kiosk Session
+After=anpr-engine.service graphical.target
+Wants=anpr-engine.service
+
+[Service]
+Type=simple
+User=anpr
+Group=anpr
+WorkingDirectory=/opt/anpr
+Environment=DISPLAY=:0
+Environment=ANPR_CONFIG=/etc/anpr/config.yaml
+ExecStart=/opt/anpr/.venv/bin/python -m anpr_core.kiosk --config /etc/anpr/config.yaml
+Restart=always
+RestartSec=5s
+StartLimitIntervalSec=120
+StartLimitBurst=5
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+MemoryMax=1G
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=graphical.target

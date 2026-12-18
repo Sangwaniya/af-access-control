@@ -694,7 +694,7 @@ def _extract_identity_row_value(rec: IdentityDetailResponse, field_key: str) -> 
         ),
         "relationship_label": primary_sponsor.relationship_label if primary_sponsor else None,
         "quarter_no": primary_sponsor.quarter_no if primary_sponsor else None,
-        "sponsor_type": primary_sponsor.sponsor_type.value if primary_sponsor else None,
+        "sponsor_type": str(primary_sponsor.sponsor_type) if primary_sponsor else None,
     }
     if field_key in mapping:
         return mapping[field_key]

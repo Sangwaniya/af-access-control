@@ -1,0 +1,36 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>404 — ANPR Gate Monitor</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text); font-family: var(--font-body);
+      height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    }
+    .err-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 36px; max-width: 480px; width: 100%; text-align: center;
+      display: flex; flex-direction: column; align-items: center; gap: 14px;
+    }
+    h1 { font-family: var(--font-display); font-size: 3rem; color: var(--gold); }
+    p { color: var(--muted); font-family: var(--font-mono); font-size: 0.92rem; }
+    a {
+      color: var(--text); background: var(--accent); padding: 9px 16px; border-radius: 8px;
+      text-decoration: none; font-weight: 700;
+    }
+  </style>
+</head>
+<body>
+  <main class="err-card hud-frame">
+    <div class="tricolour-rule"></div>
+    <h1>404</h1>
+    <p>RESOURCE NOT FOUND ON ANPR GATE MONITOR</p>
+    <a href="/display">Return to Gate Display</a>
+  </main>
+</body>
+</html>

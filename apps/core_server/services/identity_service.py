@@ -93,7 +93,7 @@ class IdentityValidationError(ValueError):
 @dataclass(frozen=True, slots=True)
 class _SponsorLinkDraft:
     sponsor: IdentityProfile
-    sponsor_type: SponsorType
+    sponsor_type: str
     relationship_label: str
     quarter_no: str | None
     is_primary_sponsor: bool
@@ -321,6 +321,7 @@ class IdentityService:
         stmt = select(IdentityProfile).where(IdentityProfile.id.in_(unique_ids))
         rows = (await session.execute(stmt)).scalars().all()
         by_id = {row.id: row for row in rows}
+        today_ist = datetime.now(_IST_TZ).date()
         for sponsor_id in unique_ids:
             sponsor = by_id.get(sponsor_id)
             if sponsor is None:
@@ -328,6 +329,16 @@ class IdentityService:
             if sponsor.status is not IdentityStatus.ACTIVE:
                 raise IdentityValidationError(
                     f"Sponsor {sponsor.display_pass_code} is {sponsor.status.value}, not ACTIVE"
+                )
+            if sponsor.category is StationCategory.SERVICE_VISITOR:
+                raise IdentityValidationError(
+                    f"Temporary visitor pass {sponsor.display_pass_code} cannot sponsor "
+                    "or host station passes"
+                )
+            if sponsor.valid_until < today_ist:
+                raise IdentityValidationError(
+                    f"Sponsor {sponsor.display_pass_code} expired on "
+                    f"{sponsor.valid_until.isoformat()}"
                 )
         return by_id
 
@@ -1025,7 +1036,7 @@ class IdentityService:
                 builtin_values.update(
                     {
                         "sponsor_identity_id": str(primary_sponsor.sponsor_identity_id),
-                        "sponsor_type": primary_sponsor.sponsor_type.value,
+                        "sponsor_type": str(primary_sponsor.sponsor_type),
                         "relationship_label": primary_sponsor.relationship_label,
                         "quarter_no": primary_sponsor.quarter_no,
                     }
@@ -1843,16 +1854,16 @@ class IdentityService:
         shared_quarter = (
             payload.quarter_no or primary.quarter_or_address or spouse.quarter_or_address
         )
-        category_sponsor_map = {
-            StationCategory.ALLIED_FORCE_DRDO: SponsorType.ALLIED_DRDO,
-            StationCategory.DSC_PERSONNEL: SponsorType.DSC_MES,
-            StationCategory.COMMERCIAL_SHOP_MESS: SponsorType.SHOPKEEPER,
-            StationCategory.PARTNER_AGENCY: SponsorType.PARTNER_ORG,
-            StationCategory.MES_WORKER: SponsorType.LABOUR_SUPERVISOR,
+        category_sponsor_map: dict[StationCategory, str] = {
+            StationCategory.ALLIED_FORCE_DRDO: SponsorType.ALLIED_DRDO.value,
+            StationCategory.DSC_PERSONNEL: SponsorType.DSC_MES.value,
+            StationCategory.COMMERCIAL_SHOP_MESS: SponsorType.SHOPKEEPER.value,
+            StationCategory.PARTNER_AGENCY: SponsorType.PARTNER_ORG.value,
+            StationCategory.MES_WORKER: SponsorType.LABOUR_SUPERVISOR.value,
         }
         for child_obj, sponsor_obj in ((primary, spouse), (spouse, primary)):
             resolved_sponsor_type = category_sponsor_map.get(
-                sponsor_obj.category, SponsorType.AF_PERSONNEL
+                sponsor_obj.category, SponsorType.AF_PERSONNEL.value
             )
             existing = (
                 await session.execute(
@@ -2106,6 +2117,7 @@ class IdentityService:
         self,
         session: AsyncSession,
         *,
+        search_text: str | None = None,
         display_pass_code: str | None = None,
         service_or_emp_no: str | None = None,
         full_name: str | None = None,
@@ -2121,15 +2133,26 @@ class IdentityService:
         limit: int = 50,
         offset: int = 0,
     ) -> list[IdentityDetailResponse]:
-        """Search enrolled identities by pass code, service no, name, unit, category, or state."""
+        """Search enrolled identities by unified text, pass code, service no, name, or filters."""
         stmt = select(IdentityProfile)
+        if search_text is not None and search_text.strip():
+            q = search_text.strip()
+            stmt = stmt.where(
+                or_(
+                    IdentityProfile.full_name.ilike(f"%{q}%"),
+                    IdentityProfile.service_or_emp_no.ilike(f"%{q}%"),
+                    IdentityProfile.display_pass_code.ilike(f"%{q}%"),
+                    IdentityProfile.phone.ilike(f"%{q}%"),
+                    IdentityProfile.unit_or_org.ilike(f"%{q}%"),
+                )
+            )
         if display_pass_code is not None and display_pass_code.strip():
             stmt = stmt.where(
-                func.upper(IdentityProfile.display_pass_code) == display_pass_code.strip().upper()
+                IdentityProfile.display_pass_code.ilike(f"%{display_pass_code.strip()}%")
             )
         if service_or_emp_no is not None and service_or_emp_no.strip():
             stmt = stmt.where(
-                func.upper(IdentityProfile.service_or_emp_no) == service_or_emp_no.strip().upper()
+                IdentityProfile.service_or_emp_no.ilike(f"%{service_or_emp_no.strip()}%")
             )
         if full_name is not None and full_name.strip():
             stmt = stmt.where(IdentityProfile.full_name.ilike(f"%{full_name.strip()}%"))

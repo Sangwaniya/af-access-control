@@ -29,7 +29,7 @@ import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { ToggleButton } from "@astryxdesign/core/ToggleButton";
 import { VStack } from "@astryxdesign/core/VStack";
-import { apiRequest, formatIstTimestamp } from "../api/client";
+import { apiRequest, bulkSyncDeviceCooldown, formatIstTimestamp } from "../api/client";
 import {
   ALL_ASSIGNABLE_GATES,
   type ApproverStampRecord,
@@ -82,6 +82,13 @@ type PendingDeviceBioAction =
       payload: Record<string, unknown>;
     };
 
+function isTerminalOnline(lastSeenAt: string | null | undefined): boolean {
+  if (!lastSeenAt) return false;
+  const ms = Date.parse(lastSeenAt);
+  if (Number.isNaN(ms)) return false;
+  return Date.now() - ms <= 3 * 60_000;
+}
+
 function formatBaPeripheralBadge(
   state: EdgeHardwareDeviceState | null | undefined,
   serial: string | null | undefined,
@@ -126,6 +133,9 @@ export function DevicesAndQueuesTab({
   const [queues, setQueues] = useState<DeviceQueueStatusResponse[]>([]);
   const [workstations, setWorkstations] = useState<WorkstationNodeResponse[]>([]);
   const [gateFilter, setGateFilter] = useState<string>("ALL");
+  const [onlineFilter, setOnlineFilter] = useState<"ALL" | "ONLINE" | "OFFLINE">("ALL");
+  const [bulkCooldownSec, setBulkCooldownSec] = useState<number>(60);
+  const [bulkSyncingCooldown, setBulkSyncingCooldown] = useState(false);
   const [loading, setLoading] = useState(false);
 
   // FRT Edit Dialog state
@@ -239,10 +249,11 @@ export function DevicesAndQueuesTab({
 
   const fleetSummary = useMemo(() => {
     const enabled = devices.filter((d) => d.is_enabled).length;
+    const online = devices.filter((d) => isTerminalOnline(d.last_seen_at)).length;
     const syncHeld = devices.filter((d) => d.sync_pending_gate_purge).length;
     const pending = queues.reduce((acc, q) => acc + q.pending_count, 0);
     const failed = queues.reduce((acc, q) => acc + q.failed_count, 0);
-    return { total: devices.length, enabled, syncHeld, pending, failed };
+    return { total: devices.length, enabled, online, syncHeld, pending, failed };
   }, [devices, queues]);
 
   const availableGateIds = useMemo(() => {
@@ -259,10 +270,15 @@ export function DevicesAndQueuesTab({
     return orderedGates
       .map((gateId) => ({
         gateId,
-        items: devices.filter((d) => d.gate_id === gateId),
+        items: devices.filter((d) => {
+          if (d.gate_id !== gateId) return false;
+          if (onlineFilter === "ONLINE") return isTerminalOnline(d.last_seen_at);
+          if (onlineFilter === "OFFLINE") return !isTerminalOnline(d.last_seen_at);
+          return true;
+        }),
       }))
       .filter((g) => g.items.length > 0);
-  }, [availableGateIds, devices, gateFilter]);
+  }, [availableGateIds, devices, gateFilter, onlineFilter]);
 
   async function probeMacFromIp(
     endpoint: "/api/v1/devices/probe-mac" | "/api/v1/edge-sync/nodes/probe-mac",
@@ -713,6 +729,24 @@ export function DevicesAndQueuesTab({
     }
   }
 
+  async function handleBulkCooldownSync(seconds = bulkCooldownSec) {
+    setBulkSyncingCooldown(true);
+    setErrorMsg(null);
+    setStatusMsg(null);
+    try {
+      const res = await bulkSyncDeviceCooldown(seconds, true, token);
+      setBulkCooldownSec(res.duplicate_cooldown_sec);
+      setStatusMsg(
+        `Updated duplicate scan cooldown to ${res.duplicate_cooldown_sec}s on ${res.updated_device_count} active gate FRT(s) (${res.queued_commands_count} ADMS sync command(s) queued).`
+      );
+      void loadFleet();
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to sync fleet cooldown"));
+    } finally {
+      setBulkSyncingCooldown(false);
+    }
+  }
+
   return (
     <VStack gap={4}>
       <div className="iaf-page-banner">
@@ -728,6 +762,10 @@ export function DevicesAndQueuesTab({
 
         <HStack gap={2} wrap="wrap">
           <Badge label={`${fleetSummary.enabled}/${fleetSummary.total} FRTs Active`} variant="green" />
+          <Badge
+            label={`${fleetSummary.online}/${fleetSummary.total} Online`}
+            variant={fleetSummary.online > 0 ? "green" : "neutral"}
+          />
           <Badge label={`${workstations.length} Workstations`} variant="info" />
           <Badge
             label={`${workstations.filter((w) => w.adb_ba_state === "CONNECTED_READY").length} USB BA Online`}
@@ -855,26 +893,79 @@ export function DevicesAndQueuesTab({
         </Card>
       )}
 
-      {/* Gate filter toggles */}
-      <HStack gap={1.5} wrap="wrap">
-        <ToggleButton
-          label={`All Gates (${devices.length})`}
-          isPressed={gateFilter === "ALL"}
-          size="sm"
-          onPressedChange={() => setGateFilter("ALL")}
-        />
-        {availableGateIds.map((g) => {
-          const count = devices.filter((d) => d.gate_id === g).length;
-          return (
-            <ToggleButton
-              key={g}
-              label={`${humanGateLabel(g)} (${count})`}
-              isPressed={gateFilter === g}
-              size="sm"
-              onPressedChange={() => setGateFilter(g)}
+      {/* Gate & Online status filters + Bulk Cooldown Push */}
+      <HStack hAlign="between" vAlign="end" wrap="wrap" gap={2}>
+        <HStack gap={1.5} wrap="wrap" vAlign="center">
+          <ToggleButton
+            label={`All Gates (${devices.length})`}
+            isPressed={gateFilter === "ALL"}
+            size="sm"
+            onPressedChange={() => setGateFilter("ALL")}
+          />
+          {availableGateIds.map((g) => {
+            const count = devices.filter((d) => d.gate_id === g).length;
+            return (
+              <ToggleButton
+                key={g}
+                label={`${humanGateLabel(g)} (${count})`}
+                isPressed={gateFilter === g}
+                size="sm"
+                onPressedChange={() => setGateFilter(g)}
+              />
+            );
+          })}
+          <ToggleButton
+            label={`Online (${fleetSummary.online})`}
+            isPressed={onlineFilter === "ONLINE"}
+            size="sm"
+            onPressedChange={() =>
+              setOnlineFilter((prev) => (prev === "ONLINE" ? "ALL" : "ONLINE"))
+            }
+          />
+          <ToggleButton
+            label={`Offline (${fleetSummary.total - fleetSummary.online})`}
+            isPressed={onlineFilter === "OFFLINE"}
+            size="sm"
+            onPressedChange={() =>
+              setOnlineFilter((prev) => (prev === "OFFLINE" ? "ALL" : "OFFLINE"))
+            }
+          />
+        </HStack>
+
+        {isMasterAdmin && (
+          <HStack gap={1.5} vAlign="end" wrap="wrap">
+            <NumberInput
+              label="Fleet Scan Cooldown (s)"
+              value={bulkCooldownSec}
+              onChange={setBulkCooldownSec}
+              min={10}
+              max={3600}
+              isIntegerOnly
+              width={150}
             />
-          );
-        })}
+            <Button
+              size="sm"
+              variant="secondary"
+              label="60s"
+              isLoading={bulkSyncingCooldown}
+              onClick={() => void handleBulkCooldownSync(60)}
+            />
+            <Button
+              size="sm"
+              variant="secondary"
+              label="120s"
+              isLoading={bulkSyncingCooldown}
+              onClick={() => void handleBulkCooldownSync(120)}
+            />
+            <Button
+              size="sm"
+              variant="primary"
+              label="Apply Cooldown to All Gates"
+              isLoading={bulkSyncingCooldown}
+              onClick={() => void handleBulkCooldownSync(bulkCooldownSec)}
+            />
+          </HStack>
+        )}
       </HStack>
 
       {/* FRTs grouped by Gate */}
@@ -949,9 +1040,25 @@ export function DevicesAndQueuesTab({
                           </Text>
                         </TableCell>
                         <TableCell>
-                          {dev.last_seen_at
-                            ? formatIstTimestamp(dev.last_seen_at)
-                            : "No sync yet"}
+                          <VStack gap={0.5}>
+                            <Badge
+                              label={
+                                isTerminalOnline(dev.last_seen_at)
+                                  ? "Online"
+                                  : "Offline"
+                              }
+                              variant={
+                                isTerminalOnline(dev.last_seen_at)
+                                  ? "green"
+                                  : "neutral"
+                              }
+                            />
+                            <Text type="supporting" color="secondary">
+                              {dev.last_seen_at
+                                ? formatIstTimestamp(dev.last_seen_at)
+                                : "No sync yet"}
+                            </Text>
+                          </VStack>
                         </TableCell>
                         <TableCell>
                           <VStack gap={1}>

@@ -1,0 +1,35 @@
+[Unit]
+Description=ANPR Live Plate Recognition Service
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=anpr
+Group=anpr
+WorkingDirectory=/opt/anpr
+# Put secrets (ANPR_SOURCE with RTSP creds, ANPR_WEBHOOK_AUTH_HEADER, ANPR_HASH_SALT) here:
+EnvironmentFile=-/etc/anpr/anpr.env
+ExecStartPre=/opt/anpr/.venv/bin/python /opt/anpr/anpr.py --config /etc/anpr/config.yaml --self-test
+ExecStart=/opt/anpr/.venv/bin/python /opt/anpr/anpr.py --config /etc/anpr/config.yaml
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=5
+TimeoutStopSec=20
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=anpr
+
+# Hardening
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/anpr /var/log/anpr
+MemoryMax=2G
+CPUQuota=200%
+
+[Install]
+WantedBy=multi-user.target

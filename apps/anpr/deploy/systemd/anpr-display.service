@@ -1,0 +1,27 @@
+[Unit]
+Description=ANPR Read-Only Second Display Web Server
+After=anpr-engine.service network.target
+Wants=anpr-engine.service
+
+[Service]
+Type=simple
+User=anpr
+Group=anpr
+WorkingDirectory=/opt/anpr
+Environment=ANPR_CONFIG=/etc/anpr/config.yaml
+ExecStart=/opt/anpr/.venv/bin/python -m anpr_core.display_runner --config /etc/anpr/config.yaml
+Restart=always
+RestartSec=3s
+StartLimitIntervalSec=120
+StartLimitBurst=5
+TimeoutStopSec=10s
+NoNewPrivileges=yes
+ProtectSystem=strict
+PrivateTmp=yes
+ReadWritePaths=/var/lib/anpr /var/log/anpr
+MemoryMax=512M
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

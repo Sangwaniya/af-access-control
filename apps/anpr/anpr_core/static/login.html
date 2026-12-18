@@ -1,0 +1,78 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR Operator Login</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: var(--bg); color: var(--text); font-family: var(--font-body);
+      min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px;
+    }
+    .login-card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 32px; max-width: 420px; width: 100%; display: flex; flex-direction: column; gap: 14px;
+    }
+    h1 { font-family: var(--font-display); font-size: 1.7rem; letter-spacing: 0.05em; }
+    label { font-size: 0.85rem; color: var(--muted); display: block; margin-bottom: 4px; }
+    input {
+      width: 100%; padding: 10px 12px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.95rem;
+    }
+    input:focus-visible, button:focus-visible { outline: 2px solid var(--gold); outline-offset: 2px; }
+    button {
+      padding: 10px 16px; border-radius: 8px; border: none; background: var(--accent);
+      color: var(--text); font-weight: 700; cursor: pointer; font-size: 0.95rem;
+    }
+    .note { font-family: var(--font-mono); font-size: 0.78rem; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div id="login-3d" style="position:fixed;inset:0;pointer-events:none;z-index:0;"></div>
+  <main class="login-card hud-frame" style="position:relative;z-index:1;">
+    <div id="login-logo" class="logo-slot" style="gap:10px;flex-wrap:wrap;"><span class="logo-placeholder">IAF WORDMARK</span></div>
+    <div class="tricolour-rule tricolour-wipe"></div>
+    <h1 id="login-station">AIR FORCE STATION SULUR</h1>
+    <div class="note">ANPR OPERATOR SIGN-IN</div>
+    <form method="post" action="/login" style="display:flex;flex-direction:column;gap:12px;">
+      <div>
+        <label for="username">Operator Username</label>
+        <input id="username" name="username" autocomplete="username" required />
+      </div>
+      <div>
+        <label for="password">Password</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required />
+      </div>
+      <button type="submit" class="btn">Sign In</button>
+    </form>
+  </main>
+  <script src="/static/scene3d.js" defer></script>
+  <script>
+    (async function () {
+      const p = new URLSearchParams(window.location.search);
+      function tile(asset, alt, cls, ph) {
+        if (asset && asset.url) {
+          const dev = asset.official ? "" : `<span class="dev-asset-tag">DEV ASSET</span>`;
+          return `<div class="insignia-tile"><img class="insignia-img ${cls}" src="${asset.url}" alt="${alt}" />${dev}</div>`;
+        }
+        return `<span class="logo-placeholder">${ph}</span>`;
+      }
+      try {
+        const b = await (await fetch("/api/v1/branding")).json();
+        document.documentElement.setAttribute("data-theme", p.get("theme") || b.theme || "default");
+        document.getElementById("login-station").textContent = b.station_name || "ANPR GATE MONITOR";
+        const assets = b.assets || {};
+        document.getElementById("login-logo").innerHTML =
+          tile(assets.iaf_wordmark, "IAF Wordmark", "insignia-crest", "IAF WORDMARK") +
+          tile(assets.iaf_roundel, "IAF Roundel", "insignia-roundel", "IAF ROUNDEL");
+        if (window.AnprScene3D) {
+          window.AnprScene3D.mount({ container: document.getElementById("login-3d"), mode: "ambient", profile: p.get("motion") || b.ui_motion || "cinematic" });
+        }
+      } catch (_) {}
+    })();
+  </script>
+</body>
+</html>

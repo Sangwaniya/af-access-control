@@ -104,7 +104,7 @@ export function BaGatePunchPopupDialog({
   assignedGateId,
   punchDirection = "IN",
   deviceSerials = [],
-  disconnectGraceSec = 60,
+  disconnectGraceSec = 300,
   stationDevices = [],
   workstationCode,
   canRecordTests,
@@ -150,7 +150,12 @@ export function BaGatePunchPopupDialog({
   }, [punchDirection]);
 
   useEffect(() => {
-    setSelectedSerials(deviceSerials);
+    setSelectedSerials((prev) =>
+      prev.length === deviceSerials.length &&
+      prev.every((item, idx) => item === deviceSerials[idx])
+        ? prev
+        : deviceSerials
+    );
   }, [deviceSerials]);
 
   useEffect(() => {
@@ -682,7 +687,7 @@ export function BaGatePunchPopupDialog({
                   status={
                     captureResult.result === "PASS_ZERO_BAC" ? "success" : "error"
                   }
-                  title={`Recorded: ${BA_RESULT_LABELS[captureResult.result]} (${captureResult.bac_mg_per_100ml} mg/100mL)`}
+                  title={`Recorded: ${BA_RESULT_LABELS[captureResult.result]} (${captureResult.bac_mg_per_100ml.toFixed(2)} mg/100mL)`}
                   description={`Checked at ${formatIstTimestamp(captureResult.checked_at)}${captureResult.auto_suspended_access ? " · Subject auto-suspended!" : ""} · Selection auto-cleared. Select next person for another test.`}
                 />
               )}

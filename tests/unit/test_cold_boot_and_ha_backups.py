@@ -913,6 +913,7 @@ def test_alembic_0010_upgrade_downgrade_and_schema_parity(tmp_path: Path) -> Non
                 "form_field_attachments",
                 "pass_card_templates",
                 "station_unit_catalog",
+                "station_sponsor_type_catalog",
             }
         ).issubset(tables_at_head)
         wks_cols = {col["name"] for col in inspector.get_columns("workstation_nodes")}

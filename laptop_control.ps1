@@ -33,8 +33,12 @@ function Build-LocalBundle {
     if (Test-Path ".\dist\afs-bundle.tar.gz") { Remove-Item ".\dist\afs-bundle.tar.gz" -Force }
     tar.exe -czf ".\dist\afs-bundle.tar.gz" `
         --exclude=".venv" --exclude="node_modules" --exclude=".git" `
-        --exclude="__pycache__" --exclude="*.db" --exclude="dist" `
+        --exclude="__pycache__" --exclude="*.db" --exclude="*.db-wal" --exclude="*.db-shm" --exclude="*.log" --exclude="dist" `
         --exclude=".pytest_cache" --exclude=".mypy_cache" --exclude=".ruff_cache" `
+        --exclude="infra/android/afs_breathcapsule/build" `
+        --exclude="apps/anpr/keys" --exclude="apps/anpr/data" --exclude="apps/anpr/dev-data" `
+        --exclude="apps/anpr/models_cache" --exclude="apps/anpr/samples" --exclude="apps/anpr/logs" `
+        --exclude="apps/anpr/coverage" --exclude="apps/anpr/ui/dist" --exclude="apps/anpr/.github" `
         apps packages alembic alembic.ini pyproject.toml infra simulators
     if ($LASTEXITCODE -ne 0) { throw "Tar bundle failed" }
 }
@@ -483,8 +487,9 @@ if systemctl is-active --quiet NetworkManager; then
 fi
 
 apt-get -o DPkg::Lock::Timeout=120 update -y
-apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl jq tar zstd python3 python3-venv python3-pip adb android-sdk-platform-tools-common caddy
-usermod -aG plugdev ${WorkstationUser} || true
+apt-get -o DPkg::Lock::Timeout=120 install -y ca-certificates curl jq tar zstd python3 python3-venv python3-pip adb android-sdk-platform-tools-common caddy cups cups-client cups-filters ipp-usb sane-utils sane-airscan hplip
+usermod -aG plugdev,lp,lpadmin,scanner ${WorkstationUser} || true
+systemctl enable --now cups ipp-usb || true
 
 mkdir -p /opt/afs-sulur-edge /var/lib/afs-sulur-edge/mirrors /var/lib/afs-sulur-edge/releases /etc/afs-sulur
 chown -R ${WorkstationUser}:plugdev /var/lib/afs-sulur-edge
@@ -505,6 +510,8 @@ AFS_EDGE_SYNC_INTERVAL_SEC=5
 AFS_EDGE_ENABLE_LOCAL_QR_READER=true
 AFS_EDGE_ENABLE_LOCAL_ADB_BA=true
 AFS_EDGE_ENABLE_LOCAL_ANPR=true
+AFS_EDGE_ENABLE_LOCAL_SCANNER=true
+AFS_EDGE_ENABLE_LOCAL_PRINTER=true
 AFS_EDGE_ANPR_CAMERA_IDS=["G2_CAM_ENTRY_FRONT","G2_CAM_ENTRY_REAR"]
 AFS_WALL_KIOSK_TOKEN=$($Pair.kiosk_token)
 EDGE_EOF
@@ -566,6 +573,7 @@ After=network-online.target
 Type=simple
 User=${WorkstationUser}
 Group=plugdev
+SupplementaryGroups=plugdev lp lpadmin scanner
 WorkingDirectory=/opt/afs-sulur-edge
 EnvironmentFile=/etc/afs-sulur/edge.env
 ExecStart=/opt/afs-sulur-edge/.venv/bin/uvicorn apps.edge_agent.main:app --host 127.0.0.1 --port 8085 --workers 1
@@ -579,6 +587,13 @@ ESVC_EOF
 systemctl daemon-reload
 systemctl enable afs-edge-agent.service
 systemctl restart afs-edge-agent.service
+if systemctl list-unit-files | grep -q '^afs-anpr\.service'; then
+  cp -a /opt/afs-sulur-edge/apps/anpr/anpr.py /opt/afs-sulur-edge/apps/anpr/anpr_ctl.py \
+        /opt/afs-sulur-edge/apps/anpr/requirements.txt /opt/afs-sulur-edge/apps/anpr/branding.yaml \
+        /opt/afs-sulur-edge/apps/anpr/assets.lock.json /opt/afs-sulur-edge/apps/anpr/anpr_core \
+        /opt/afs-sulur-edge/apps/anpr/branding /opt/afs-sulur-edge/apps/anpr/theme /opt/afs-sulur-anpr/ 2>/dev/null || true
+  systemctl restart afs-anpr.service || true
+fi
 "@
 } else {
     Write-Host "==> Skipping Ubuntu Workstation sync (-Action UpdateServer)." -ForegroundColor Yellow

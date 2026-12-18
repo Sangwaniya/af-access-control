@@ -1,0 +1,37 @@
+name: ANPR CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-14, macos-13]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt -r requirements-dev.txt
+      - name: Lint (ruff)
+        run: ruff check .
+      - name: Type check (mypy)
+        run: mypy anpr.py anpr_ctl.py anpr_core deploy tests
+      - name: Test (pytest)
+        run: pytest -q
+      - name: Build OS artifact
+        shell: bash
+        run: |
+          python deploy/portable/build_portable.py --repo-root . --out-dir dist --version 1.0.0
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            python deploy/deb/build_deb.py --repo-root . --out-dir dist --version 1.0.0 --allow-dev-assets
+          elif [ "${{ runner.os }}" = "macOS" ]; then
+            python deploy/macos/build_pkg.py --repo-root . --out-dir dist --version 1.0.0
+          fi

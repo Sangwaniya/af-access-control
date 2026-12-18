@@ -30,6 +30,8 @@ from shared_contracts.schemas import (
     APPROVER_ACTION_PASS,
     ApproverStampRecord,
     DeviceApproveRequest,
+    DeviceBulkCooldownRequest,
+    DeviceBulkCooldownResponse,
     DeviceCreateRequest,
     DeviceDeleteResponse,
     DeviceIpProbeRequest,
@@ -419,6 +421,77 @@ async def approve_pending_device(
     )
     await session.commit()
     return DeviceResponse.model_validate(device)
+
+
+@router.post("/bulk-cooldown", response_model=DeviceBulkCooldownResponse)
+async def bulk_update_device_cooldown(
+    payload: DeviceBulkCooldownRequest,
+    principal: Annotated[OperatorPrincipal, Depends(require_roles(SystemRole.MASTER_ADMIN))],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    orchestrator: Annotated[AdmsSyncOrchestrator, Depends(_get_sync_orchestrator)],
+    audit_service: Annotated[AuditService, Depends(_get_audit_service)],
+) -> DeviceBulkCooldownResponse:
+    """Update duplicate cooldown across active gate terminals and push ADMS options."""
+    now_utc = datetime.now(UTC)
+    target_modes = (
+        [
+            DeviceOperationalMode.BIDIRECTIONAL_GATE,
+            DeviceOperationalMode.DEDICATED_ENTRY,
+            DeviceOperationalMode.DEDICATED_EXIT,
+            DeviceOperationalMode.HANDHELD_ROAMING,
+        ]
+        if payload.only_gate_terminals
+        else [
+            DeviceOperationalMode.BIDIRECTIONAL_GATE,
+            DeviceOperationalMode.DEDICATED_ENTRY,
+            DeviceOperationalMode.DEDICATED_EXIT,
+            DeviceOperationalMode.HANDHELD_ROAMING,
+            DeviceOperationalMode.PASS_GATE_ENROLL_IN,
+            DeviceOperationalMode.ENROLLMENT_DESK,
+        ]
+    )
+    stmt = (
+        select(DeviceRecord)
+        .where(
+            DeviceRecord.is_enabled.is_(True),
+            DeviceRecord.operational_mode.in_(target_modes),
+        )
+        .order_by(DeviceRecord.serial_number.asc())
+    )
+    devices = (await session.execute(stmt)).scalars().all()
+    queued_cmds = 0
+    serials: list[str] = []
+    for dev in devices:
+        dev.duplicate_cooldown_sec = payload.duplicate_cooldown_sec
+        dev.updated_at = now_utc
+        serials.append(dev.serial_number)
+        queued_cmds += await orchestrator.enqueue_duplicate_interval_options(
+            session,
+            dev,
+            now_utc=now_utc,
+        )
+    await audit_service.record_event(
+        session,
+        actor_id=principal.id,
+        actor_service_no=principal.service_no,
+        actor_role=principal.role.value,
+        action_type="DEVICES_BULK_COOLDOWN_UPDATED",
+        target_type="devices",
+        target_id="FLEET_COOLDOWN",
+        after_state={
+            "duplicate_cooldown_sec": payload.duplicate_cooldown_sec,
+            "only_gate_terminals": payload.only_gate_terminals,
+            "updated_device_count": len(serials),
+            "queued_commands_count": queued_cmds,
+        },
+    )
+    await session.commit()
+    return DeviceBulkCooldownResponse(
+        updated_device_count=len(serials),
+        queued_commands_count=queued_cmds,
+        duplicate_cooldown_sec=payload.duplicate_cooldown_sec,
+        device_serials=serials,
+    )
 
 
 @router.patch("/{serial_number}", response_model=DeviceResponse)

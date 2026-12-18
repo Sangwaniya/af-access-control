@@ -25,6 +25,7 @@ import { VStack } from "@astryxdesign/core/VStack";
 import {
   apiRequest,
   apiRequestBlob,
+  downloadPersonGateLogs,
   fetchAuthorizedImageDataUrl,
   formatIstTimestamp,
   formatValidityWindow24h,
@@ -39,6 +40,7 @@ import {
   type GateAccessWindowResponse,
   type GatePermissionInput,
   type GatePermissionsSyncPlanResponse,
+  type GateTransactionResponse,
   type IdentityDetailResponse,
   type IdentityStatus,
   type IdentityUpdateRequest,
@@ -67,7 +69,12 @@ import {
 import { computeMinVehiclePermitDate } from "../utils/vehicleValidity";
 import { ApprovalLineageCard } from "./ApprovalLineageCard";
 import { BiometricApproverModal } from "./BiometricApproverModal";
+import { DirectPrintActions } from "./DirectPrintActions";
 import { FeedbackBanner, formatOperatorError } from "./FeedbackBanner";
+import {
+  renderVehiclePermitToPngBase64,
+  renderVisitorPassToPngBase64,
+} from "../utils/passCardRenderer";
 import {
   CameraIcon,
   ClockIcon,
@@ -279,6 +286,9 @@ export function EntityInspectorDrawer({
   const [formAttachments, setFormAttachments] = useState<
     FormAttachmentSummaryResponse[]
   >([]);
+  const [movementLogs, setMovementLogs] = useState<GateTransactionResponse[]>([]);
+  const [logsLoading, setLogsLoading] = useState(false);
+  const [logsExporting, setLogsExporting] = useState(false);
   const [profilePhotoUrl, setProfilePhotoUrl] = useState<string | null>(null);
   const [visitorPhotoUrl, setVisitorPhotoUrl] = useState<string | null>(null);
   const [showVehiclePermitPrint, setShowVehiclePermitPrint] = useState(false);
@@ -311,6 +321,8 @@ export function EntityInspectorDrawer({
     setIsEditingProfile(false);
     setPassCardOpen(false);
     setFormAttachments([]);
+    setMovementLogs([]);
+    setLogsLoading(false);
     setProfilePhotoUrl(null);
     setVisitorPhotoUrl(null);
     setShowVehiclePermitPrint(false);
@@ -350,6 +362,18 @@ export function EntityInspectorDrawer({
       setRenewValidFromTime(entity.data.valid_from_time ?? "00:00");
       setRenewValidUntil(addDaysIso(365));
       setRenewValidUntilTime(entity.data.valid_until_time ?? "23:59");
+      setLogsLoading(true);
+      apiRequest<GateTransactionResponse[]>("/api/v1/audit/transactions", {
+        token,
+        params: { identity_id: entity.data.id, limit: 60 },
+      })
+        .then((logs) => {
+          if (active && Array.isArray(logs)) setMovementLogs(logs);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setLogsLoading(false);
+        });
     } else if (entity.kind === "VISITOR_PASS") {
       if (entity.data.has_visitor_photo) {
         void fetchAuthorizedImageDataUrl(
@@ -359,6 +383,18 @@ export function EntityInspectorDrawer({
           if (active && url) setVisitorPhotoUrl(url);
         });
       }
+      setLogsLoading(true);
+      apiRequest<GateTransactionResponse[]>("/api/v1/audit/transactions", {
+        token,
+        params: { service_no: entity.data.pass_number, limit: 60 },
+      })
+        .then((logs) => {
+          if (active && Array.isArray(logs)) setMovementLogs(logs);
+        })
+        .catch(() => {})
+        .finally(() => {
+          if (active) setLogsLoading(false);
+        });
     } else if (entity.kind === "VEHICLE") {
       setRenewRc("");
       setRenewDl("");
@@ -391,6 +427,117 @@ export function EntityInspectorDrawer({
     } catch (err) {
       setErrorMsg(formatOperatorError(err, "Unable to decrypt attachment"));
     }
+  }
+
+  async function handleExportMovementLogs(
+    format: "pdf" | "xlsx" | "csv",
+    params: { identity_id?: string; service_no?: string }
+  ) {
+    setLogsExporting(true);
+    setErrorMsg(null);
+    try {
+      await downloadPersonGateLogs(format, params, token);
+      setStatusMsg(`Exported movement logs (.${format.toUpperCase()}).`);
+    } catch (err) {
+      setErrorMsg(
+        formatOperatorError(err, `Failed to export .${format.toUpperCase()} logs`)
+      );
+    } finally {
+      setLogsExporting(false);
+    }
+  }
+
+  function renderMovementLogsSection(exportParams: {
+    identity_id?: string;
+    service_no?: string;
+  }) {
+    return (
+      <Card padding={3}>
+        <VStack gap={2}>
+          <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+            <Heading level={4}>
+              Movement &amp; Gate Log History ({movementLogs.length})
+            </Heading>
+            <HStack gap={1} wrap="wrap">
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<DownloadIcon width={13} height={13} />}
+                label="Export PDF"
+                isLoading={logsExporting}
+                onClick={() => void handleExportMovementLogs("pdf", exportParams)}
+              />
+              <Button
+                size="sm"
+                variant="secondary"
+                icon={<DownloadIcon width={13} height={13} />}
+                label="Export Excel (.xlsx)"
+                isLoading={logsExporting}
+                onClick={() => void handleExportMovementLogs("xlsx", exportParams)}
+              />
+              <Button
+                size="sm"
+                variant="ghost"
+                label="CSV"
+                isLoading={logsExporting}
+                onClick={() => void handleExportMovementLogs("csv", exportParams)}
+              />
+            </HStack>
+          </HStack>
+          {logsLoading ? (
+            <Text size="sm" color="secondary">
+              Loading gate transactions...
+            </Text>
+          ) : movementLogs.length === 0 ? (
+            <Text size="sm" color="secondary">
+              No gate punch or pass-desk transactions recorded yet.
+            </Text>
+          ) : (
+            <VStack gap={1}>
+              {movementLogs.slice(0, 20).map((tx) => (
+                <Card key={tx.id} padding={2} variant="muted">
+                  <HStack hAlign="between" vAlign="center" wrap="wrap" gap={1.5}>
+                    <VStack gap={0.5}>
+                      <HStack gap={1} vAlign="center" wrap="wrap">
+                        <Badge
+                          variant={
+                            tx.decision.startsWith("ACCEPTED")
+                              ? "green"
+                              : tx.decision === "DUPLICATE_IGNORED"
+                                ? "yellow"
+                                : "red"
+                          }
+                          label={tx.decision}
+                        />
+                        <Text weight="semibold">
+                          {humanGateLabel(tx.gate_id)} · {tx.device_display_name}
+                        </Text>
+                      </HStack>
+                      <Text type="code" size="sm" color="secondary">
+                        {formatIstTimestamp(tx.event_time)} · {tx.verify_method}
+                      </Text>
+                    </VStack>
+                    <HStack gap={1} wrap="wrap">
+                      {tx.resulting_presence && (
+                        <Badge
+                          label={tx.resulting_presence}
+                          variant={
+                            tx.resulting_presence === "INSIDE" ? "blue" : "neutral"
+                          }
+                        />
+                      )}
+                      {tx.manual_action_by && (
+                        <Badge label={tx.manual_action_by} variant="yellow" />
+                      )}
+                    </HStack>
+                  </HStack>
+                </Card>
+              ))}
+            </VStack>
+          )}
+        </VStack>
+      </Card>
+    );
   }
 
   async function handleShowQrSlip(identityId: string) {
@@ -1071,6 +1218,11 @@ export function EntityInspectorDrawer({
                             void handleDownloadFormAttachment(att)
                           }
                         />
+
+                        {renderMovementLogsSection({
+                          identity_id: person.id,
+                          service_no: person.display_pass_code,
+                        })}
                       </>
                     );
                   })()}
@@ -1226,13 +1378,31 @@ export function EntityInspectorDrawer({
                           }
                         />
 
-                        <HStack gap={2} wrap="wrap">
-                          <Button
-                            size="sm"
-                            variant="secondary"
-                            icon={<PrinterIcon width={14} height={14} />}
-                            label="Print Visitor Pass"
-                            onClick={() => window.print()}
+                        {renderMovementLogsSection({
+                          service_no: vp.pass_number,
+                        })}
+
+                        <HStack gap={2} wrap="wrap" vAlign="center">
+                          <DirectPrintActions
+                            token={token}
+                            jobTitle={`VisitorPass-${vp.pass_number}`}
+                            browserPrintLabel="Print Visitor Pass"
+                            renderPngBase64={async () =>
+                              await renderVisitorPassToPngBase64({
+                                pass: vp,
+                                photoDataUrl: visitorPhotoUrl,
+                                zoneLabel:
+                                  SECURITY_ZONE_META[
+                                    vp.printable_pass_summary.assigned_zone
+                                  ].label,
+                                validFromText: formatIstTimestamp(
+                                  vp.printable_pass_summary.valid_from_ist
+                                ),
+                                validUntilText: formatIstTimestamp(
+                                  vp.printable_pass_summary.valid_until_ist
+                                ),
+                              })
+                            }
                           />
                           {(vp.status === "CHECKED_IN_ACTIVE" ||
                             vp.status === "OVERSTAY_ALERT" ||
@@ -1536,12 +1706,21 @@ export function EntityInspectorDrawer({
                                   Tier: {veh.compliance_report.alert_tier} · RFID Tag: {veh.rfid_tag_uid ?? "None"}
                                 </Text>
                                 <HStack hAlign="end">
-                                  <Button
-                                    size="sm"
-                                    variant="secondary"
-                                    icon={<PrinterIcon width={14} height={14} />}
-                                    label="Print Vehicle Permit"
-                                    onClick={() => window.print()}
+                                  <DirectPrintActions
+                                    token={token}
+                                    jobTitle={`VehiclePermit-${veh.plate_number_normalized}`}
+                                    browserPrintLabel="Print Vehicle Permit"
+                                    renderPngBase64={async () =>
+                                      await renderVehiclePermitToPngBase64({
+                                        vehicle: veh,
+                                        permitWindowText: formatValidityWindow24h(
+                                          veh.permit_valid_from,
+                                          veh.permit_valid_from_time,
+                                          veh.permit_valid_until,
+                                          veh.permit_valid_until_time
+                                        ),
+                                      })
+                                    }
                                   />
                                 </HStack>
                               </VStack>

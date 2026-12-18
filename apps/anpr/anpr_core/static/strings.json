@@ -1,0 +1,18 @@
+{
+  "en": {
+    "ALLOWED": "ALLOWED",
+    "BLOCKED": "BLOCKED",
+    "UNKNOWN": "UNKNOWN / VISITOR",
+    "LOW_CONFIDENCE": "LOW CONFIDENCE",
+    "DEGRADED": "CAMERA / ENGINE DEGRADED — CHECK FEED (NO STALE PLATE SHOWN)",
+    "READY": "24/7 LIVE FEED • READY"
+  },
+  "hi": {
+    "ALLOWED": "अनुमति प्राप्त (ALLOWED)",
+    "BLOCKED": "प्रवेश वर्जित (BLOCKED)",
+    "UNKNOWN": "अज्ञात / आगंतुक (UNKNOWN)",
+    "LOW_CONFIDENCE": "कम विश्वास (LOW CONFIDENCE)",
+    "DEGRADED": "कैमरा / इंजन बाधित (DEGRADED)",
+    "READY": "24/7 लाइव फ़ीड • तैयार"
+  }
+}

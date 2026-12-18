@@ -24,7 +24,6 @@ from shared_contracts.enums import (
     IdentityStatus,
     PoliceVerificationStatus,
     PresenceState,
-    SponsorType,
     StationCategory,
 )
 
@@ -243,10 +242,7 @@ class IdentitySponsorLink(Base):
         index=True,
         nullable=False,
     )
-    sponsor_type: Mapped[SponsorType] = mapped_column(
-        Enum(SponsorType, native_enum=False, length=32),
-        nullable=False,
-    )
+    sponsor_type: Mapped[str] = mapped_column(String(64), nullable=False)
     relationship_label: Mapped[str] = mapped_column(String(64), nullable=False)
     quarter_no: Mapped[str | None] = mapped_column(String(64), nullable=True)
     is_primary_sponsor: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)

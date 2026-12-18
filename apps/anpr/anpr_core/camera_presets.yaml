@@ -1,0 +1,44 @@
+# Starter camera RTSP URL templates — check your camera's manual before deployment.
+presets:
+  - id: hikvision
+    brand: "Hikvision"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/Streaming/Channels/101"
+    sub_template: "rtsp://{host}:{port}/Streaming/Channels/102"
+    note: "Starter template — check your camera's manual."
+  - id: dahua
+    brand: "Dahua / CP Plus"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/cam/realmonitor?channel=1&subtype=0"
+    sub_template: "rtsp://{host}:{port}/cam/realmonitor?channel=1&subtype=1"
+    note: "Starter template — check your camera's manual."
+  - id: axis
+    brand: "Axis"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/axis-media/media.amp"
+    sub_template: "rtsp://{host}:{port}/axis-media/media.amp?resolution=640x360"
+    note: "Starter template — check your camera's manual."
+  - id: reolink
+    brand: "Reolink"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/h264Preview_01_main"
+    sub_template: "rtsp://{host}:{port}/h264Preview_01_sub"
+    note: "Starter template — check your camera's manual."
+  - id: tapo
+    brand: "TP-Link / Tapo"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/stream1"
+    sub_template: "rtsp://{host}:{port}/stream2"
+    note: "Starter template — check your camera's manual."
+  - id: uniview
+    brand: "Uniview"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/media/video1"
+    sub_template: "rtsp://{host}:{port}/media/video2"
+    note: "Starter template — check your camera's manual."
+  - id: generic
+    brand: "Generic RTSP"
+    default_port: 554
+    main_template: "rtsp://{host}:{port}/stream1"
+    sub_template: "rtsp://{host}:{port}/stream2"
+    note: "Starter template — check your camera's manual."

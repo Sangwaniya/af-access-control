@@ -577,7 +577,7 @@ class EdgeSyncWorker:
         active_ba_gate: str,
         active_dir: Literal["IN", "OUT", "BOTH"] = "IN",
         active_serials: list[str] | None = None,
-        active_grace_sec: int = 60,
+        active_grace_sec: int = 300,
     ) -> bool:
         if adb_health is None:
             return False

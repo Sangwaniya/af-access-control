@@ -56,6 +56,31 @@ class PassCardTemplate(Base):
     )
 
 
+class StationSponsorTypeEntry(Base):
+    """Admin-managed Sponsor Classification catalog backing Dependent/Domestic/Worker passes."""
+
+    __tablename__ = "station_sponsor_type_catalog"
+
+    id: Mapped[UUID] = mapped_column(Uuid, primary_key=True, default=uuid4)
+    sponsor_code: Mapped[str] = mapped_column(String(64), unique=True, index=True, nullable=False)
+    display_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    description: Mapped[str | None] = mapped_column(String(240), nullable=True)
+    is_builtin_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    is_active: Mapped[bool] = mapped_column(Boolean, default=True, index=True, nullable=False)
+    created_by_service_no: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        nullable=False,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(UTC),
+        onupdate=lambda: datetime.now(UTC),
+        nullable=False,
+    )
+
+
 class StationUnitEntry(Base):
     """Admin-extensible Station Unit / Squadron / Organization lookup catalog."""
 

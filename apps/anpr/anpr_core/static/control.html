@@ -1,0 +1,366 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR Operator Dashboard</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--font-body); padding: 18px; }
+    .wrap { max-width: 1200px; margin: 0 auto; display: grid; gap: 14px; }
+    .header {
+      display: flex; justify-content: space-between; align-items: center; gap: 12px;
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 12px 18px;
+    }
+    .brand-left { display: flex; align-items: center; gap: 12px; }
+    .title { font-family: var(--font-display); font-size: 1.5rem; font-weight: 700; letter-spacing: 0.05em; }
+    .sub { font-family: var(--font-mono); font-size: 0.78rem; color: var(--muted); }
+    .motto { font-family: var(--font-devanagari); color: var(--gold); font-size: 0.9rem; margin-left: 8px; }
+    .header-right { display: flex; align-items: center; gap: 10px; }
+    .pill { padding: 6px 14px; border-radius: 999px; font-family: var(--font-mono); font-weight: 700; font-size: 0.82rem; }
+    .pill-run { background: var(--status-allowed-bg); color: var(--status-allowed-fg); }
+    .pill-idle { background: var(--surface); color: var(--muted); border: 1px solid var(--border); }
+    .nav { display: flex; gap: 8px; flex-wrap: wrap; }
+    .nav-btn {
+      background: var(--panel); border: 1px solid var(--border); color: var(--text);
+      padding: 8px 14px; border-radius: 8px; font-weight: 600; cursor: pointer;
+    }
+    .nav-btn.active { background: var(--accent); border-color: var(--gold); }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(330px, 1fr)); gap: 14px; }
+    .card {
+      background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+      padding: 16px; display: flex; flex-direction: column; gap: 12px;
+    }
+    h2 { font-family: var(--font-display); font-size: 1.05rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+    label { font-size: 0.84rem; color: var(--muted); display: block; margin-bottom: 4px; }
+    select, input, textarea {
+      width: 100%; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border);
+      background: var(--surface); color: var(--text); font-size: 0.92rem; font-family: inherit;
+    }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible, a:focus-visible {
+      outline: 2px solid var(--gold); outline-offset: 2px;
+    }
+    .row { display: flex; gap: 10px; flex-wrap: wrap; }
+    button { padding: 9px 14px; border-radius: 8px; border: none; font-weight: 700; cursor: pointer; font-size: 0.88rem; color: var(--text); }
+    .btn-green { background: var(--status-allowed-bg); color: var(--status-allowed-fg); }
+    .btn-red { background: var(--status-blocked-bg); color: var(--status-blocked-fg); }
+    .btn-blue { background: var(--accent); }
+    .btn-gray { background: var(--surface); border: 1px solid var(--border); }
+    .preview-img { width: 100%; aspect-ratio: 16/9; background: var(--surface); border: 1px solid var(--border); border-radius: 8px; object-fit: contain; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-family: var(--font-mono); font-weight: 700; }
+    .tag { padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 0.78rem; }
+    .tag-allowed { background: var(--status-allowed-bg); color: var(--status-allowed-fg); }
+    .tag-blocked { background: var(--status-blocked-bg); color: var(--status-blocked-fg); }
+    .tag-unknown { background: var(--status-unknown-bg); color: var(--status-unknown-fg); }
+    pre {
+      background: var(--surface); border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-family: var(--font-mono); font-size: 0.8rem; max-height: 160px; overflow: auto; white-space: pre-wrap;
+    }
+    a { color: var(--steel); text-decoration: none; }
+    .hidden { display: none !important; }
+    .print-header { display: none; }
+    @media print {
+      body { background: #fff; color: #000; }
+      .nav, .no-print { display: none !important; }
+      .print-header { display: flex; justify-content: space-between; border-bottom: 2px solid #000; padding-bottom: 8px; margin-bottom: 12px; }
+    }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="print-header">
+      <div id="print-logos" style="display:flex;align-items:center;gap:12px;"></div>
+      <div><b id="print-station">AIR FORCE STATION SULUR</b> — ANPR Gate Report</div>
+      <div id="print-ts">--</div>
+    </div>
+
+    <header class="header">
+      <div class="brand-left">
+        <div id="dash-logo" class="logo-slot"><span class="logo-placeholder">IAF ROUNDEL</span></div>
+        <div>
+          <div id="dash-title" class="title">ANPR Mac Control Center</div>
+          <div class="sub">
+            <span id="dash-station">AIR FORCE STATION SULUR</span> &bull;
+            <span id="dash-gate">MAIN GATE</span>
+            <span id="dash-motto" class="motto">नभः स्पृशं दीप्तम्</span>
+          </div>
+        </div>
+      </div>
+      <div class="header-right">
+        <span id="dash-clock" class="sub">--:--:-- IST</span>
+        <div id="run-pill" class="pill pill-idle">STOPPED</div>
+      </div>
+    </header>
+    <div class="tricolour-rule"></div>
+
+    <nav class="nav" aria-label="Dashboard sections">
+      <button class="nav-btn active" onclick="showTab('ops', this)">Operations</button>
+      <button class="nav-btn" onclick="showTab('about', this)">About &amp; Credits</button>
+      <a class="nav-btn" id="cameras-link" href="http://127.0.0.1:8790/cameras-ui" target="_blank" style="text-decoration:none;">Cameras</a>
+      <button class="nav-btn no-print" onclick="window.print()">Print Report</button>
+    </nav>
+
+    <div id="tab-ops">
+      <div class="grid">
+        <div class="card hud-frame">
+          <h2>1. 24/7 Live Camera Preview</h2>
+          <img id="preview-video" class="preview-img" alt="Live camera preview" />
+          <div class="row no-print">
+            <button class="btn-blue" onclick="openDisplay(false)">Open Display Window</button>
+            <button class="btn-green" onclick="openDisplay(true)">Open Fullscreen on Monitor</button>
+          </div>
+          <div class="sub">
+            <div>Local Display: <a id="disp-url" href="#" target="_blank">-</a></div>
+            <div style="margin-top:4px;">LAN / Phone URL: <span id="lan-url">disabled</span></div>
+          </div>
+        </div>
+
+        <div class="card hud-frame no-print">
+          <h2>2. Source, Engine &amp; Monitor</h2>
+          <div>
+            <label for="cam-select">Detected Cameras</label>
+            <select id="cam-select"></select>
+          </div>
+          <div>
+            <label for="custom-source">Or Custom Source (Index / RTSP URL / Video Path)</label>
+            <input id="custom-source" placeholder="Leave blank to use selected camera above" />
+          </div>
+          <div class="row" style="gap:12px;">
+            <div style="flex:1;">
+              <label for="power-mode">Power Mode</label>
+              <select id="power-mode">
+                <option value="always_on">always_on</option>
+                <option value="adaptive">adaptive</option>
+              </select>
+            </div>
+            <div style="flex:1;">
+              <label for="disp-select">Target Monitor</label>
+              <select id="disp-select"></select>
+            </div>
+          </div>
+          <div class="row">
+            <button class="btn-green" onclick="startMode('live')">Start Camera / Source</button>
+            <button class="btn-blue" onclick="startMode('simulate')">Start Simulate</button>
+            <button class="btn-red" onclick="stopEngine()">Stop</button>
+            <button class="btn-gray" onclick="runSelfTest()">Self-Test</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="grid" style="margin-top:14px;">
+        <div class="card hud-frame no-print">
+          <h2>3. Allowlist &amp; Blocklist (Saved to config.yaml)</h2>
+          <div>
+            <label for="allowed-input">Allowed Plates (comma or newline separated)</label>
+            <textarea id="allowed-input" rows="2" placeholder="MH12AB1234, KA01AB1234"></textarea>
+          </div>
+          <div>
+            <label for="blocked-input">Blocked Plates (comma or newline separated)</label>
+            <textarea id="blocked-input" rows="2" placeholder="DL9CAB9999"></textarea>
+          </div>
+          <div class="row">
+            <button class="btn-blue" onclick="saveLists()">Save Lists</button>
+          </div>
+        </div>
+
+        <div class="card hud-frame">
+          <h2>4. Recent Detections</h2>
+          <div style="max-height:220px; overflow:auto;">
+            <table>
+              <thead><tr><th>Plate</th><th>Status</th><th>Conf</th><th>Time</th></tr></thead>
+              <tbody id="events-tbody"><tr><td colspan="4" class="sub">No detections yet.</td></tr></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card hud-frame no-print" style="margin-top:14px;">
+        <h2>Diagnostics Log</h2>
+        <pre id="log-box">Ready.</pre>
+      </div>
+    </div>
+
+    <div id="tab-about" class="card hud-frame hidden">
+      <h2>About &amp; Image Credits</h2>
+      <div id="about-ensign" class="logo-slot" style="margin:8px 0;"></div>
+      <p class="sub">ANPR Gate Monitor &mdash; White-label / IAF Station Theme (offline-capable, SIL OFL 1.1 bundled fonts).</p>
+      <p class="sub">Authorization Notice: Display of official unit insignia requires authorization from the station/unit.</p>
+      <div id="credits-box" class="sub">No external background imagery configured (using flat navy placeholder).</div>
+    </div>
+  </div>
+
+  <script>
+    let listsInitialized = false;
+    let videoAttached = false;
+    const params = new URLSearchParams(window.location.search);
+    const themeOverride = params.get("theme") || "";
+
+    function showTab(name, btn) {
+      document.getElementById("tab-ops").classList.toggle("hidden", name !== "ops");
+      document.getElementById("tab-about").classList.toggle("hidden", name !== "about");
+      document.querySelectorAll(".nav-btn").forEach(b => b.classList.remove("active"));
+      if (btn) btn.classList.add("active");
+    }
+
+    async function api(path, method = "GET", body = null) {
+      const opts = { method, headers: { "Content-Type": "application/json" } };
+      if (body) opts.body = JSON.stringify(body);
+      const res = await fetch(path, opts);
+      return await res.json();
+    }
+
+    function log(msg) {
+      document.getElementById("log-box").textContent = typeof msg === "string" ? msg : JSON.stringify(msg, null, 2);
+    }
+
+    function parseList(raw) {
+      return raw.split(/[\s,]+/).map(s => s.trim().toUpperCase()).filter(Boolean);
+    }
+
+    function updateClock() {
+      const t = new Date().toLocaleTimeString("en-IN", { timeZone: "Asia/Kolkata", hour12: false });
+      document.getElementById("dash-clock").textContent = `${t} IST`;
+      document.getElementById("print-ts").textContent = `Generated: ${new Date().toISOString()}`;
+    }
+    setInterval(updateClock, 1000);
+    updateClock();
+
+    function renderInsignia(asset, alt, cls, placeholder) {
+      if (asset && asset.url) {
+        const dev = asset.official ? "" : `<span class="dev-asset-tag">DEV ASSET</span>`;
+        return `<div class="insignia-tile"><img class="insignia-img ${cls}" src="${asset.url}" alt="${alt}" />${dev}</div>`;
+      }
+      return `<span class="logo-placeholder">${placeholder}</span>`;
+    }
+
+    async function refreshState() {
+      const st = await api("/api/control/state");
+      if (st.branding) {
+        const b = st.branding;
+        document.documentElement.setAttribute("data-theme", themeOverride || b.theme || "default");
+        document.getElementById("dash-station").textContent = b.station_name || "AIR FORCE STATION SULUR";
+        document.getElementById("print-station").textContent = b.station_name || "AIR FORCE STATION SULUR";
+        document.getElementById("dash-gate").textContent = b.gate_name || "MAIN GATE";
+        const assets = b.assets || {};
+        const crest = assets.iaf_crest || (b.logos && b.logos.iaf_crest ? { url: b.logos.iaf_crest, official: false, contains_motto: true } : null);
+        document.getElementById("dash-logo").innerHTML = renderInsignia(crest, "IAF Crest", "insignia-crest", "IAF CREST");
+        const dashMotto = document.getElementById("dash-motto");
+        if (dashMotto) {
+          dashMotto.style.display = (crest && crest.url && crest.contains_motto) ? "none" : "inline";
+        }
+        const aboutEnsign = document.getElementById("about-ensign");
+        if (aboutEnsign) {
+          aboutEnsign.innerHTML = renderInsignia(assets.iaf_ensign, "IAF Ensign", "insignia-ensign", "IAF ENSIGN");
+        }
+        const printLogos = document.getElementById("print-logos");
+        if (printLogos) {
+          printLogos.innerHTML =
+            renderInsignia(assets.iaf_wordmark, "IAF Wordmark", "insignia-crest", "IAF WORDMARK") +
+            renderInsignia(assets.iaf_ensign, "IAF Ensign", "insignia-ensign", "IAF ENSIGN");
+        }
+        if (b.image_credits && b.image_credits.length > 0) {
+          document.getElementById("credits-box").innerHTML = b.image_credits.map(c =>
+            `<div>${c.title} &mdash; ${c.author} (${c.license})</div>`
+          ).join("");
+        }
+      }
+
+      const pill = document.getElementById("run-pill");
+      if (st.running) {
+        pill.className = "pill pill-run";
+        pill.textContent = `RUNNING (${st.mode.toUpperCase()})`;
+      } else {
+        pill.className = "pill pill-idle";
+        pill.textContent = "STOPPED";
+      }
+
+      if (!videoAttached && st.video_url) {
+        document.getElementById("preview-video").src = st.video_url;
+        videoAttached = true;
+      }
+
+      const camSel = document.getElementById("cam-select");
+      const prevCam = camSel.value;
+      camSel.innerHTML = "";
+      for (const c of st.cameras) {
+        const opt = document.createElement("option");
+        opt.value = String(c.index);
+        opt.textContent = `[${c.index}] ${c.name}${c.is_continuity_camera ? " (Continuity Camera)" : ""}`;
+        camSel.appendChild(opt);
+      }
+      if (prevCam) camSel.value = prevCam;
+
+      const dispSel = document.getElementById("disp-select");
+      const prevDisp = dispSel.value;
+      dispSel.innerHTML = "";
+      for (const d of st.displays) {
+        const opt = document.createElement("option");
+        opt.value = String(d.index);
+        opt.textContent = `[${d.index}] ${d.name} (${d.resolution})${d.is_primary ? " [Primary]" : ""}`;
+        dispSel.appendChild(opt);
+      }
+      if (prevDisp) dispSel.value = prevDisp;
+
+      if (!listsInitialized) {
+        document.getElementById("allowed-input").value = (st.allowed_plates || []).join(", ");
+        document.getElementById("blocked-input").value = (st.blocked_plates || []).join(", ");
+        listsInitialized = true;
+      }
+
+      const dLink = document.getElementById("disp-url");
+      dLink.href = st.display_url;
+      dLink.textContent = st.display_url;
+      document.getElementById("lan-url").textContent = st.lan_url || "disabled in config.yaml";
+
+      const evData = await api("/api/control/events");
+      const tbody = document.getElementById("events-tbody");
+      if (evData.events && evData.events.length > 0) {
+        tbody.innerHTML = evData.events.map(ev => {
+          const ts = new Date(ev.ts_utc || Date.now()).toLocaleTimeString([], { hour12: false });
+          const stCls = ev.list_status === "allowed" ? "tag-allowed" : (ev.list_status === "blocked" ? "tag-blocked" : "tag-unknown");
+          const vi = ev.vehicle_info;
+          const vMeta = (vi && vi.found) ? `<div class="sub">${vi.owner} &bull; ${vi.vehicle_desc} (${vi.station_permit_no || vi.vehicle_pass_code})</div>` : "";
+          return `<tr><td><b>${ev.display_plate || ev.plate}</b>${vMeta}</td><td><span class="tag ${stCls}">${ev.label || ev.list_status}</span></td><td>${Math.round((ev.confidence || 0) * 100)}%</td><td>${ts}</td></tr>`;
+        }).join("");
+      }
+    }
+
+    async function startMode(mode) {
+      const custom = document.getElementById("custom-source").value.trim();
+      const camIdx = document.getElementById("cam-select").value || "0";
+      const powerMode = document.getElementById("power-mode").value;
+      const res = await api("/api/control/start", "POST", { mode, source: custom || camIdx, power_mode: powerMode });
+      log(res);
+      await refreshState();
+    }
+    async function stopEngine() {
+      const res = await api("/api/control/stop", "POST", {});
+      log(res);
+      await refreshState();
+    }
+    async function saveLists() {
+      const allowed = parseList(document.getElementById("allowed-input").value);
+      const blocked = parseList(document.getElementById("blocked-input").value);
+      const res = await api("/api/control/lists", "POST", { allowed_plates: allowed, blocked_plates: blocked });
+      log(res);
+      await refreshState();
+    }
+    async function openDisplay(fullscreen) {
+      const screen = parseInt(document.getElementById("disp-select").value || "0", 10);
+      const res = await api("/api/control/open-display", "POST", { fullscreen, screen });
+      log(res);
+    }
+    async function runSelfTest() {
+      log("Running self-test...");
+      const res = await api("/api/control/self-test", "POST", {});
+      log(res);
+    }
+    refreshState();
+    setInterval(refreshState, 2500);
+  </script>
+</body>
+</html>

@@ -1,0 +1,323 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="default">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ANPR Camera Management</title>
+  <link rel="icon" type="image/svg+xml" href="/static/favicon.svg" />
+  <link rel="stylesheet" href="/static/themes.css" />
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: var(--bg); color: var(--text); font-family: var(--font-body); padding: 20px; }
+    .wrap { max-width: 1240px; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+    .hdr { display: flex; justify-content: space-between; align-items: center; background: var(--header-bg); color: var(--header-fg); border: 1px solid var(--border); border-radius: 10px; padding: 14px 18px; }
+    .hdr h1 { font-family: var(--font-display); font-size: 1.7rem; letter-spacing: 0.05em; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; display: flex; flex-direction: column; gap: 12px; }
+    .grid { display: grid; grid-template-columns: 1.15fr 0.85fr; gap: 16px; }
+    @media (max-width: 960px) { .grid { grid-template-columns: 1fr; } }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { font-family: var(--font-mono); color: var(--muted); font-size: 0.78rem; }
+    .badge { padding: 3px 8px; border-radius: 999px; font-family: var(--font-mono); font-size: 0.72rem; font-weight: 700; }
+    .b-on { background: var(--status-allowed-bg); color: var(--status-allowed-fg); }
+    .b-off { background: var(--status-blocked-bg); color: var(--status-blocked-fg); }
+    .b-deg { background: var(--status-unknown-bg); color: var(--status-unknown-fg); }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 160px; }
+    label { font-size: 0.78rem; color: var(--muted); font-family: var(--font-mono); }
+    input, select { padding: 8px 10px; border-radius: 6px; border: 1px solid var(--border); background: var(--surface); color: var(--text); font-size: 0.9rem; }
+    button { padding: 8px 13px; border-radius: 6px; border: 1px solid var(--border); background: var(--accent); color: var(--text); font-weight: 700; cursor: pointer; }
+    button.sec { background: var(--surface); }
+    button.danger { background: var(--status-blocked-bg); }
+    .notice { font-family: var(--font-mono); font-size: 0.8rem; color: var(--gold); }
+    .diag-box { background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: var(--font-mono); font-size: 0.8rem; white-space: pre-wrap; }
+    .roi-wrap { position: relative; display: inline-block; max-width: 100%; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: #000; }
+    .roi-wrap img { display: block; max-width: 100%; height: auto; }
+    .roi-wrap canvas { position: absolute; inset: 0; width: 100%; height: 100%; cursor: crosshair; }
+    .thumb { width: 88px; height: 50px; object-fit: cover; border-radius: 4px; border: 1px solid var(--border); background: #000; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <header class="hdr">
+      <div>
+        <h1>CAMERAS &amp; STREAM MANAGEMENT</h1>
+        <div class="notice">Authorization Notice: Only authorized cameras may be connected. Passwords are write-only.</div>
+      </div>
+      <div class="row">
+        <a href="/display" style="color:inherit;font-family:var(--font-mono);font-size:0.85rem;">Display UI</a>
+        <button class="sec" onclick="exportJson()">Export JSON</button>
+        <button class="sec" onclick="loadCameras()">Refresh</button>
+      </div>
+    </header>
+    <div class="tricolour-rule"></div>
+
+    <div class="card hud-frame">
+      <h2>Configured Cameras</h2>
+      <div style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr><th>Preview</th><th>Name / ID</th><th>Status</th><th>Stream</th><th>Metrics</th><th>Actions</th></tr>
+          </thead>
+          <tbody id="cam-tbody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="grid">
+      <section class="card hud-frame">
+        <h2>Add / Edit Camera Wizard</h2>
+        <div class="row">
+          <button type="button" class="sec" onclick="setMode('url')">(a) Paste URL</button>
+          <button type="button" class="sec" onclick="setMode('preset')">(b) Brand Preset</button>
+          <button type="button" class="sec" onclick="setMode('onvif')">(c) ONVIF Discover</button>
+          <button type="button" class="sec" onclick="setMode('local')">(d) USB / File</button>
+        </div>
+
+        <div id="preset-panel" style="display:none;" class="row">
+          <div class="field">
+            <label for="preset-select">Brand Preset (Starter templates — check your camera's manual)</label>
+            <select id="preset-select" onchange="applyPreset()"></select>
+          </div>
+          <div class="field">
+            <label for="preset-ip">Camera IP / Host</label>
+            <input id="preset-ip" placeholder="192.168.1.64" oninput="applyPreset()" />
+          </div>
+          <div class="field">
+            <label for="preset-port">Port</label>
+            <input id="preset-port" value="554" oninput="applyPreset()" />
+          </div>
+        </div>
+
+        <div id="onvif-panel" style="display:none;">
+          <div class="row">
+            <input id="onvif-cidr" placeholder="Optional subnet e.g. 192.168.1.0/24" />
+            <button type="button" onclick="discoverOnvif()">Discover ONVIF</button>
+          </div>
+          <div id="onvif-results" class="diag-box" style="margin-top:8px;">Click Discover ONVIF to scan LAN.</div>
+        </div>
+
+        <div class="row">
+          <div class="field"><label for="c-id">Camera ID</label><input id="c-id" placeholder="cam-gate-1" /></div>
+          <div class="field"><label for="c-name">Name</label><input id="c-name" placeholder="Main Gate Entry" /></div>
+          <div class="field">
+            <label for="c-type">Type</label>
+            <select id="c-type">
+              <option value="rtsp">rtsp</option><option value="rtsps">rtsps</option>
+              <option value="onvif">onvif</option><option value="http_mjpeg">http_mjpeg</option>
+              <option value="usb">usb</option><option value="file">file</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field" style="flex:2;"><label for="c-main">Main Stream URL / Device / Path</label><input id="c-main" placeholder="rtsp://192.168.1.64:554/Streaming/Channels/101" /></div>
+          <div class="field" style="flex:2;"><label for="c-sub">Sub Stream URL (Adaptive Idle)</label><input id="c-sub" placeholder="rtsp://192.168.1.64:554/Streaming/Channels/102" /></div>
+        </div>
+
+        <div class="row">
+          <div class="field"><label for="c-user">Username</label><input id="c-user" /></div>
+          <div class="field"><label for="c-pass">Password (write-only)</label><input id="c-pass" type="password" placeholder="••••••••" /></div>
+          <div class="field"><label for="c-transport">Transport</label><select id="c-transport"><option value="tcp">tcp</option><option value="udp">udp</option><option value="auto">auto</option></select></div>
+        </div>
+
+        <div class="row">
+          <div class="field"><label for="c-gate">Gate</label><input id="c-gate" value="MAIN GATE" /></div>
+          <div class="field"><label for="c-lane">Lane</label><input id="c-lane" value="LANE-1" /></div>
+          <div class="field"><label for="c-dir">Direction</label><select id="c-dir"><option value="entry">entry</option><option value="exit">exit</option></select></div>
+          <div class="field"><label for="c-fps">FPS Cap</label><input id="c-fps" type="number" value="15" /></div>
+        </div>
+
+        <div class="row">
+          <button type="button" class="sec" onclick="testConnection()">Test Connection</button>
+          <button type="button" id="save-btn" onclick="saveCamera()">Save Camera</button>
+        </div>
+        <div id="test-output" class="diag-box">Connection test diagnostics will appear here.</div>
+      </section>
+
+      <section class="card hud-frame">
+        <h2>Live Preview &amp; ROI Editor</h2>
+        <div class="notice">Select a camera preview, then drag on the image to draw an ROI box.</div>
+        <div class="roi-wrap">
+          <img id="roi-img" alt="Live camera preview" />
+          <canvas id="roi-canvas"></canvas>
+        </div>
+        <div class="row">
+          <span id="roi-coords" class="notice">ROI: full frame</span>
+          <button type="button" class="sec" onclick="saveRoi()">Save ROI</button>
+        </div>
+      </section>
+    </div>
+  </div>
+
+  <script>
+    const params = new URLSearchParams(location.search);
+    const role = params.get("role") || "admin";
+    const hdrs = { "Content-Type": "application/json", "X-ANPR-Role": role };
+    let presets = [];
+    let selectedPreviewCam = "";
+    let currentRoi = null;
+
+    if (role !== "admin") {
+      document.getElementById("save-btn").disabled = true;
+    }
+
+    function setMode(m) {
+      document.getElementById("preset-panel").style.display = m === "preset" ? "flex" : "none";
+      document.getElementById("onvif-panel").style.display = m === "onvif" ? "block" : "none";
+      if (m === "local") document.getElementById("c-type").value = "usb";
+      else if (m === "onvif") document.getElementById("c-type").value = "onvif";
+      else document.getElementById("c-type").value = "rtsp";
+    }
+
+    async function loadPresets() {
+      const d = await (await fetch("/cameras/presets", { headers: hdrs })).json();
+      presets = d.presets || [];
+      const sel = document.getElementById("preset-select");
+      sel.innerHTML = presets.map(p => `<option value="${p.id}">${p.brand}</option>`).join("");
+    }
+
+    function applyPreset() {
+      const pid = document.getElementById("preset-select").value;
+      const p = presets.find(x => x.id === pid);
+      if (!p) return;
+      const host = document.getElementById("preset-ip").value.trim() || "192.168.1.64";
+      const port = document.getElementById("preset-port").value.trim() || String(p.default_port || 554);
+      document.getElementById("c-main").value = p.main_template.replace("{host}", host).replace("{port}", port);
+      document.getElementById("c-sub").value = p.sub_template.replace("{host}", host).replace("{port}", port);
+    }
+
+    async function discoverOnvif() {
+      const cidr = document.getElementById("onvif-cidr").value.trim();
+      const res = await fetch("/cameras/discover", { method: "POST", headers: hdrs, body: JSON.stringify({ cidr }) });
+      const data = await res.json();
+      document.getElementById("onvif-results").textContent = JSON.stringify(data, null, 2);
+    }
+
+    function formPayload() {
+      return {
+        id: document.getElementById("c-id").value.trim() || undefined,
+        name: document.getElementById("c-name").value.trim(),
+        type: document.getElementById("c-type").value,
+        main_url: document.getElementById("c-main").value.trim(),
+        sub_url: document.getElementById("c-sub").value.trim(),
+        username: document.getElementById("c-user").value.trim(),
+        password: document.getElementById("c-pass").value,
+        transport: document.getElementById("c-transport").value,
+        settings: {
+          gate_name: document.getElementById("c-gate").value.trim(),
+          lane: document.getElementById("c-lane").value.trim(),
+          direction: document.getElementById("c-dir").value,
+          fps_cap: Number(document.getElementById("c-fps").value || 15),
+        },
+      };
+    }
+
+    async function testConnection() {
+      const res = await fetch("/cameras/test", { method: "POST", headers: hdrs, body: JSON.stringify(formPayload()) });
+      const data = await res.json();
+      document.getElementById("test-output").textContent = JSON.stringify(data, null, 2);
+    }
+
+    async function saveCamera() {
+      const res = await fetch("/cameras", { method: "POST", headers: hdrs, body: JSON.stringify(formPayload()) });
+      const data = await res.json();
+      document.getElementById("test-output").textContent = JSON.stringify(data, null, 2);
+      await loadCameras();
+    }
+
+    async function deleteCamera(id) {
+      if (!confirm(`Delete camera ${id}?`)) return;
+      await fetch(`/cameras/${encodeURIComponent(id)}`, { method: "DELETE", headers: hdrs });
+      await loadCameras();
+    }
+
+    async function toggleCamera(id, enabled) {
+      const c = (await (await fetch(`/cameras/${encodeURIComponent(id)}`, { headers: hdrs })).json()).camera;
+      c.enabled = !enabled;
+      await fetch(`/cameras/${encodeURIComponent(id)}`, { method: "PUT", headers: hdrs, body: JSON.stringify(c) });
+      await loadCameras();
+    }
+
+    function previewCamera(id) {
+      selectedPreviewCam = id;
+      document.getElementById("roi-img").src = `/cameras/${encodeURIComponent(id)}/preview.mjpg`;
+    }
+
+    async function saveRoi() {
+      if (!selectedPreviewCam || !currentRoi) return;
+      const c = (await (await fetch(`/cameras/${encodeURIComponent(selectedPreviewCam)}`, { headers: hdrs })).json()).camera;
+      c.settings = Object.assign({}, c.settings || {}, { roi: currentRoi });
+      await fetch(`/cameras/${encodeURIComponent(selectedPreviewCam)}`, { method: "PUT", headers: hdrs, body: JSON.stringify(c) });
+      alert("ROI saved for " + selectedPreviewCam);
+    }
+
+    async function exportJson() {
+      const res = await fetch("/cameras/export", { headers: hdrs });
+      const txt = await res.text();
+      document.getElementById("test-output").textContent = txt;
+    }
+
+    async function loadCameras() {
+      const d = await (await fetch("/cameras", { headers: hdrs })).json();
+      const tbody = document.getElementById("cam-tbody");
+      tbody.innerHTML = "";
+      for (const c of d.cameras || []) {
+        const st = await (await fetch(`/cameras/${encodeURIComponent(c.id)}/status`, { headers: hdrs })).json();
+        const badgeCls = st.status === "ONLINE" ? "b-on" : (st.status === "DEGRADED" ? "b-deg" : "b-off");
+        const tr = document.createElement("tr");
+        tr.innerHTML = `
+          <td><img class="thumb" src="/cameras/${encodeURIComponent(c.id)}/snapshot" alt="${c.name}" /></td>
+          <td><b>${c.name}</b><br/><span class="notice">${c.id} (${c.type})</span></td>
+          <td><span class="badge ${badgeCls}">${st.status}</span></td>
+          <td>${c.main_url}</td>
+          <td>${st.fps || 0} fps &bull; ${st.resolution || "0x0"} &bull; ${st.latency_ms || 0} ms</td>
+          <td class="row">
+            <button class="sec" onclick="previewCamera('${c.id}')">Preview/ROI</button>
+            <button class="sec" onclick="toggleCamera('${c.id}', ${c.enabled})">${c.enabled ? "Disable" : "Enable"}</button>
+            <button class="danger" onclick="deleteCamera('${c.id}')">Delete</button>
+          </td>`;
+        tbody.appendChild(tr);
+      }
+    }
+
+    (function initRoiCanvas() {
+      const canvas = document.getElementById("roi-canvas");
+      const ctx = canvas.getContext("2d");
+      let start = null;
+      canvas.addEventListener("mousedown", e => {
+        const r = canvas.getBoundingClientRect();
+        start = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+      });
+      canvas.addEventListener("mouseup", e => {
+        if (!start) return;
+        const r = canvas.getBoundingClientRect();
+        const end = { x: (e.clientX - r.left) / r.width, y: (e.clientY - r.top) / r.height };
+        currentRoi = {
+          x1: Number(Math.min(start.x, end.x).toFixed(3)),
+          y1: Number(Math.min(start.y, end.y).toFixed(3)),
+          x2: Number(Math.max(start.x, end.x).toFixed(3)),
+          y2: Number(Math.max(start.y, end.y).toFixed(3)),
+        };
+        document.getElementById("roi-coords").textContent = "ROI: " + JSON.stringify(currentRoi);
+        canvas.width = r.width || 320; canvas.height = r.height || 180;
+        ctx.clearRect(0, 0, canvas.width, canvas.height);
+        ctx.strokeStyle = "#d4af37"; ctx.lineWidth = 2;
+        ctx.strokeRect(
+          currentRoi.x1 * canvas.width,
+          currentRoi.y1 * canvas.height,
+          (currentRoi.x2 - currentRoi.x1) * canvas.width,
+          (currentRoi.y2 - currentRoi.y1) * canvas.height
+        );
+        start = null;
+      });
+    })();
+
+    fetch("/api/v1/branding").then(r => r.json()).then(b => {
+      document.documentElement.setAttribute("data-theme", params.get("theme") || b.theme || "default");
+    }).catch(() => {});
+    loadPresets();
+    loadCameras();
+  </script>
+</body>
+</html>

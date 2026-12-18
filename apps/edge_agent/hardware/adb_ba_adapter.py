@@ -813,7 +813,7 @@ class WorkstationAdbBreathalyzerAdapter:
         gate_id: str | None = None,
         punch_direction: str = "IN",
         device_serials: list[str] | None = None,
-        disconnect_grace_sec: int = 60,
+        disconnect_grace_sec: int = 300,
         workstation_code: str | None = None,
         has_more: bool = False,
         total_count: int | None = None,

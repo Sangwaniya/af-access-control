@@ -32,6 +32,7 @@ import {
   edgeHardwareRequest,
   fetchEdgeHardwareCapabilities,
   formatIstTimestamp,
+  updateBaCheckRemarks,
   type EdgeHardwareEndpoint,
 } from "../api/client";
 import {
@@ -79,6 +80,10 @@ function resultBadgeVariant(
   return "yellow";
 }
 
+function sameStringList(a: string[], b: string[]): boolean {
+  return a.length === b.length && a.every((item, idx) => item === b[idx]);
+}
+
 export function BaMachineTab({
   me,
   token,
@@ -103,8 +108,8 @@ export function BaMachineTab({
   const [configuredBaGate, setConfiguredBaGate] = useState<string>("G2_MAIN");
   const [configuredPunchDir, setConfiguredPunchDir] = useState<BaPunchDirection>("IN");
   const [configuredDeviceSerials, setConfiguredDeviceSerials] = useState<string[]>([]);
-  const [configuredGraceSec, setConfiguredGraceSec] = useState<number>(60);
-  const [customGraceDraft, setCustomGraceDraft] = useState<number>(60);
+  const [configuredGraceSec, setConfiguredGraceSec] = useState<number>(300);
+  const [customGraceDraft, setCustomGraceDraft] = useState<number>(300);
   const [stationDevices, setStationDevices] = useState<
     Array<{ serial_number: string; display_name: string; gate_id: string }>
   >([]);
@@ -140,6 +145,51 @@ export function BaMachineTab({
   const [registerData, setRegisterData] =
     useState<BreathalyzerRegisterResponse | null>(null);
   const [inspectBusyId, setInspectBusyId] = useState<string | null>(null);
+  const [editingRemarkId, setEditingRemarkId] = useState<string | null>(null);
+  const [remarkDraft, setRemarkDraft] = useState<string>("");
+  const [savingRemarkId, setSavingRemarkId] = useState<string | null>(null);
+  const baFallbacksRef = useRef({
+    baVisitorPassId,
+    baGateId,
+    configuredPunchDir,
+    configuredDeviceSerials,
+    configuredGraceSec,
+  });
+  baFallbacksRef.current = {
+    baVisitorPassId,
+    baGateId,
+    configuredPunchDir,
+    configuredDeviceSerials,
+    configuredGraceSec,
+  };
+
+  async function handleSaveRemark(baCheckId: string) {
+    setSavingRemarkId(baCheckId);
+    setErrorMsg(null);
+    try {
+      const updated = await updateBaCheckRemarks(
+        baCheckId,
+        remarkDraft.trim() || null,
+        token
+      );
+      setRegisterData((prev) =>
+        prev
+          ? {
+              ...prev,
+              items: prev.items.map((item) =>
+                item.id === baCheckId ? { ...item, notes: updated.notes } : item
+              ),
+            }
+          : prev
+      );
+      setEditingRemarkId(null);
+      setStatusMsg("Breathalyzer remarks updated.");
+    } catch (err) {
+      setErrorMsg(formatOperatorError(err, "Failed to update BA remarks"));
+    } finally {
+      setSavingRemarkId(null);
+    }
+  }
 
   const loadRegisterOnly = useCallback(async () => {
     try {
@@ -166,17 +216,18 @@ export function BaMachineTab({
     setLoading(true);
     setErrorMsg(null);
     try {
+      const fb = baFallbacksRef.current;
       const hw = await fetchEdgeHardwareCapabilities(token);
       const effectiveGate =
         hw?.capabilities.ba_gate_id ||
         hw?.capabilities.assigned_gate_id ||
-        baGateId;
+        fb.baGateId;
       const effectiveDir: BaPunchDirection =
-        hw?.capabilities.ba_punch_direction || configuredPunchDir || "IN";
+        hw?.capabilities.ba_punch_direction || fb.configuredPunchDir || "IN";
       const effectiveSerials =
-        hw?.capabilities.ba_device_serials ?? configuredDeviceSerials;
+        hw?.capabilities.ba_device_serials ?? fb.configuredDeviceSerials;
       const effectiveGrace =
-        hw?.capabilities.ba_disconnect_grace_sec ?? configuredGraceSec;
+        hw?.capabilities.ba_disconnect_grace_sec ?? fb.configuredGraceSec;
       if (effectiveGate) {
         setConfiguredBaGate(effectiveGate);
         if (
@@ -188,7 +239,9 @@ export function BaMachineTab({
         }
       }
       setConfiguredPunchDir(effectiveDir);
-      setConfiguredDeviceSerials(effectiveSerials);
+      setConfiguredDeviceSerials((prev) =>
+        sameStringList(prev, effectiveSerials) ? prev : effectiveSerials
+      );
       setConfiguredGraceSec(effectiveGrace);
       setCustomGraceDraft(effectiveGrace);
 
@@ -262,7 +315,10 @@ export function BaMachineTab({
         string,
         { serial_number: string; display_name: string; gate_id: string }
       >();
-      for (const d of [...coreDevs, ...edgeDevs]) {
+      for (const d of [
+        ...(Array.isArray(coreDevs) ? coreDevs : []),
+        ...(Array.isArray(edgeDevs) ? edgeDevs : []),
+      ]) {
         if (d?.serial_number && !devMap.has(d.serial_number)) {
           devMap.set(d.serial_number, {
             serial_number: d.serial_number,
@@ -283,7 +339,7 @@ export function BaMachineTab({
           v.status === "CHECKED_IN_ACTIVE" || v.status === "OVERSTAY_ALERT"
       );
       setActiveVisitors(activeVp);
-      if (activeVp.length > 0 && !baVisitorPassId) {
+      if (activeVp.length > 0 && !baFallbacksRef.current.baVisitorPassId) {
         setBaVisitorPassId(activeVp[0]!.id);
       }
 
@@ -308,7 +364,10 @@ export function BaMachineTab({
               setConfiguredPunchDir(cfg.punch_direction);
             }
             if (cfg?.device_serials) {
-              setConfiguredDeviceSerials(cfg.device_serials);
+              const nextSerials = cfg.device_serials;
+              setConfiguredDeviceSerials((prev) =>
+                sameStringList(prev, nextSerials) ? prev : nextSerials
+              );
             }
             if (typeof cfg?.disconnect_grace_sec === "number") {
               setConfiguredGraceSec(cfg.disconnect_grace_sec);
@@ -380,18 +439,7 @@ export function BaMachineTab({
     } finally {
       setLoading(false);
     }
-  }, [
-    token,
-    filterGate,
-    filterResult,
-    autoSuspendedOnly,
-    registerSearch,
-    baVisitorPassId,
-    baGateId,
-    configuredPunchDir,
-    configuredDeviceSerials,
-    configuredGraceSec,
-  ]);
+  }, [token, filterGate, filterResult, autoSuspendedOnly, registerSearch]);
 
   useEffect(() => {
     void loadAll();
@@ -1181,11 +1229,11 @@ export function BaMachineTab({
                       </Text>
                       <HStack gap={1.5} wrap="wrap" vAlign="end">
                         {[
-                          { label: "60s Default", val: 60 },
-                          { label: "15s", val: 15 },
-                          { label: "30s", val: 30 },
+                          { label: "300s Default", val: 300 },
                           { label: "120s", val: 120 },
-                          { label: "300s", val: 300 },
+                          { label: "60s", val: 60 },
+                          { label: "30s", val: 30 },
+                          { label: "15s", val: 15 },
                           { label: "Until Manually Removed", val: 0 },
                         ].map((preset) => (
                           <Button
@@ -1695,9 +1743,54 @@ export function BaMachineTab({
                     </Text>
                   </TableCell>
                   <TableCell>
-                    <Text type="supporting" color="secondary">
-                      {row.notes ?? "—"}
-                    </Text>
+                    {editingRemarkId === row.id ? (
+                      <HStack gap={1} vAlign="center" wrap="nowrap">
+                        <TextInput
+                          label="Edit BA remark"
+                          isLabelHidden
+                          size="sm"
+                          value={remarkDraft}
+                          onChange={setRemarkDraft}
+                          placeholder="Add post-test remark..."
+                          hasAutoFocus
+                          width={180}
+                          onEnter={() => void handleSaveRemark(row.id)}
+                          onKeyDown={(e) => {
+                            if (e.key === "Escape") setEditingRemarkId(null);
+                          }}
+                        />
+                        <Button
+                          size="sm"
+                          variant="primary"
+                          label="Save"
+                          isLoading={savingRemarkId === row.id}
+                          onClick={() => void handleSaveRemark(row.id)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          label="Cancel"
+                          onClick={() => setEditingRemarkId(null)}
+                        />
+                      </HStack>
+                    ) : (
+                      <HStack gap={1} vAlign="center" wrap="wrap">
+                        <Text type="supporting" color="secondary">
+                          {row.notes ?? "—"}
+                        </Text>
+                        {canRecordTests && (
+                          <Button
+                            size="sm"
+                            variant="ghost"
+                            label={row.notes ? "Edit" : "Add Remark"}
+                            onClick={() => {
+                              setEditingRemarkId(row.id);
+                              setRemarkDraft(row.notes ?? "");
+                            }}
+                          />
+                        )}
+                      </HStack>
+                    )}
                   </TableCell>
                 </TableRow>
               ))}

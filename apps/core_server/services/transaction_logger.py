@@ -180,6 +180,7 @@ class TransactionLogger:
         gate_id: str | None = None,
         device_serial: str | None = None,
         identity_id: UUID | None = None,
+        service_no_snapshot: str | None = None,
         decision: PunchDecision | None = None,
         start_time: datetime | None = None,
         end_time: datetime | None = None,
@@ -188,12 +189,16 @@ class TransactionLogger:
     ) -> list[GateTransaction]:
         """Query logged gate transactions with optional gate, device, identity, and time filters."""
         stmt = select(GateTransaction)
-        if gate_id is not None:
-            stmt = stmt.where(GateTransaction.gate_id == gate_id.strip())
-        if device_serial is not None:
+        if gate_id is not None and gate_id.strip():
+            stmt = stmt.where(GateTransaction.gate_id == gate_id.strip().upper())
+        if device_serial is not None and device_serial.strip():
             stmt = stmt.where(GateTransaction.device_serial == device_serial.strip().upper())
         if identity_id is not None:
             stmt = stmt.where(GateTransaction.identity_id == identity_id)
+        if service_no_snapshot is not None and service_no_snapshot.strip():
+            stmt = stmt.where(
+                GateTransaction.service_no_snapshot.ilike(f"%{service_no_snapshot.strip()}%")
+            )
         if decision is not None:
             stmt = stmt.where(GateTransaction.decision == decision)
         if start_time is not None:

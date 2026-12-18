@@ -148,6 +148,9 @@ async def get_command_kpi_drilldown(
     command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
     unit_or_org: str | None = None,
     residency_type: str | None = None,
+    gate_id: str | None = None,
+    category: StationCategory | None = None,
+    search: str | None = None,
 ) -> CommandKpiDrilldownResponse:
     """Return drilldown contact roster or alerts when clicking any Command KPI box."""
     del principal
@@ -156,6 +159,54 @@ async def get_command_kpi_drilldown(
         box_key=box_key,
         unit_or_org=unit_or_org,
         residency_type=residency_type,
+        gate_id=gate_id,
+        category=category,
+        search=search,
+    )
+
+
+@router.get("/kpi-drilldown/export")
+async def export_command_kpi_drilldown(
+    box_key: str,
+    principal: Annotated[
+        OperatorPrincipal,
+        Depends(
+            require_roles(
+                SystemRole.MASTER_ADMIN,
+                SystemRole.PASS_AUTHORIZER,
+                SystemRole.COMMAND_VIEWER,
+            )
+        ),
+    ],
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
+    export_format: str = "pdf",
+    unit_or_org: str | None = None,
+    residency_type: str | None = None,
+    gate_id: str | None = None,
+    category: StationCategory | None = None,
+    search: str | None = None,
+) -> Response:
+    """Export filtered Station Live Command KPI popup rows as PDF, XLSX, DOCX, or CSV."""
+    try:
+        content, media_type, filename = await command_service.export_command_report(
+            session,
+            kind="kpi_drilldown",
+            export_format=export_format,
+            box_key=box_key,
+            unit_or_org=unit_or_org,
+            residency_type=residency_type,
+            gate_id=gate_id,
+            category=category,
+            search=search,
+            actor=principal,
+        )
+    except PermissionError as exc:
+        raise _translate_command_error(exc) from exc
+    return Response(
+        content=content,
+        media_type=media_type,
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -482,6 +533,10 @@ async def search_command_gate_logs(
     session: Annotated[AsyncSession, Depends(get_db_session)],
     command_service: Annotated[CommandWatchdogService, Depends(_get_command_service)],
     name: str | None = None,
+    identity_id: UUID | None = None,
+    service_no: str | None = None,
+    search: str | None = None,
+    category: StationCategory | None = None,
     gate_id: str | None = None,
     unit_or_org: str | None = None,
     residency_type: str | None = None,
@@ -496,6 +551,10 @@ async def search_command_gate_logs(
     return await command_service.search_gate_logs(
         session,
         name=name,
+        identity_id=identity_id,
+        service_no=service_no,
+        search=search,
+        category=category,
         gate_id=gate_id,
         unit_or_org=unit_or_org,
         residency_type=residency_type,
@@ -528,6 +587,11 @@ async def export_command_report(
     unit_or_org: str | None = None,
     gate_id: str | None = None,
     name: str | None = None,
+    identity_id: UUID | None = None,
+    service_no: str | None = None,
+    search: str | None = None,
+    category: StationCategory | None = None,
+    box_key: str | None = None,
     decision: PunchDecision | None = None,
     from_time: datetime | None = None,
     to_time: datetime | None = None,
@@ -543,6 +607,11 @@ async def export_command_report(
             unit_or_org=unit_or_org,
             gate_id=gate_id,
             name=name,
+            identity_id=identity_id,
+            service_no=service_no,
+            search=search,
+            category=category,
+            box_key=box_key,
             decision=decision,
             from_time=from_time,
             to_time=to_time,
